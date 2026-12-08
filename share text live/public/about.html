@@ -67,7 +67,7 @@
 
       <h2>Security Architecture</h2>
       <p><strong>Cipher:</strong> AES-GCM 256-bit encryption via the native browser WebCrypto API (<code>window.crypto.subtle</code>). Each message gets a unique random 12-byte Initialization Vector (IV), ensuring identical plaintext produces different ciphertext every time.</p>
-      <p><strong>Key Derivation for Password Rooms:</strong> PBKDF2 with SHA-256 and 100,000 iterations. The salt is derived from the room ID, making brute-force attacks computationally expensive.</p>
+      <p><strong>Key Derivation for Password Rooms:</strong> PBKDF2 with SHA-256 and 200,000 iterations. The salt is derived from the room ID, making brute-force attacks computationally expensive.</p>
       <p><strong>Key Distribution:</strong> The encryption key lives exclusively in the URL hash fragment (<code>#key=...</code>). Per HTTP standard RFC 3986, URL hash fragments are processed client-side only and are <strong>never transmitted to the server</strong> in HTTP requests, headers, or WebSocket handshakes. This means the server physically cannot access the decryption key.</p>
       <p><strong>Zero-Knowledge Server:</strong> The server receives, stores (in RAM only), and broadcasts encrypted ciphertext. It has no mechanism to decrypt any message, file, voice note, or typing indicator. Even the server operator cannot read user content.</p>
       <p><strong>Public Room Transparency:</strong> The Public Room uses a shared static key for convenience. It is intentionally designed as an open, unencrypted space (similar to a public IRC channel). For private communication, users should always create a Private Room.</p>

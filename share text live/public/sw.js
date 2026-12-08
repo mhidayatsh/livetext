@@ -1,9 +1,9 @@
-const CACHE_NAME = 'shareli-cache-v59';
+const CACHE_NAME = 'shareli-cache-v64';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
-  '/styles.css?v=59',
-  '/app.js?v=59',
+  '/styles.css?v=64',
+  '/app.js?v=64',
   '/styles.css',
   '/app.js',
   '/manifest.json',
@@ -17,12 +17,12 @@ const ASSETS_TO_CACHE = [
   '/blog.html'
 ];
 
-// Install Event: Cache all static assets
+// Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       console.log('Opened cache', CACHE_NAME);
-      return cache.addAll(ASSETS_TO_CACHE);
+      return Promise.allSettled(ASSETS_TO_CACHE.map((url) => cache.add(url)));
     })
   );
   // Force the waiting service worker to become the active service worker immediately.
@@ -92,36 +92,49 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Skip cross-origin requests (CDNs, fonts, browser extensions) so SW never blocks them under page CSP
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(event.request.url);
+  } catch {
+    return;
+  }
+  if (parsedUrl.origin !== self.location.origin) {
+    return;
+  }
+
   // ON LOCALHOST / DEV: Always fetch fresh from network to prevent dev caching issues
   if (self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1') {
     event.respondWith(
-      fetch(event.request).catch(() => caches.match(event.request))
+      fetch(event.request).catch(async () => {
+        return (await caches.match(event.request)) || new Response('', { status: 408, statusText: 'Offline' });
+      })
     );
     return;
   }
 
-  const url = event.request.url;
   const isHtml = event.request.mode === 'navigate' || (event.request.headers.get('accept') && event.request.headers.get('accept').includes('text/html'));
-  const isCoreAsset = url.includes('styles.css') || url.includes('app.js') || url.includes('?v=');
+  const isCoreAsset = parsedUrl.pathname.endsWith('styles.css') || parsedUrl.pathname.endsWith('app.js');
 
   // Network-First strategy for HTML and core application bundles (CSS, JS)
   // Ensures fresh code is always delivered when connected, falling back to cache if offline
   if (isHtml || isCoreAsset) {
     event.respondWith(
       fetch(event.request).then((response) => {
-        if (response && response.status === 200 && (response.type === 'basic' || response.type === 'cors')) {
+        if (response && response.status === 200 && response.type === 'basic') {
           const responseToCache = response.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, responseToCache).catch(() => {});
           });
         }
         return response;
-      }).catch(() => {
-        return caches.match(event.request).then((cachedResponse) => {
-          if (cachedResponse) return cachedResponse;
-          if (isHtml) return caches.match('/index.html') || caches.match('/');
-          return new Response('', { status: 408, statusText: 'Offline' });
-        });
+      }).catch(async () => {
+        const cachedResponse = await caches.match(event.request);
+        if (cachedResponse) return cachedResponse;
+        if (isHtml) {
+          return (await caches.match('/index.html')) || (await caches.match('/')) || new Response('Offline', { status: 503, statusText: 'Offline' });
+        }
+        return new Response('', { status: 408, statusText: 'Offline' });
       })
     );
     return;

@@ -27,7 +27,7 @@
 - ✏️ **Edit & Delete:** Edit or remove your own messages in real time.
 - 💬 **Live Typing Indicators:** Real-time character-by-character typing previews across connected peers.
 - 📱 **QR Code Room Sync:** Instant cross-device pairing via QR code generation and built-in camera scanner.
-- 🔒 **Password-Protected Rooms:** Client-side PBKDF2 (100,000 iterations) key derivation.
+- 🔒 **Password-Protected Rooms:** Client-side PBKDF2 (200,000 iterations) key derivation.
 - 🌗 **Dark / Light Theme:** Seamless theme toggling with zero flash of unstyled content.
 - 📲 **PWA Ready:** Installable to mobile and desktop home screens.
 - 📋 **Markdown & Syntax Highlighting:** Auto-formatted code blocks for 190+ programming languages.
@@ -49,7 +49,7 @@ All encryption and decryption happens inside the user's browser using the native
 ### 3. Password Rooms (PBKDF2)
 When password protection is enabled, the encryption key is derived client-side using:
 - **Algorithm:** PBKDF2 with SHA-256
-- **Iterations:** 100,000 rounds
+- **Iterations:** 200,000 rounds
 - **Salt:** Cryptographically bound to the unique room ID
 
 ### 4. Zero Database / RAM-Only Storage

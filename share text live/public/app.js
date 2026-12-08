@@ -433,6 +433,41 @@ function syncPinnedPayload(payload) {
   }
 }
 let roomCryptoKey = null;
+let isAwaitingPassword = false;
+const activeAudioPlayers = new Map(); // messageId -> { audio, stopUi }
+
+function stopAudioPlayer(messageId = null) {
+  if (messageId) {
+    const entry = activeAudioPlayers.get(messageId);
+    if (entry) {
+      try {
+        entry.audio.pause();
+        entry.audio.src = "";
+      } catch {}
+      activeAudioPlayers.delete(messageId);
+    }
+    return;
+  }
+  for (const [id, entry] of activeAudioPlayers.entries()) {
+    try {
+      entry.audio.pause();
+      entry.audio.src = "";
+    } catch {}
+    activeAudioPlayers.delete(id);
+  }
+}
+
+function generateSecureToken() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  }
+  return "tok-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+}
 
 let renderTimeout;
 function debouncedRenderMessages(shouldScroll) {
@@ -476,17 +511,20 @@ async function computeAuthHash(secret, roomId) {
   }
 }
 
-// Derives a deterministic AES-256 key from a password + roomId using PBKDF2
-async function deriveKeyFromPassword(password, roomId) {
+// Derives a deterministic AES-256 key + hardened server authHash from a single 200k-round PBKDF2 run
+async function derivePasswordCredentials(password, roomId) {
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error("WebCrypto API requires HTTPS or localhost.");
+  }
   const encoder = new TextEncoder();
   const baseKey = await window.crypto.subtle.importKey(
     "raw",
     encoder.encode(password),
     { name: "PBKDF2" },
     false,
-    ["deriveKey"]
+    ["deriveBits"]
   );
-  return window.crypto.subtle.deriveKey(
+  const derivedBits = await window.crypto.subtle.deriveBits(
     {
       name: "PBKDF2",
       salt: encoder.encode("shareli-" + roomId),
@@ -494,10 +532,20 @@ async function deriveKeyFromPassword(password, roomId) {
       hash: "SHA-256"
     },
     baseKey,
-    { name: "AES-GCM", length: 256 },
+    512
+  );
+  const encKeyBytes = derivedBits.slice(0, 32);
+  const authKeyBytes = new Uint8Array(derivedBits.slice(32, 64));
+  const cryptoKey = await window.crypto.subtle.importKey(
+    "raw",
+    encKeyBytes,
+    { name: "AES-GCM" },
     false,
     ["encrypt", "decrypt"]
   );
+  const authKeyHex = Array.from(authKeyBytes, b => b.toString(16).padStart(2, "0")).join("");
+  const authHash = await computeAuthHash(authKeyHex, roomId);
+  return { cryptoKey, authHash };
 }
 
 async function setupCryptoKey() {
@@ -505,6 +553,13 @@ async function setupCryptoKey() {
   // messages while the password prompt is visible.
   roomCryptoKey = null;
   currentRoomAuthHash = "";
+
+  if (!window.crypto || !window.crypto.subtle) {
+    if (currentRoomId !== "public") {
+      showToast("⚠️ Private room encryption requires HTTPS or localhost.");
+    }
+    return;
+  }
 
   if (currentRoomId === "public") {
     // Shared constant key for the public room so everyone can read each other's messages
@@ -530,8 +585,9 @@ async function setupCryptoKey() {
       window.location.href = "/";
       return;
     }
-    roomCryptoKey = await deriveKeyFromPassword(password, currentRoomId);
-    currentRoomAuthHash = await computeAuthHash(password, currentRoomId);
+    const creds = await derivePasswordCredentials(password, currentRoomId);
+    roomCryptoKey = creds.cryptoKey;
+    currentRoomAuthHash = creds.authHash;
     return;
   }
 
@@ -565,21 +621,19 @@ function promptForPassword() {
   return new Promise((resolve) => {
     if (!pwModal) { resolve(window.prompt("Enter room password:") || ""); return; }
 
+    isAwaitingPassword = true;
+
     // SECURITY: Immediately clear any visible messages to prevent data leaks.
     // Without this, previously decrypted messages could flash for ~1 second
     // underneath the password modal when re-entering a password-protected room.
+    stopAudioPlayer();
     messages = [];
     typingDrafts = [];
     pinnedMessageIds = [];
     currentPinnedIndex = 0;
     if (messagesEl) messagesEl.innerHTML = "";
-    
-    const pinnedContainer = document.getElementById("pinned-message-container");
-    if (pinnedContainer) pinnedContainer.innerHTML = "";
-    
-    const typingInd = document.getElementById("typing-indicators");
-    if (typingInd) typingInd.innerHTML = "";
-    
+    if (typingPreviews) typingPreviews.innerHTML = "";
+    renderPinnedMessage();
     if (draftStatus) draftStatus.textContent = "";
 
     // Switch modal to JOIN mode
@@ -630,6 +684,7 @@ function promptForPassword() {
     };
 
     function cleanup() {
+      isAwaitingPassword = false;
       pwConfirm.removeEventListener("click", onConfirm);
       pwCancel.removeEventListener("click", onCancel);
       if (pwModalX) pwModalX.removeEventListener("click", onCancel);
@@ -660,10 +715,17 @@ function promptForPassword() {
 window.retryPassword = async function() {
   const newPassword = await promptForPassword();
   if (newPassword) {
-    roomCryptoKey = await deriveKeyFromPassword(newPassword, currentRoomId);
-    currentRoomAuthHash = await computeAuthHash(newPassword, currentRoomId);
+    try {
+      const creds = await derivePasswordCredentials(newPassword, currentRoomId);
+      roomCryptoKey = creds.cryptoKey;
+      currentRoomAuthHash = creds.authHash;
+    } catch {
+      showToast("⚠️ Private room encryption requires HTTPS or localhost.");
+      return;
+    }
     showToast("Unlocking room...");
     
+    stopAudioPlayer();
     messages = [];
     if (messagesEl) messagesEl.innerHTML = "";
     
@@ -816,7 +878,7 @@ async function connect(options = {}) {
   
   let sessionId = localStorage.getItem("shareli_session_id");
   if (!sessionId) {
-    sessionId = "local-" + Date.now() + "-" + Math.random().toString(36).substr(2, 9);
+    sessionId = generateSecureToken();
     localStorage.setItem("shareli_session_id", sessionId);
   }
 
@@ -877,6 +939,7 @@ async function connect(options = {}) {
     }
 
     if (payload.type === "authRequired") {
+      disconnect();
       setConnection("Password required", "offline");
       showToast("🔐 " + (payload.message || "Password required to enter this room."));
       if (messageInput) messageInput.disabled = true;
@@ -952,16 +1015,25 @@ async function connect(options = {}) {
     }
     
     if (payload.type === "newMessage") {
-      // Match by pendingId first (fast + reliable, works for huge images too)
+      // Match by exact clientMsgId first (fast + reliable even with concurrent uploads)
       let matched = false;
-      for (const [pendingId, tmp] of pendingMessages.entries()) {
-        if (tmp.authorId === clientId) {
-          pendingMessages.delete(pendingId);
-          const idx = messages.findIndex(m => m.id === tmp.id);
-          if (idx !== -1) messages[idx] = payload.message;
-          else messages.push(payload.message);
-          matched = true;
-          break;
+      if (payload.clientMsgId && pendingMessages.has(payload.clientMsgId)) {
+        const tmp = pendingMessages.get(payload.clientMsgId);
+        pendingMessages.delete(payload.clientMsgId);
+        const idx = messages.findIndex(m => m.id === tmp.id);
+        if (idx !== -1) messages[idx] = payload.message;
+        else messages.push(payload.message);
+        matched = true;
+      } else {
+        for (const [pendingId, tmp] of pendingMessages.entries()) {
+          if (tmp.authorId === clientId) {
+            pendingMessages.delete(pendingId);
+            const idx = messages.findIndex(m => m.id === tmp.id);
+            if (idx !== -1) messages[idx] = payload.message;
+            else messages.push(payload.message);
+            matched = true;
+            break;
+          }
         }
       }
       if (!matched) messages.push(payload.message);
@@ -989,6 +1061,7 @@ async function connect(options = {}) {
     }
     
     if (payload.type === "deleteMessage") {
+      stopAudioPlayer(payload.messageId);
       messages = messages.filter(m => m.id !== payload.messageId);
       pinnedMessageIds = pinnedMessageIds.filter(id => id !== payload.messageId);
       syncPinnedPayload(payload);
@@ -1009,6 +1082,7 @@ async function connect(options = {}) {
     }
 
     if (payload.type === "clearMessages") {
+      stopAudioPlayer();
       messages = [];
       pinnedMessageIds = [];
       currentPinnedIndex = 0;
@@ -1038,14 +1112,20 @@ async function connect(options = {}) {
         showBroadcastAnnouncement(payload.message.replace(/^📢 \[Admin Announcement\]:\s*/, ""));
       } else {
         showToast(payload.message || "Something went wrong.");
-        if (pendingMessages.size > 0) {
-          const latestPending = Array.from(pendingMessages.values()).pop();
-          if (latestPending) {
-            latestPending.isFailed = true;
-            latestPending.isPending = false;
-            pendingMessages.delete(latestPending.id);
-            renderMessages();
-          }
+        if (typeof activeBatchRejectionHandler === "function") {
+          activeBatchRejectionHandler(payload.message || "Upload rejected.");
+        }
+        let targetPending = null;
+        if (payload.clientMsgId && pendingMessages.has(payload.clientMsgId)) {
+          targetPending = pendingMessages.get(payload.clientMsgId);
+        } else if (pendingMessages.size > 0) {
+          targetPending = Array.from(pendingMessages.values()).pop();
+        }
+        if (targetPending) {
+          targetPending.isFailed = true;
+          targetPending.isPending = false;
+          pendingMessages.delete(targetPending.id);
+          renderMessages();
         }
       }
     }
@@ -1187,11 +1267,25 @@ function updateRoomUi() {
   if (ogUrl && location.protocol !== "file:") ogUrl.content = getRoomUrl("public");
 }
 
+function randomIndex(max) {
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return arr[0] % max;
+  }
+  return Math.floor(Math.random() * max);
+}
+
 function generateRoomId() {
   const words = ["quick", "bright", "quiet", "fresh", "open", "clear", "live", "shared"];
   const second = ["note", "room", "text", "link", "page", "space", "group", "flow"];
-  const pick = (items) => items[Math.floor(Math.random() * items.length)];
-  return `${pick(words)}-${pick(second)}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const pick = (items) => items[randomIndex(items.length)];
+  const suffixChars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let suffix = "";
+  for (let i = 0; i < 6; i++) {
+    suffix += suffixChars[randomIndex(suffixChars.length)];
+  }
+  return `${pick(words)}-${pick(second)}-${suffix}`;
 }
 
 function switchRoom(roomId, options = {}) {
@@ -1201,6 +1295,7 @@ function switchRoom(roomId, options = {}) {
 
   clearTimeout(reconnectTimer);
   saveDraft();
+  stopAudioPlayer();
   currentRoomId = normalizeRoomId(roomId);
   roomSwitchInProgress = true;
   if (shouldPushState) {
@@ -1209,6 +1304,8 @@ function switchRoom(roomId, options = {}) {
 
   messages = [];
   typingDrafts = [];
+  pendingMessages.clear();
+  lastTypingSentText = "";
   clientId = "";
   pinnedMessageIds = [];
   currentPinnedIndex = 0;
@@ -1217,6 +1314,7 @@ function switchRoom(roomId, options = {}) {
   setReplyingTo(null);
   clearAttachment();
   messageInput.value = "";
+  messageInput.style.height = "auto";
   charCount.textContent = "0/50000";
   renderMessages();
   renderPinnedMessage();
@@ -1343,18 +1441,14 @@ function showSystemNotice(message) {
 
   const notice = document.createElement("div");
   notice.className = "system-notice";
-  notice.innerHTML = `
-    <span style="display: inline-flex; align-items: center; gap: 6px; padding: 6px 16px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 20px; font-size: 0.8rem; color: var(--muted); font-weight: 500;">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10"></circle>
-        <line x1="12" y1="8" x2="12" y2="12"></line>
-        <line x1="12" y1="16" x2="12.01" y2="16"></line>
-      </svg>
-      ${message}
-    </span>
-  `;
   notice.style.cssText = "text-align: center; padding: 8px 0; width: 100%;";
 
+  const pill = document.createElement("span");
+  pill.style.cssText = "display: inline-flex; align-items: center; gap: 6px; padding: 6px 16px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 20px; font-size: 0.8rem; color: var(--muted); font-weight: 500;";
+  pill.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>`;
+  pill.appendChild(document.createTextNode(String(message)));
+
+  notice.appendChild(pill);
   messagesEl.appendChild(notice);
   scrollToBottom();
 }
@@ -1525,6 +1619,15 @@ function saveDraftSoon() {
 function restoreDraft() {
   const savedDraft = localStorage.getItem(getDraftKey()) || "";
   messageInput.value = savedDraft;
+  if (savedDraft.length > 250) {
+    messageInput.style.height = "120px";
+    messageInput.style.overflowY = "auto";
+  } else {
+    messageInput.style.height = "auto";
+    const targetHeight = Math.min(messageInput.scrollHeight, 120);
+    messageInput.style.height = (targetHeight > 0 ? targetHeight : 40) + "px";
+    messageInput.style.overflowY = messageInput.scrollHeight > 120 ? "auto" : "hidden";
+  }
   charCount.textContent = `${savedDraft.length}/50000`;
   draftStatus.textContent = savedDraft ? "Draft restored" : "Draft ready";
   updateOwnLivePreview();
@@ -2064,6 +2167,7 @@ function updateCountdowns() {
         card.classList.add("disappearing");
         setTimeout(() => {
           const msgId = card.dataset.messageId;
+          if (msgId) stopAudioPlayer(msgId);
           card.remove();
           if (msgId) {
             messages = messages.filter(m => m.id !== msgId);
@@ -2108,7 +2212,9 @@ async function retryPendingMessage(messageId) {
     const payload = {
       type: "create",
       text: encryptedText,
-      expiresInMs: Number(expirySelect ? expirySelect.value : 0)
+      isFile: Boolean(msg.isFile),
+      clientMsgId: messageId,
+      expiresInMs: typeof msg.expiresInMs === "number" ? msg.expiresInMs : Number(expirySelect ? expirySelect.value : 0)
     };
     if (msg.replyTo) {
       payload.replyTo = msg.replyTo;
@@ -2304,15 +2410,22 @@ function renderMessages() {
   if (exportRoomMdButton) exportRoomMdButton.disabled = messages.length === 0;
 
   if (messages.length === 0) {
+    stopAudioPlayer();
     messagesEl.innerHTML = "";
     const empty = document.createElement("div");
     empty.id = "empty-state";
     empty.style.cssText = "text-align: center; margin: auto; padding: 40px 20px; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%;";
-    empty.innerHTML = `
-      <div style="background: rgba(30, 169, 108, 0.1); color: #1ea96c; border: 1px solid rgba(30, 169, 108, 0.2); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; display: flex; align-items: center; gap: 8px; margin-bottom: 24px; max-width: 400px; text-align: left;">
+    const emptyNoticeHtml = currentRoomId === "public"
+      ? `<div style="background: rgba(99, 102, 241, 0.1); color: var(--accent-strong); border: 1px solid rgba(99, 102, 241, 0.25); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; display: flex; align-items: center; gap: 8px; margin-bottom: 24px; max-width: 420px; text-align: left;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0;"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+        <span><b>Public Room:</b> Anyone here can view messages until their timer expires. Create a <b>Private Room</b> for true zero-knowledge encryption.</span>
+      </div>`
+      : `<div style="background: rgba(30, 169, 108, 0.1); color: #1ea96c; border: 1px solid rgba(30, 169, 108, 0.2); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; display: flex; align-items: center; gap: 8px; margin-bottom: 24px; max-width: 400px; text-align: left;">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
         <span>Messages and files are <b>end-to-end encrypted</b>. No one outside of this room, not even Shareli, can read them.</span>
-      </div>
+      </div>`;
+    empty.innerHTML = `
+      ${emptyNoticeHtml}
       <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 16px; opacity: 0.5;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
       <h3 style="margin: 0 0 8px; color: var(--text);">Ready to share</h3>
       <p style="margin: 0; font-size: 0.9rem;">Drag and drop a file anywhere, or paste text to begin.</p>
@@ -2352,6 +2465,7 @@ function renderMessages() {
   for (const card of existingCards) {
     const cardId = card.dataset.messageId;
     if (cardId && !messageIdSet.has(cardId)) {
+      stopAudioPlayer(cardId);
       card.remove();
     } else if (cardId) {
       cardMap.set(cardId, card);
@@ -2816,6 +2930,16 @@ function renderMessages() {
         let isPlaying = false;
         let animFrame = null;
 
+        const resetPlayUi = () => {
+          isPlaying = false;
+          cancelAnimationFrame(animFrame);
+          playBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+        };
+        if (message.id) {
+          stopAudioPlayer(message.id);
+          activeAudioPlayers.set(message.id, { audio, stopUi: resetPlayUi });
+        }
+
         const fmtTime = (s) => {
           if (!isFinite(s)) return "0:00";
           const m = Math.floor(s / 60);
@@ -2848,23 +2972,32 @@ function renderMessages() {
         playBtn.addEventListener("click", () => {
           if (isPlaying) {
             audio.pause();
-            isPlaying = false;
-            cancelAnimationFrame(animFrame);
-            playBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+            resetPlayUi();
           } else {
-            audio.play();
+            // Pause any other playing voice note so clips don't overlap
+            for (const [otherId, entry] of activeAudioPlayers.entries()) {
+              if (otherId !== message.id && !entry.audio.paused) {
+                entry.audio.pause();
+                entry.stopUi();
+              }
+            }
+            audio.play().catch(() => resetPlayUi());
             isPlaying = true;
             playBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
             updateProgress();
           }
         });
 
+        audio.addEventListener("pause", () => {
+          if (isPlaying && !audio.ended) {
+            resetPlayUi();
+          }
+        });
+
         audio.addEventListener("ended", () => {
-          isPlaying = false;
-          cancelAnimationFrame(animFrame);
+          resetPlayUi();
           progressFill.style.width = "0%";
           timeCurrent.textContent = "0:00";
-          playBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
         });
 
         // Click-to-seek on progress bar
@@ -3045,7 +3178,7 @@ function renderMessages() {
     cancelButton.addEventListener("click", () => {
       editForm.hidden = true;
       text.hidden = false;
-      editInput.value = message.text;
+      editInput.value = messageContent;
     });
 
     editForm.addEventListener("submit", async (event) => {
@@ -3075,6 +3208,7 @@ function renderMessages() {
         send({ type: "update", id: message.id, text: encryptedText });
         showToast("Edit saved!");
         editForm.hidden = true;
+        text.hidden = false;
       } catch (err) {
         console.error("Edit failed:", err);
         showToast("Failed to save edit.");
@@ -3419,50 +3553,32 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
   const uploadStartP = progressOffset + progressSpan * 0.45;
   uploadProgress.update(uploadStartP, `${prefix}Sending over secure connection...`);
 
+  const expiresInMs = Number(expirySelect.value);
+  const now = Date.now();
+  const pendingId = "temp-" + now + "-" + generateSecureToken().slice(0, 12);
+
   const payload = {
     type: "create",
     text: encryptedText,
     isFile: true,
-    expiresInMs: Number(expirySelect.value)
+    clientMsgId: pendingId,
+    expiresInMs
   };
   if (replyToId) {
     payload.replyTo = replyToId;
   }
 
-  // 4. Send via WebSocket & monitor network buffer drainage
+  // 4. Send via WebSocket & register optimistic message BEFORE awaiting buffer drainage
   if (!send(payload)) {
     uploadProgress.hide();
     return false;
   }
 
-  // Monitor WebSocket network buffer
-  if (socket && typeof socket.bufferedAmount === "number" && socket.bufferedAmount > 0) {
-    const startBuffered = socket.bufferedAmount;
-    const maxBufferWait = Date.now() + 90000;
-    await new Promise((resolve) => {
-      const checkInterval = setInterval(() => {
-        const currentBuffered = socket ? socket.bufferedAmount : 0;
-        const sent = startBuffered - currentBuffered;
-        const networkP = uploadStartP + (sent / startBuffered) * (progressSpan * 0.50);
-        uploadProgress.update(networkP, `${prefix}Uploading: ${Math.round(networkP)}%`);
-        if (currentBuffered <= 0 || !socket || socket.readyState !== WebSocket.OPEN || Date.now() > maxBufferWait) {
-          clearInterval(checkInterval);
-          resolve();
-        }
-      }, 50);
-    });
-  }
-
-  if (progressSpan === 100) {
-    uploadProgress.complete("Sent!");
-  }
-
-  // 5. Add optimistic pending message
-  const now = Date.now();
-  const pendingId = "temp-" + now + "-" + Math.random().toString(36).slice(2);
   const tempMessage = {
     id: pendingId,
     text: payloadData,
+    isFile: true,
+    expiresInMs,
     authorId: clientId,
     authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
     authorColor: myColor,
@@ -3486,8 +3602,33 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
     }
   }, 25000);
 
+  // Monitor WebSocket network buffer
+  if (socket && typeof socket.bufferedAmount === "number" && socket.bufferedAmount > 0) {
+    const startBuffered = socket.bufferedAmount;
+    const maxBufferWait = Date.now() + 90000;
+    await new Promise((resolve) => {
+      const checkInterval = setInterval(() => {
+        const currentBuffered = socket ? socket.bufferedAmount : 0;
+        const sent = startBuffered - currentBuffered;
+        const networkP = uploadStartP + (sent / startBuffered) * (progressSpan * 0.50);
+        uploadProgress.update(networkP, `${prefix}Uploading: ${Math.round(networkP)}%`);
+        if (currentBuffered <= 0 || !socket || socket.readyState !== WebSocket.OPEN || Date.now() > maxBufferWait) {
+          clearInterval(checkInterval);
+          resolve();
+        }
+      }, 50);
+    });
+  }
+
+  if (progressSpan === 100) {
+    uploadProgress.complete("Sent!");
+  }
+
   return true;
 }
+
+const MAX_FILES_PER_BATCH = 15;
+let activeBatchRejectionHandler = null;
 
 async function sendMultipleFiles(files) {
   if (isUserMuted()) {
@@ -3503,9 +3644,14 @@ async function sendMultipleFiles(files) {
   if (attachButton) attachButton.disabled = true;
   if (attachPhotoBtn) attachPhotoBtn.disabled = true;
 
+  let batchRejectedReason = null;
+  activeBatchRejectionHandler = (reason) => {
+    batchRejectedReason = reason;
+  };
+
   try {
     let sentCount = 0;
-    const validFiles = files.filter(f => {
+    const sizeValidFiles = files.filter(f => {
       if (f.size > 5 * 1024 * 1024) {
         showToast(`"${f.name}" is too large (max 5MB), skipped.`);
         return false;
@@ -3513,12 +3659,18 @@ async function sendMultipleFiles(files) {
       return true;
     });
 
-    if (validFiles.length === 0) return;
+    if (sizeValidFiles.length === 0) return;
+
+    let validFiles = sizeValidFiles;
+    let skippedByBatchCap = 0;
+    if (sizeValidFiles.length > MAX_FILES_PER_BATCH) {
+      skippedByBatchCap = sizeValidFiles.length - MAX_FILES_PER_BATCH;
+      validFiles = sizeValidFiles.slice(0, MAX_FILES_PER_BATCH);
+      showToast(`⚠️ Limit is ${MAX_FILES_PER_BATCH} files per 30s. Sending first ${MAX_FILES_PER_BATCH} (${skippedByBatchCap} skipped).`, 4500);
+    }
 
     for (let i = 0; i < validFiles.length; i++) {
-      if (isUserMuted()) {
-        const remaining = Math.ceil((window._mutedUntil - Date.now()) / 1000);
-        showToast(`⛔ You are muted. Please wait ${remaining}s.`);
+      if (isUserMuted() || batchRejectedReason) {
         break;
       }
 
@@ -3529,26 +3681,35 @@ async function sendMultipleFiles(files) {
 
       let ok = await sendSingleFile(file, replyingToMessage ? replyingToMessage.id : null, progressOffset, progressSpan, labelPrefix);
       if (!ok) {
-        if (isUserMuted()) break;
+        if (isUserMuted() || batchRejectedReason) break;
         // Retry once after waiting 1s for connection recovery
         await new Promise(r => setTimeout(r, 1000));
-        if (isUserMuted()) break;
+        if (isUserMuted() || batchRejectedReason) break;
         ok = await sendSingleFile(file, replyingToMessage ? replyingToMessage.id : null, progressOffset, progressSpan, labelPrefix);
       }
 
       if (ok) {
-        sentCount++;
-        // Small delay between uploads to allow WebSocket buffer to flush smoothly on mobile
+        // Small delay between uploads to allow WebSocket buffer and server reply to settle
         await new Promise(r => setTimeout(r, 200));
+        if (batchRejectedReason) {
+          break;
+        }
+        sentCount++;
       } else {
         showToast(`Failed to send "${file.name}". Network error.`);
       }
     }
 
-    if (sentCount > 0) {
+    if (batchRejectedReason) {
+      uploadProgress.hide();
+      showToast(sentCount > 0 ? `Sent ${sentCount} of ${validFiles.length} files (${batchRejectedReason})` : batchRejectedReason, 4500);
+      setTimeout(scrollToBottom, 50);
+    } else if (sentCount > 0) {
       uploadProgress.complete(sentCount === 1 ? "File sent!" : `All ${sentCount} files sent!`);
       setReplyingTo(null);
-      if (sentCount === validFiles.length) {
+      if (skippedByBatchCap > 0) {
+        showToast(`Sent ${sentCount} files. ${skippedByBatchCap} skipped (15 files / 30s limit).`, 4500);
+      } else if (sentCount === validFiles.length) {
         showToast(sentCount === 1 ? "File sent!" : `All ${sentCount} files sent!`);
       } else {
         showToast(`${sentCount} of ${validFiles.length} files sent.`);
@@ -3560,6 +3721,7 @@ async function sendMultipleFiles(files) {
     uploadProgress.hide();
     showToast("Error sending files. Please try again.");
   } finally {
+    activeBatchRejectionHandler = null;
     resetSendButtonState();
   }
 }
@@ -4203,7 +4365,10 @@ if (exportRoomButton) {
     const textContent = messages
       .slice()
       .sort((first, second) => first.createdAt - second.createdAt)
-      .map(msg => `[${formatTime(msg.createdAt)}] ${msg.authorName || "Guest"}:\n${formatMessageForCopy(msg)}`)
+      .map(msg => {
+        const body = formatMessageForCopy(msg) || getMessageSnippet(msg, 120);
+        return `[${formatTime(msg.createdAt)}] ${msg.authorName || "Guest"}:\n${body}`;
+      })
       .join("\n\n----------------------------------------\n\n");
 
     const blob = new Blob([textContent], { type: "text/plain" });
@@ -4234,7 +4399,7 @@ if (exportRoomMdButton) {
       .map(msg => {
         const time = formatTime(msg.createdAt);
         const author = msg.authorName || 'Guest';
-        const content = formatMessageForCopy(msg);
+        const content = formatMessageForCopy(msg) || getMessageSnippet(msg, 120);
         return `### ${author} — ${time}\n\n${content}`;
       })
       .join('\n\n---\n\n');
@@ -4297,11 +4462,17 @@ if (pwForm) {
 })();
 
 newRoomButton.addEventListener("click", () => {
+  if (!window.crypto || !window.crypto.subtle) {
+    showToast("⚠️ Private rooms require HTTPS or localhost for encryption.");
+    return;
+  }
+
   if (!pwModal) {
     // Fallback if modal not found
+    saveDraft();
     const roomId = generateRoomId();
     currentRoomId = roomId;
-    localStorage.setItem(`shareli_admin_token_${roomId}`, Math.random().toString(36).substring(2) + Date.now().toString(36));
+    localStorage.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
     updateRoomUi();
     copyText(roomLink.value, newRoomButton);
     switchRoom(roomId);
@@ -4319,14 +4490,16 @@ newRoomButton.addEventListener("click", () => {
 
   const createRoom = async () => {
     const password = pwInput.value.trim();
+    saveDraft();
+    stopAudioPlayer();
     const roomId = generateRoomId();
-    currentRoomId = roomId;
-    localStorage.setItem(`shareli_admin_token_${roomId}`, Math.random().toString(36).substring(2) + Date.now().toString(36));
+    localStorage.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
 
     if (password) {
-      // Derive the AES key from the password
-      roomCryptoKey = await deriveKeyFromPassword(password, roomId);
-      currentRoomAuthHash = await computeAuthHash(password, roomId);
+      // Derive AES key + hardened server authHash from a single PBKDF2 run
+      const creds = await derivePasswordCredentials(password, roomId);
+      roomCryptoKey = creds.cryptoKey;
+      currentRoomAuthHash = creds.authHash;
       // Store pwd=1 in the hash so visitors know to prompt for password
       // We do NOT embed the raw key in the URL — only the password flag
       const hashParams = new URLSearchParams();
@@ -4356,16 +4529,20 @@ newRoomButton.addEventListener("click", () => {
 
     // Reset state manually then call connect directly to avoid key overwrite
     clearTimeout(reconnectTimer);
-    saveDraft();
     currentRoomId = normalizeRoomId(roomId);
     roomSwitchInProgress = true;
     messages = [];
     typingDrafts = [];
+    pendingMessages.clear();
+    lastTypingSentText = "";
+    reportedSeenIds.clear();
+    pendingSeenBatch.clear();
     pinnedMessageIds = [];
     currentPinnedIndex = 0;
     setReplyingTo(null);
     clearAttachment();
     messageInput.value = "";
+    messageInput.style.height = "auto";
     charCount.textContent = "0/50000";
     renderMessages();
     renderPinnedMessage();
@@ -4535,14 +4712,20 @@ messageForm.addEventListener("submit", async (event) => {
     uploadProgress.update(45, "Sending over secure connection...");
   }
 
+  const expiresInMs = Number(expirySelect.value);
+  const now = Date.now();
+  const pendingId = "temp-" + now + "-" + generateSecureToken().slice(0, 12);
+  const replyToId = replyingToMessage ? replyingToMessage.id : null;
+
   const payload = {
     type: "create",
     text: encryptedText,
     isFile: Boolean(snapshotAttachment),
-    expiresInMs: Number(expirySelect.value)
+    clientMsgId: pendingId,
+    expiresInMs
   };
-  if (replyingToMessage) {
-    payload.replyTo = replyingToMessage.id;
+  if (replyToId) {
+    payload.replyTo = replyToId;
   }
 
   // Wait for connection if recovering from sleep/background
@@ -4554,7 +4737,37 @@ messageForm.addEventListener("submit", async (event) => {
     return;
   }
 
-  // Track network upload progress for attachments
+  // ✅ Send succeeded — register optimistic message BEFORE awaiting buffer drainage
+  const tempMessage = {
+    id: pendingId,
+    text: payloadData,           // raw unencrypted (rendered locally only)
+    isFile: Boolean(snapshotAttachment),
+    expiresInMs,
+    authorId: clientId,
+    authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
+    authorColor: myColor,        // use real color synced from server
+    replyTo: replyToId,
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: null, // Don't start timer until server confirms
+    isPending: true
+  };
+  pendingMessages.set(pendingId, tempMessage);
+  messages.push(tempMessage);
+  renderMessages();
+
+  // Timeout: if server doesn't confirm within 18s, mark as failed visually
+  setTimeout(() => {
+    if (!pendingMessages.has(pendingId)) return; // already confirmed
+    const msg = pendingMessages.get(pendingId);
+    if (msg) {
+      msg.isFailed = true;
+      msg.isPending = false;
+      renderMessages();
+    }
+  }, 18000);
+
+  // Track network upload progress for attachments before resetting composer controls
   if (snapshotAttachment) {
     if (socket && typeof socket.bufferedAmount === "number" && socket.bufferedAmount > 0) {
       const startBuffered = socket.bufferedAmount;
@@ -4575,39 +4788,7 @@ messageForm.addEventListener("submit", async (event) => {
     uploadProgress.complete("Sent!");
   }
 
-  // ✅ Send succeeded — show optimistic (pending) message immediately
-  const now = Date.now();
-  const pendingId = "temp-" + now + "-" + Math.random().toString(36).slice(2);
-  const tempMessage = {
-    id: pendingId,
-    text: payloadData,           // raw unencrypted (rendered locally only)
-    authorId: clientId,
-    authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
-    authorColor: myColor,        // use real color synced from server
-    replyTo: replyingToMessage ? replyingToMessage.id : null,
-    createdAt: now,
-    updatedAt: now,
-    expiresAt: null, // Don't start timer until server confirms
-    isPending: true
-  };
-  pendingMessages.set(pendingId, tempMessage);
-  messages.push(tempMessage);
-  renderMessages();
-
-  // Timeout: if server doesn't confirm within 60s, mark as failed visually
-  setTimeout(() => {
-    if (!pendingMessages.has(pendingId)) return; // already confirmed
-    
-    // We keep it in the map so if it eventually succeeds, it can still reconcile
-    const msg = pendingMessages.get(pendingId);
-    if (msg) {
-      msg.isFailed = true;
-      msg.isPending = false;
-      renderMessages();
-    }
-  }, 18000);
-
-  // Reset UI immediately — user can type the next message
+  // Reset UI after upload completes so spinner and disabled state stay consistent
   messageInput.value = "";
   messageInput.style.height = "auto";
   charCount.textContent = "0/50000";
@@ -4680,10 +4861,21 @@ async function startVoiceRecording() {
   }
   if (voiceRecMode === "recording") return;
 
+  voiceRecCancelled = false;
   try {
     voiceRecStream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (err) {
     showToast("🎙️ Microphone access denied. Please allow mic access in browser settings.");
+    return;
+  }
+
+  // If user cancelled while waiting for microphone permission, release tracks immediately
+  if (voiceRecCancelled) {
+    if (voiceRecStream) {
+      voiceRecStream.getTracks().forEach(t => t.stop());
+      voiceRecStream = null;
+    }
+    voiceRecCancelled = false;
     return;
   }
 
@@ -4692,9 +4884,22 @@ async function startVoiceRecording() {
     ? "audio/webm;codecs=opus"
     : MediaRecorder.isTypeSupported("audio/webm")
       ? "audio/webm"
-      : "audio/mp4";
+      : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
 
-  voiceRecorder = new MediaRecorder(voiceRecStream, { mimeType });
+  try {
+    voiceRecorder = mimeType
+      ? new MediaRecorder(voiceRecStream, { mimeType })
+      : new MediaRecorder(voiceRecStream);
+  } catch (err) {
+    if (voiceRecStream) {
+      voiceRecStream.getTracks().forEach(t => t.stop());
+      voiceRecStream = null;
+    }
+    showToast("🎙️ Audio recording is not supported in this browser.");
+    return;
+  }
 
   voiceRecorder.addEventListener("dataavailable", (e) => {
     if (!voiceRecCancelled && e.data.size > 0) voiceRecChunks.push(e.data);
@@ -4782,11 +4987,15 @@ async function startVoiceRecording() {
 
     // Encrypt and send
     const encryptedText = await encryptText(payloadData);
+    const expiresInMs = Number(expirySelect.value);
+    const now = Date.now();
+    const pendingId = "temp-voice-" + now + "-" + generateSecureToken().slice(0, 12);
     const payload = {
       type: "create",
       text: encryptedText,
       isFile: true,
-      expiresInMs: Number(expirySelect.value)
+      clientMsgId: pendingId,
+      expiresInMs
     };
 
     const connected = await waitForConnection(6000);
@@ -4797,11 +5006,11 @@ async function startVoiceRecording() {
     }
 
     // Optimistic message
-    const now = Date.now();
-    const pendingId = "temp-voice-" + now + "-" + Math.random().toString(36).slice(2);
     const tempMessage = {
       id: pendingId,
       text: payloadData,
+      isFile: true,
+      expiresInMs,
       authorId: clientId,
       authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
       authorColor: myColor,
@@ -5241,8 +5450,16 @@ async function showBrowserNotification(message) {
       cameraStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 640 } }
       });
+      if (!scanning) {
+        stopCamera();
+        return;
+      }
       scannerVideo.srcObject = cameraStream;
       await scannerVideo.play();
+      if (!scanning) {
+        stopCamera();
+        return;
+      }
       scannerStatus.textContent = "Scanning...";
 
       // Start QR detection loop
@@ -5376,6 +5593,7 @@ setInterval(updateCountdowns, 1000);
 
 // Native Online / Offline event listeners for instant reconnection
 window.addEventListener("online", () => {
+  if (isAwaitingPassword) return;
   console.log("[Shareli] Network online event detected — reconnecting immediately");
   showToast("Internet connection restored. Reconnecting...", 2200);
   forceReconnect("network_online");
@@ -5390,6 +5608,7 @@ window.addEventListener("offline", () => {
 
 let lastResumeCheck = 0;
 function checkAndRecoverConnection(reason) {
+  if (isAwaitingPassword || intentionalDisconnect) return;
   const now = Date.now();
   // Prevent duplicate concurrent reconnect storms when visibilitychange and focus fire simultaneously
   if (now - lastResumeCheck < 1500) return;
@@ -5421,6 +5640,7 @@ window.addEventListener("focus", () => {
 
 // Periodic background watchdog: check connection health every 15 seconds
 setInterval(() => {
+  if (isAwaitingPassword || intentionalDisconnect) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   if (!isConnected && !reconnectTimer) {
     console.log("[Shareli] Watchdog noticed disconnected state without timer. Reconnecting...");

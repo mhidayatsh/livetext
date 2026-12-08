@@ -38,18 +38,34 @@ const MAX_TEXT_POOL_BYTES   = 5 * 1024 * 1024;   // 5MB dedicated chat/text rese
 const MAX_ROOM_MESSAGES     = 200;               // Max 200 active text messages per room (rolling chat)
 const SERVER_CRITICAL_HEAP_BYTES = 450 * 1024 * 1024; // 450MB emergency circuit breaker
 
+const MAX_WS_BUFFER_BYTES = 15 * 1024 * 1024; // 15MB max WebSocket frame/message buffer
+
+function isTrustedProxyAddress(addr) {
+  if (!addr || typeof addr !== 'string') return false;
+  const clean = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+  if (clean === '127.0.0.1' || clean === '::1') return true;
+  if (clean.startsWith('10.') || clean.startsWith('192.168.')) return true;
+  if (clean.startsWith('172.')) {
+    const secondOctet = parseInt(clean.split('.')[1], 10);
+    return secondOctet >= 16 && secondOctet <= 31;
+  }
+  return clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80');
+}
+
 // Helper to get real client IP, respecting Cloudflare & reverse proxies (Render, NGINX)
+// Only trusts proxy headers when the immediate TCP peer is a trusted loopback/private proxy.
 function getRequestIp(req) {
-  if (req && req.headers) {
+  const remoteAddr = (req && req.socket && req.socket.remoteAddress) || 'unknown';
+  if (req && req.headers && isTrustedProxyAddress(remoteAddr)) {
     if (req.headers['cf-connecting-ip']) {
-      return req.headers['cf-connecting-ip'].trim();
+      return String(req.headers['cf-connecting-ip']).trim().slice(0, 64);
     }
     const forwarded = req.headers['x-forwarded-for'] || req.headers['x-real-ip'];
     if (forwarded) {
-      return String(forwarded).split(',')[0].trim();
+      return String(forwarded).split(',')[0].trim().slice(0, 64);
     }
   }
-  return (req && req.socket && req.socket.remoteAddress) || 'unknown';
+  return String(remoteAddr).slice(0, 64);
 }
 
 // Developer admin secret — set via environment variable ADMIN_SECRET
@@ -67,10 +83,14 @@ function safeCompare(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-// Brute-force protection for /admin endpoint
+// Brute-force protection for /admin endpoint & password-protected rooms
 const adminFailedAttempts = new Map(); // IP -> { count, lastAttempt }
 const ADMIN_MAX_FAILED = 5;           // max failed attempts
 const ADMIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minute lockout
+
+const roomAuthFailedAttempts = new Map(); // IP:roomId -> { count, lastAttempt }
+const ROOM_AUTH_MAX_FAILED = 15;
+const ROOM_AUTH_LOCKOUT_MS = 5 * 60 * 1000;
 
 const clients = new Map();
 const rooms = new Map();
@@ -184,6 +204,8 @@ function normalizeRoomId(value) {
 
 function getRoom(roomId, adminToken = null, authHash = null) {
   const id = normalizeRoomId(roomId);
+  const safeAdminToken = id === "public" ? null : (adminToken ? String(adminToken).slice(0, 128) : null);
+  const safeAuthHash = id === "public" ? null : (authHash ? String(authHash).slice(0, 128) : null);
 
   if (!rooms.has(id)) {
     rooms.set(id, {
@@ -192,8 +214,8 @@ function getRoom(roomId, adminToken = null, authHash = null) {
       typingDrafts: new Map(),
       pinnedMessageIds: [],
       pinnedMessageId: null,
-      adminToken: adminToken || null,
-      authHash: authHash || null,
+      adminToken: safeAdminToken,
+      authHash: safeAuthHash,
       createdAt: Date.now(),
       lastActiveAt: Date.now()
     });
@@ -201,14 +223,14 @@ function getRoom(roomId, adminToken = null, authHash = null) {
 
   const room = rooms.get(id);
 
-  // Safe upgrade: if room was just auto-created (no messages, no users)
+  // Safe upgrade: if private room was just auto-created (no messages, no users)
   // and now the real creator provides an adminToken or authHash, set them.
-  // Never upgrade an active public room (has messages or users) — prevents hijacking.
-  if (!room.adminToken && adminToken && room.messages.length === 0 && clientsInRoom(id).length === 0) {
-    room.adminToken = adminToken;
+  // Never upgrade an active room (has messages or users) or the public room — prevents hijacking.
+  if (id !== "public" && !room.adminToken && safeAdminToken && room.messages.length === 0 && clientsInRoom(id).length === 0) {
+    room.adminToken = safeAdminToken;
   }
-  if (!room.authHash && authHash && room.messages.length === 0 && clientsInRoom(id).length === 0) {
-    room.authHash = authHash;
+  if (id !== "public" && !room.authHash && safeAuthHash && room.messages.length === 0 && clientsInRoom(id).length === 0) {
+    room.authHash = safeAuthHash;
   }
 
   return room;
@@ -289,8 +311,12 @@ function formatMessageForClient(message) {
   };
 }
 
-function broadcastNewMessage(room, message) {
-  broadcastToRoom(room.id, { type: "newMessage", message: formatMessageForClient(message) });
+function broadcastNewMessage(room, message, clientMsgId = null) {
+  const payload = { type: "newMessage", message: formatMessageForClient(message) };
+  if (clientMsgId) {
+    payload.clientMsgId = clientMsgId;
+  }
+  broadcastToRoom(room.id, payload);
 }
 
 function broadcastUpdateMessage(room, message) {
@@ -369,6 +395,60 @@ function broadcastTyping(room) {
   broadcastToRoom(room.id, { type: "typing", roomId: room.id, drafts: activeTypingDrafts(room) });
 }
 
+function sendWsControlFrame(socket, opcode, payload = Buffer.alloc(0)) {
+  if (!socket || socket.destroyed || !socket.writable) return;
+  const data = payload.length > 125 ? payload.subarray(0, 125) : payload;
+  const header = Buffer.from([0x80 | (opcode & 0x0f), data.length]);
+  try {
+    socket.write(data.length > 0 ? Buffer.concat([header, data]) : header, () => {});
+  } catch {}
+}
+
+function peekHeaderBytes(chunks, count) {
+  if (chunks.length === 1) {
+    return chunks[0].subarray(0, count);
+  }
+  const out = Buffer.allocUnsafe(count);
+  let offset = 0;
+  for (let i = 0; i < chunks.length && offset < count; i++) {
+    const chunk = chunks[i];
+    const toCopy = Math.min(chunk.length, count - offset);
+    chunk.copy(out, offset, 0, toCopy);
+    offset += toCopy;
+  }
+  return out;
+}
+
+function inspectFrameLength(buffer) {
+  if (buffer.length < 2) return null;
+  let length = buffer[1] & 0x7f;
+  let offset = 2;
+
+  if (length === 126) {
+    if (buffer.length < 4) return null;
+    length = buffer.readUInt16BE(offset);
+    offset += 2;
+  } else if (length === 127) {
+    if (buffer.length < 10) return null;
+    const high = buffer.readUInt32BE(offset);
+    const low = buffer.readUInt32BE(offset + 4);
+    length = high * 2 ** 32 + low;
+    offset += 8;
+  }
+
+  if (!Number.isSafeInteger(length) || length > MAX_WS_BUFFER_BYTES) {
+    return { error: "frame_too_large" };
+  }
+
+  const masked = (buffer[1] & 0x80) === 0x80;
+  if (masked) {
+    offset += 4;
+    if (buffer.length < offset) return null;
+  }
+
+  return offset + length;
+}
+
 function tryParseFrame(buffer) {
   if (buffer.length < 2) return null;
 
@@ -389,6 +469,10 @@ function tryParseFrame(buffer) {
     offset += 8;
   }
 
+  if (!Number.isSafeInteger(length) || length > MAX_WS_BUFFER_BYTES) {
+    return { error: "frame_too_large" };
+  }
+
   const masked = (buffer[1] & 0x80) === 0x80;
   if (masked) {
     if (buffer.length < offset + 4) return null;
@@ -403,7 +487,7 @@ function tryParseFrame(buffer) {
     mask = buffer.subarray(offset - 4, offset);
   }
 
-  const payload = Buffer.alloc(length);
+  const payload = Buffer.allocUnsafe(length);
   for (let index = 0; index < length; index += 1) {
     payload[index] = masked ? buffer[offset + index] ^ mask[index % 4] : buffer[offset + index];
   }
@@ -411,6 +495,8 @@ function tryParseFrame(buffer) {
   let frame = null;
   if (opcode === 8) {
     frame = { type: "close" };
+  } else if (opcode === 9) {
+    frame = { type: "ping", payload };
   } else if (opcode === 1 || opcode === 2 || opcode === 0) {
     frame = { type: "data", opcode, payload, fin };
   } else {
@@ -495,7 +581,7 @@ function getRoomPoolBytes(room, isMedia) {
 }
 
 // Dual-Pool Eviction Engine: Independent quotas for Media vs Text + Pinned Protection
-function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = false) {
+function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = false, isUpdate = false) {
   if (!room || !Array.isArray(room.messages)) return true;
   removeExpiredMessages(room);
 
@@ -535,7 +621,7 @@ function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = fals
     let currentTextBytes = getRoomPoolBytes(room, false);
 
     while (
-      textCount >= MAX_ROOM_MESSAGES ||
+      (!isUpdate && textCount >= MAX_ROOM_MESSAGES) ||
       (currentTextBytes + incomingBytes > MAX_TEXT_POOL_BYTES) ||
       (getRoomTotalBytes(room) + incomingBytes > MAX_ROOM_MEMORY_BYTES)
     ) {
@@ -552,6 +638,14 @@ function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = fals
         // If all text messages are pinned, they have immunity. We never evict media for text chat!
         break;
       }
+    }
+
+    if (
+      (!isUpdate && textCount >= MAX_ROOM_MESSAGES) ||
+      (currentTextBytes + incomingBytes > MAX_TEXT_POOL_BYTES) ||
+      (getRoomTotalBytes(room) + incomingBytes > MAX_ROOM_MEMORY_BYTES)
+    ) {
+      return false;
     }
     return true;
   }
@@ -597,16 +691,22 @@ function handleClientAction(client, action) {
     }
   }
 
+  const reqClientMsgId = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
+
   // Anti-Spam: Rate check on 'create' messages (only DevAdmin is exempt — room admins are not)
   if (action.type === "create" && !client.isDevAdmin) {
     const safeText = String(action.text || "");
-    const isFileMessage = safeText.length > 50000; // Encrypted files are >50KB
+    const isFileMessage = action.isFile === true || safeText.length > 50000;
 
     if (isFileMessage) {
       // File counter: 15 per 30 seconds
       client.spamFileTimestamps = client.spamFileTimestamps.filter(t => now - t < SPAM_FILE_WINDOW_MS);
       if (client.spamFileTimestamps.length >= SPAM_FILE_MAX) {
-        sendJson(client.socket, { type: 'error', message: 'Too many files. Please wait a moment.' });
+        sendJson(client.socket, {
+          type: 'error',
+          message: 'Too many files (limit: 15 files per 30s). Please wait a moment.',
+          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+        });
         return;
       }
       client.spamFileTimestamps.push(now);
@@ -646,13 +746,18 @@ function handleClientAction(client, action) {
           sendJson(client.socket, {
             type: 'muted',
             message: `You have been muted for ${muteSec} seconds. All your messages have been removed.`,
-            mutedUntil: client.mutedUntil
+            mutedUntil: client.mutedUntil,
+            ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
           });
           return;
         }
 
         // STRIKE 1: Warning only
-        sendJson(client.socket, { type: 'error', message: '⚠️ Slow down! You are sending too fast.' });
+        sendJson(client.socket, {
+          type: 'error',
+          message: '⚠️ Slow down! You are sending too fast.',
+          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+        });
         return;
       }
       client.spamTextTimestamps.push(now);
@@ -662,6 +767,10 @@ function handleClientAction(client, action) {
   const room = getRoom(client.roomId);
 
   if (action.type === "setName") {
+    client.metaTimestamps = (client.metaTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
+    if (client.metaTimestamps.length >= 10) return;
+    client.metaTimestamps.push(now);
+
     const nextName = cleanText(action.name).slice(0, 28);
     client.name = nextName || client.name;
     const draft = room.typingDrafts.get(client.id);
@@ -680,7 +789,8 @@ function handleClientAction(client, action) {
       if (process.memoryUsage().heapUsed > SERVER_CRITICAL_HEAP_BYTES) {
         sendJson(client.socket, {
           type: 'error',
-          message: '⚠️ Server memory is temporarily at capacity. Please wait a moment.'
+          message: '⚠️ Server memory is temporarily at capacity. Please wait a moment.',
+          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
         });
         return;
       }
@@ -688,7 +798,11 @@ function handleClientAction(client, action) {
 
     const safeText = String(action.text || "");
     if (safeText.length > MAX_TEXT_LENGTH) {
-      sendJson(client.socket, { type: 'error', message: 'Message too large. Maximum file size is 5MB.' });
+      sendJson(client.socket, {
+        type: 'error',
+        message: 'Message too large. Maximum file size is 5MB.',
+        ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+      });
       return;
     }
     const text = safeText;
@@ -696,7 +810,11 @@ function handleClientAction(client, action) {
 
     const expiresInMs = parseExpiresInMs(action.expiresInMs);
     const createdAt = Date.now();
-    const isFile = typeof action.isFile === 'boolean' ? action.isFile : safeText.length > 40000;
+    // Enforce media pool classification for large payloads so clients cannot bypass media quotas
+    const isFile = safeText.length > 350000
+      ? true
+      : (typeof action.isFile === 'boolean' ? action.isFile : safeText.length > 40000);
+    const clientMsgId = reqClientMsgId;
     const message = {
       id: crypto.randomUUID(),
       text,
@@ -714,11 +832,14 @@ function handleClientAction(client, action) {
 
     // Calculate memory footprint and enforce room ceiling using Dual-Pool reservation
     const incomingBytes = calculateMessageBytes(message);
-    const hasSpace = evictRoomMemoryIfNeeded(room, incomingBytes, isFile);
+    const hasSpace = evictRoomMemoryIfNeeded(room, incomingBytes, isFile, false);
     if (!hasSpace) {
       sendJson(client.socket, {
         type: 'error',
-        message: '⚠️ Room file storage is full (50MB). Please unpin or remove older files before uploading.'
+        message: isFile
+          ? '⚠️ Room file storage is full (50MB). Please unpin or remove older files before uploading.'
+          : '⚠️ Room text storage is full. Please unpin or remove older messages.',
+        ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
       });
       return;
     }
@@ -726,7 +847,7 @@ function handleClientAction(client, action) {
     room.messages.push(message);
     room.lastActiveAt = Date.now();
     room.typingDrafts.delete(client.id);
-    broadcastNewMessage(room, message);
+    broadcastNewMessage(room, message, clientMsgId);
     broadcastTyping(room);
     return;
   }
@@ -752,7 +873,7 @@ function handleClientAction(client, action) {
     const deltaBytes = newBytes - oldBytes;
 
     if (deltaBytes > 0) {
-      const hasSpace = evictRoomMemoryIfNeeded(room, deltaBytes, isFile);
+      const hasSpace = evictRoomMemoryIfNeeded(room, deltaBytes, isFile, true);
       if (!hasSpace) {
         sendJson(client.socket, {
           type: 'error',
@@ -805,6 +926,10 @@ function handleClientAction(client, action) {
   }
 
   if (action.type === "pin") {
+    client.pinTimestamps = (client.pinTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
+    if (client.pinTimestamps.length >= 15) return;
+    client.pinTimestamps.push(now);
+
     if (!Array.isArray(room.pinnedMessageIds)) {
       room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
     }
@@ -820,6 +945,10 @@ function handleClientAction(client, action) {
   }
 
   if (action.type === "unpin") {
+    client.pinTimestamps = (client.pinTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
+    if (client.pinTimestamps.length >= 15) return;
+    client.pinTimestamps.push(now);
+
     if (!Array.isArray(room.pinnedMessageIds)) {
       room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
     }
@@ -892,10 +1021,57 @@ function parseCookies(req) {
   const cookieHeader = (req && req.headers && req.headers.cookie) || '';
   const cookies = {};
   cookieHeader.split(';').forEach(c => {
-    const [key, ...val] = c.trim().split('=');
-    if (key) cookies[key.trim()] = decodeURIComponent(val.join('='));
+    const trimmed = c.trim();
+    if (!trimmed) return;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) return;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const rawVal = trimmed.slice(eqIdx + 1);
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
   });
   return cookies;
+}
+
+function parseRequestUrl(req) {
+  try {
+    return new URL(req && req.url ? req.url : "/", "http://localhost");
+  } catch {
+    return null;
+  }
+}
+
+function readFormBody(req, res, maxBytes, onDone) {
+  let body = '';
+  let aborted = false;
+  req.on('data', chunk => {
+    if (aborted) return;
+    body += chunk.toString();
+    if (body.length > maxBytes) {
+      aborted = true;
+      res.writeHead(413, SECURITY_HEADERS);
+      res.end("Payload Too Large");
+      req.destroy();
+    }
+  });
+  req.on('end', () => {
+    if (aborted) return;
+    onDone(new URLSearchParams(body));
+  });
+}
+
+function generateAdminCsrfToken(adminToken) {
+  if (!adminToken || !DEVELOPER_ADMIN_SECRET) return '';
+  return crypto.createHmac('sha256', DEVELOPER_ADMIN_SECRET).update(`csrf:${adminToken}`).digest('hex');
+}
+
+function verifyAdminCsrfToken(adminToken, providedCsrf) {
+  if (!adminToken || !providedCsrf || !DEVELOPER_ADMIN_SECRET) return false;
+  const expected = generateAdminCsrfToken(adminToken);
+  return safeCompare(providedCsrf, expected);
 }
 
 function generateAdminToken() {
@@ -939,7 +1115,7 @@ function serveFile(req, res) {
     return;
   }
 
-  // Admin Actions: Force delete room, clear chat, prune empty rooms, broadcast announcement
+  // Admin Actions: Force delete room, clear chat, prune empty rooms, broadcast announcement (POST + CSRF only)
   if (requestedPath === "/admin/action") {
     const cookies = parseCookies(req);
     if (!verifyAdminToken(cookies.shareli_admin)) {
@@ -948,10 +1124,23 @@ function serveFile(req, res) {
       return;
     }
 
-    const processAction = (action, params) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { 'Allow': 'POST', ...SECURITY_HEADERS });
+      res.end("Method Not Allowed");
+      return;
+    }
+
+    readFormBody(req, res, 4096, (formData) => {
+      if (!verifyAdminCsrfToken(cookies.shareli_admin, formData.get("csrf") || "")) {
+        res.writeHead(403, SECURITY_HEADERS);
+        res.end("Invalid CSRF token");
+        return;
+      }
+
+      const action = formData.get("action");
       let successMsg = "done";
       if (action === "deleteRoom") {
-        const targetRoom = params.get("room");
+        const targetRoom = formData.get("room");
         if (targetRoom && targetRoom !== "public") {
           const room = rooms.get(targetRoom);
           if (room) {
@@ -963,7 +1152,7 @@ function serveFile(req, res) {
           }
         }
       } else if (action === "clearChat") {
-        const targetRoom = params.get("room");
+        const targetRoom = formData.get("room");
         if (targetRoom) {
           const room = rooms.get(targetRoom);
           if (room && room.messages.length > 0) {
@@ -976,7 +1165,7 @@ function serveFile(req, res) {
         }
       } else if (action === "pruneRooms") {
         let pruned = 0;
-        for (const [id, r] of rooms.entries()) {
+        for (const [id] of rooms.entries()) {
           if (id !== "public" && clientsInRoom(id).length === 0) {
             rooms.delete(id);
             pruned++;
@@ -984,7 +1173,7 @@ function serveFile(req, res) {
         }
         successMsg = `pruned_${pruned}`;
       } else if (action === "broadcast") {
-        const msg = String(params.get("message") || "").trim().slice(0, 300);
+        const msg = String(formData.get("message") || "").trim().slice(0, 300);
         if (msg) {
           broadcastToAll({ type: "broadcast", message: msg, timestamp: Date.now() });
           successMsg = "broadcasted";
@@ -993,22 +1182,7 @@ function serveFile(req, res) {
 
       res.writeHead(302, { 'Location': `/admin?success=${encodeURIComponent(successMsg)}`, ...SECURITY_HEADERS });
       res.end();
-    };
-
-    if (req.method === "POST") {
-      let body = '';
-      req.on('data', chunk => { body += chunk.toString(); if (body.length > 4096) req.destroy(); });
-      req.on('end', () => {
-        const formData = new URLSearchParams(body);
-        const action = formData.get("action");
-        processAction(action, formData);
-      });
-      return;
-    }
-
-    const urlParams = new URL(req.url || "/admin/action", `http://${req.headers.host || "localhost"}`).searchParams;
-    const action = urlParams.get("action");
-    processAction(action, urlParams);
+    });
     return;
   }
 
@@ -1021,8 +1195,8 @@ function serveFile(req, res) {
       return;
     }
 
-    const urlParams = new URL(req.url || "/admin/enter", `http://${req.headers.host || "localhost"}`);
-    const targetRoom = urlParams.searchParams.get("room") || "public";
+    const urlParams = parseRequestUrl(req);
+    const targetRoom = urlParams ? (urlParams.searchParams.get("room") || "public") : "public";
 
     // Generate a dev-mode token (HMAC-signed, 2 hour expiry) for WebSocket auth
     const devExpires = Date.now() + 2 * 60 * 60 * 1000;
@@ -1055,11 +1229,7 @@ function serveFile(req, res) {
       return;
     }
 
-    // Read POST body
-    let body = '';
-    req.on('data', chunk => { body += chunk.toString(); if (body.length > 1024) req.destroy(); });
-    req.on('end', () => {
-      const formData = new URLSearchParams(body);
+    readFormBody(req, res, 1024, (formData) => {
       const providedKey = formData.get('key') || '';
 
       if (!DEVELOPER_ADMIN_SECRET || !safeCompare(providedKey, DEVELOPER_ADMIN_SECRET)) {
@@ -1101,11 +1271,19 @@ function serveFile(req, res) {
   if (requestedPath === "/admin") {
     const cookies = parseCookies(req);
     const isAuthenticated = verifyAdminToken(cookies.shareli_admin);
-    const urlParams = new URL(req.url || "/admin", `http://${req.headers.host || "localhost"}`);
+    const urlParams = parseRequestUrl(req);
+    if (!urlParams) {
+      res.writeHead(400, SECURITY_HEADERS);
+      res.end("Bad Request");
+      return;
+    }
     const hasError = urlParams.searchParams.get("error") === "1";
 
     // Not authenticated — show login form
     if (!isAuthenticated) {
+      const loginWarning = !DEVELOPER_ADMIN_SECRET
+        ? '<div class="error-msg">⚠️ ADMIN_SECRET environment variable is not configured on this server.</div>'
+        : (hasError ? '<div class="error-msg">⚠️ Invalid admin secret key. Please try again.</div>' : '');
       const loginHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1140,7 +1318,7 @@ function serveFile(req, res) {
       <label for="key">Admin Secret Key</label>
       <input type="password" id="key" name="key" placeholder="Enter developer secret key" required autofocus>
       <button type="submit">Sign In to Dashboard</button>
-      ${hasError ? '<div class="error-msg">⚠️ Invalid admin secret key. Please try again.</div>' : ''}
+      ${loginWarning}
     </form>
     <a href="/" class="back-link">← Return to Shareli Chat</a>
   </div>
@@ -1204,6 +1382,7 @@ function serveFile(req, res) {
 
     // Escape HTML to prevent XSS in admin dashboard
     const escHtml = (str) => String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const csrfToken = escHtml(generateAdminCsrfToken(cookies.shareli_admin));
 
     // Relative time helper
     function timeAgo(ts) {
@@ -1237,10 +1416,10 @@ function serveFile(req, res) {
         ? `<a href="/admin/enter?room=${encodeURIComponent(id)}" class="btn-table-action btn-enter" title="Enter room as Dev Admin">▶ Enter</a>`
         : '';
       const clearBtn = msgCount > 0
-        ? `<a href="/admin/action?action=clearChat&room=${encodeURIComponent(id)}" data-confirm="Clear all ${msgCount} messages in room '${escHtml(id)}'?" class="btn-table-action btn-clear" title="Clear messages">⟳ Clear</a>`
+        ? `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="clearChat"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Clear all ${msgCount} messages in room '${escHtml(id)}'?" class="btn-table-action btn-clear" title="Clear messages">⟳ Clear</button></form>`
         : '';
       const deleteBtn = id !== 'public'
-        ? `<a href="/admin/action?action=deleteRoom&room=${encodeURIComponent(id)}" data-confirm="Terminate room '${escHtml(id)}'? All connected users will be disconnected." class="btn-table-action btn-delete" title="Terminate room">✕ Delete</a>`
+        ? `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="deleteRoom"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Terminate room '${escHtml(id)}'? All connected users will be disconnected." class="btn-table-action btn-delete" title="Terminate room">✕ Delete</button></form>`
         : '';
 
       const actions = [enterBtn, clearBtn, deleteBtn].filter(Boolean).join(' ');
@@ -1341,7 +1520,7 @@ function serveFile(req, res) {
     .badge-count{font-weight:700;color:#f3f4f8;background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:10px;font-size:0.75rem}
 
     /* Action Buttons in Table */
-    .btn-table-action{display:inline-block;padding:3px 8px;border-radius:6px;font-size:0.74rem;font-weight:600;text-decoration:none;transition:all 0.15s;margin:0 2px}
+    .btn-table-action{display:inline-block;padding:3px 8px;border-radius:6px;font-size:0.74rem;font-weight:600;text-decoration:none;transition:all 0.15s;margin:0 2px;cursor:pointer;font-family:inherit;line-height:1.3}
     .btn-enter{color:#34d399;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.25)}
     .btn-enter:hover{background:rgba(16,185,129,0.2)}
     .btn-clear{color:#fbbf24;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.25)}
@@ -1365,7 +1544,7 @@ function serveFile(req, res) {
 
     /* Maintenance Actions */
     .quick-actions{display:flex;flex-direction:column;gap:8px}
-    .btn-quick{display:flex;align-items:center;justify-content:center;gap:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);color:#e2e8f0;font-size:0.78rem;font-weight:600;padding:9px;border-radius:8px;text-decoration:none;transition:all 0.15s}
+    .btn-quick{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);color:#e2e8f0;font-size:0.78rem;font-weight:600;padding:9px;border-radius:8px;text-decoration:none;transition:all 0.15s;cursor:pointer;font-family:inherit}
     .btn-quick:hover{background:rgba(255,255,255,0.07);border-color:rgba(255,255,255,0.15)}
     .btn-quick.danger{color:#fca5a5;border-color:rgba(239,68,68,0.25);background:rgba(239,68,68,0.06)}
     .btn-quick.danger:hover{background:rgba(239,68,68,0.15);border-color:rgba(239,68,68,0.4)}
@@ -1508,6 +1687,7 @@ function serveFile(req, res) {
         <div class="tool-title">📢 Global Announcement</div>
         <p class="tool-desc">Broadcast an instant popup toast notification to every user currently online in all rooms.</p>
         <form method="POST" action="/admin/action">
+          <input type="hidden" name="csrf" value="${csrfToken}">
           <input type="hidden" name="action" value="broadcast">
           <textarea id="broadcast-msg" name="message" class="broadcast-textarea" placeholder="Type announcement message..." rows="3" maxlength="300" required></textarea>
           <div class="broadcast-row">
@@ -1522,8 +1702,17 @@ function serveFile(req, res) {
         <div class="tool-title">⚡ Quick Server Actions</div>
         <p class="tool-desc">Execute immediate room cleanup or maintenance routines.</p>
         <div class="quick-actions">
-          <a href="/admin/action?action=pruneRooms" data-confirm="Prune all inactive empty rooms with 0 users?" class="btn-quick">✂️ Prune Empty Rooms</a>
-          <a href="/admin/action?action=clearChat&room=public" data-confirm="Clear all messages in the public room?" class="btn-quick danger">🧹 Clear Public Chat</a>
+          <form method="POST" action="/admin/action">
+            <input type="hidden" name="csrf" value="${csrfToken}">
+            <input type="hidden" name="action" value="pruneRooms">
+            <button type="submit" data-confirm="Prune all inactive empty rooms with 0 users?" class="btn-quick">✂️ Prune Empty Rooms</button>
+          </form>
+          <form method="POST" action="/admin/action">
+            <input type="hidden" name="csrf" value="${csrfToken}">
+            <input type="hidden" name="action" value="clearChat">
+            <input type="hidden" name="room" value="public">
+            <button type="submit" data-confirm="Clear all messages in the public room?" class="btn-quick danger">🧹 Clear Public Chat</button>
+          </form>
         </div>
       </div>
 
@@ -1686,8 +1875,34 @@ function serveFile(req, res) {
 const server = http.createServer(serveFile);
 
 server.on("upgrade", (req, socket) => {
-  if (req.headers.upgrade !== "websocket") {
-    socket.destroy();
+  if (!req.headers.upgrade || req.headers.upgrade.toLowerCase() !== "websocket" || !req.headers["sec-websocket-key"]) {
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    return;
+  }
+
+  // CSWSH protection: if Origin header is sent by browser, require same host
+  const originHeader = req.headers.origin;
+  if (originHeader !== undefined) {
+    if (originHeader === "null") {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase().replace(/:(80|443)$/, '');
+      const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase().replace(/:(80|443)$/, '');
+      if (rawHost && originHost !== rawHost) {
+        socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+        return;
+      }
+    } catch {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+  }
+
+  const requestUrl = parseRequestUrl(req);
+  if (!requestUrl) {
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     return;
   }
 
@@ -1700,14 +1915,7 @@ server.on("upgrade", (req, socket) => {
   }
 
   // Whitelist internal/private IPs from per-IP limits (Render proxy router, localhost, 10.x, etc.)
-  const isPrivateOrProxy = 
-    clientIp === 'unknown' || 
-    clientIp === '127.0.0.1' || 
-    clientIp === '::1' || 
-    clientIp === '::ffff:127.0.0.1' ||
-    clientIp.startsWith('10.') || 
-    clientIp.startsWith('192.168.') ||
-    clientIp.startsWith('172.');
+  const isPrivateOrProxy = isTrustedProxyAddress(clientIp);
 
   if (!isPrivateOrProxy) {
     const ipCount = Array.from(clients.values()).filter(c => c.ip === clientIp).length;
@@ -1733,7 +1941,6 @@ server.on("upgrade", (req, socket) => {
     ].join("\r\n")
   );
 
-  const requestUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const providedAdminToken = requestUrl.searchParams.get("adminToken");
   const providedAuth = requestUrl.searchParams.get("auth");
   const room = getRoom(requestUrl.searchParams.get("room"), providedAdminToken, providedAuth);
@@ -1742,14 +1949,28 @@ server.on("upgrade", (req, socket) => {
   const id = sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID();
 
   // Authentication check for private room:
-  // If private room has an authHash, client MUST provide matching auth token.
+  // If private room has an authHash, client MUST provide matching auth token (with brute-force protection).
   let isAuthenticated = true;
+  let authRateLimited = false;
   if (room.id !== 'public' && room.authHash) {
-    isAuthenticated = !!(providedAuth && safeCompare(room.authHash, providedAuth));
+    const authKey = `${clientIp}:${room.id}`;
+    const authAttempt = roomAuthFailedAttempts.get(authKey);
+    if (authAttempt && authAttempt.count >= ROOM_AUTH_MAX_FAILED && (Date.now() - authAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS) {
+      isAuthenticated = false;
+      authRateLimited = true;
+    } else {
+      isAuthenticated = !!(providedAuth && safeCompare(room.authHash, providedAuth));
+      if (!isAuthenticated && providedAuth) {
+        const prev = authAttempt && (Date.now() - authAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS ? authAttempt : { count: 0 };
+        roomAuthFailedAttempts.set(authKey, { count: prev.count + 1, lastAttempt: Date.now() });
+      } else if (isAuthenticated) {
+        roomAuthFailedAttempts.delete(authKey);
+      }
+    }
   }
 
   // Close and cleanup any existing stale connection from this same session (e.g. WiFi <-> Cellular switch)
-  if (sessionId) {
+  if (sessionId && isAuthenticated) {
     for (const [existingConnId, existingClient] of clients.entries()) {
       if (existingClient.id === id) {
         const oldRoom = rooms.get(existingClient.roomId);
@@ -1764,10 +1985,9 @@ server.on("upgrade", (req, socket) => {
   // Developer admin: verified via shareli_dev_mode cookie (set by /admin/enter)
   let isDevAdmin = false;
   if (DEVELOPER_ADMIN_SECRET) {
-    const cookieHeader = req.headers.cookie || '';
-    const devCookie = cookieHeader.split(';').map(c => c.trim()).find(c => c.startsWith('shareli_dev_mode='));
-    if (devCookie) {
-      const devToken = decodeURIComponent(devCookie.split('=').slice(1).join('='));
+    const reqCookies = parseCookies(req);
+    const devToken = reqCookies.shareli_dev_mode;
+    if (devToken) {
       const parts = devToken.split(':');
       if (parts.length === 3 && parts[0] === 'dev') {
         const expires = parseInt(parts[1], 10);
@@ -1792,6 +2012,7 @@ server.on("upgrade", (req, socket) => {
     name: `Guest ${String(clients.size + 1).padStart(2, "0")}`,
     color: `hsl(${Math.floor(Math.random() * 360)} 70% 45%)`,
     messageBuffer: [],
+    messageBufferBytes: 0,
     // Anti-spam tracking
     spamTextTimestamps: [],   // Text message send times (10s window)
     spamFileTimestamps: [],   // File message send times (30s window)
@@ -1809,8 +2030,15 @@ server.on("upgrade", (req, socket) => {
       type: "authRequired",
       roomId: room.id,
       isPasswordProtected: true,
-      message: "Password required to enter this room."
+      message: authRateLimited
+        ? "Too many incorrect password attempts. Try again in a few minutes."
+        : "Password required to enter this room."
     });
+    sendWsControlFrame(socket, 8);
+    try { socket.end(); } catch {}
+    setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 1500);
     return;
   }
 
@@ -1840,45 +2068,86 @@ server.on("upgrade", (req, socket) => {
   room.lastActiveAt = Date.now();
   broadcastPresence(room.id);
 
-  let dataBuffer = Buffer.alloc(0);
+  let pendingChunks = [];
+  let pendingBytes = 0;
 
   socket.on("data", (chunk) => {
-    dataBuffer = Buffer.concat([dataBuffer, chunk]);
+    pendingBytes += chunk.length;
 
     // Memory protection: kill connection if buffer grows beyond safe limit (prevents OOM attack)
-    const MAX_BUFFER_SIZE = 15 * 1024 * 1024; // 15MB
-    if (dataBuffer.length > MAX_BUFFER_SIZE) {
+    if (pendingBytes > MAX_WS_BUFFER_BYTES) {
+      cleanupClient(connectionId, client, room);
       socket.destroy();
       return;
     }
+    pendingChunks.push(chunk);
 
-    while (dataBuffer.length > 0) {
-      const parsed = tryParseFrame(dataBuffer);
-      if (!parsed) break; // Wait for more data
-
-      dataBuffer = dataBuffer.subarray(parsed.bytesConsumed);
-
-      if (parsed.frame.type === "close") {
+    while (pendingBytes >= 2) {
+      const headerBuf = peekHeaderBytes(pendingChunks, Math.min(14, pendingBytes));
+      const needed = inspectFrameLength(headerBuf);
+      if (needed && typeof needed === "object" && needed.error) {
         cleanupClient(connectionId, client, room);
-        try {
-          socket.write(Buffer.from([0x88, 0x00]));
-        } catch {}
         socket.destroy();
         return;
       }
+      if (!needed || pendingBytes < needed) {
+        break; // Wait for complete frame before flattening chunks
+      }
 
-      if (parsed.frame.type === "data") {
-        client.messageBuffer.push(parsed.frame.payload);
-        if (parsed.frame.fin) {
-          const fullMessage = Buffer.concat(client.messageBuffer);
-          client.messageBuffer = [];
-          try {
-            const data = JSON.parse(fullMessage.toString("utf8"));
-            handleClientAction(client, data);
-          } catch {
-            // Invalid JSON, drop it
+      let dataBuffer = pendingChunks.length === 1 ? pendingChunks[0] : Buffer.concat(pendingChunks);
+      pendingChunks = [];
+      pendingBytes = 0;
+
+      while (dataBuffer.length > 0) {
+        const parsed = tryParseFrame(dataBuffer);
+        if (parsed && parsed.error) {
+          cleanupClient(connectionId, client, room);
+          socket.destroy();
+          return;
+        }
+        if (!parsed) break;
+
+        dataBuffer = dataBuffer.subarray(parsed.bytesConsumed);
+
+        if (parsed.frame.type === "close") {
+          cleanupClient(connectionId, client, room);
+          sendWsControlFrame(socket, 8);
+          socket.destroy();
+          return;
+        }
+
+        if (parsed.frame.type === "ping") {
+          sendWsControlFrame(socket, 10, parsed.frame.payload);
+          continue;
+        }
+
+        if (parsed.frame.type === "data") {
+          client.messageBufferBytes += parsed.frame.payload.length;
+          if (client.messageBufferBytes > MAX_WS_BUFFER_BYTES) {
+            cleanupClient(connectionId, client, room);
+            socket.destroy();
+            return;
+          }
+          client.messageBuffer.push(parsed.frame.payload);
+          if (parsed.frame.fin) {
+            const fullMessage = client.messageBuffer.length === 1
+              ? client.messageBuffer[0]
+              : Buffer.concat(client.messageBuffer);
+            client.messageBuffer = [];
+            client.messageBufferBytes = 0;
+            try {
+              const data = JSON.parse(fullMessage.toString("utf8"));
+              handleClientAction(client, data);
+            } catch {
+              // Invalid JSON, drop it
+            }
           }
         }
+      }
+
+      if (dataBuffer.length > 0) {
+        pendingChunks = [dataBuffer];
+        pendingBytes = dataBuffer.length;
       }
     }
   });
@@ -1892,7 +2161,20 @@ server.on("upgrade", (req, socket) => {
   });
 });
 
-setInterval(() => {
+const cleanupInterval = setInterval(() => {
+  const now = Date.now();
+  // Prune expired brute-force tracking entries to prevent unbounded Map growth
+  for (const [ip, attempt] of adminFailedAttempts.entries()) {
+    if (now - attempt.lastAttempt >= ADMIN_LOCKOUT_MS) {
+      adminFailedAttempts.delete(ip);
+    }
+  }
+  for (const [key, attempt] of roomAuthFailedAttempts.entries()) {
+    if (now - attempt.lastAttempt >= ROOM_AUTH_LOCKOUT_MS) {
+      roomAuthFailedAttempts.delete(key);
+    }
+  }
+
   // Prune any dead/destroyed sockets from memory
   for (const [clientId, c] of clients.entries()) {
     if (c.socket.destroyed || !c.socket.writable) {
@@ -1918,7 +2200,7 @@ setInterval(() => {
         rooms.delete(room.id);
       } else {
         // Private rooms → delete only after grace period expires
-        const idleMs = Date.now() - (room.lastActiveAt || room.createdAt);
+        const idleMs = now - (room.lastActiveAt || room.createdAt);
         if (idleMs >= PRIVATE_ROOM_GRACE_MS) {
           rooms.delete(room.id);
         }
@@ -1926,6 +2208,25 @@ setInterval(() => {
     }
   }
 }, 1000);
+
+function shutdownGracefully(signal) {
+  clearInterval(cleanupInterval);
+  for (const c of clients.values()) {
+    try {
+      sendWsControlFrame(c.socket, 8);
+      c.socket.end();
+      c.socket.destroy();
+    } catch {}
+  }
+  clients.clear();
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+process.on("SIGINT", () => shutdownGracefully("SIGINT"));
 
 server.listen(PORT, HOST, () => {
   console.log(`Share Text Live is running on port ${PORT}`);
