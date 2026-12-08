@@ -401,6 +401,7 @@ function parseMarkdown(text) {
 
 let socket;
 let clientId = "";
+let clientTabId = "";
 let isAdmin = false;
 let messages = [];
 let typingDrafts = [];
@@ -409,6 +410,71 @@ let typingTimer;
 let serverOffset = 0;
 let myColor = "#6366f1"; // updated from server hello
 const pendingMessages = new Map(); // pendingId → tempMessage, for reliable matching
+
+function hasPendingFileTransfer() {
+  if (socket && socket.bufferedAmount > 0) return true;
+  for (const msg of pendingMessages.values()) {
+    if (msg && msg.isFile) return true;
+  }
+  return false;
+}
+
+function getPendingTimeoutMs(isFile, payloadByteLen = 0) {
+  if (!isFile) return 18000;
+  // Large files (1MB–5MB) after base64/AES-GCM can take 35s+ end-to-end on cloud proxies / mobile
+  return Math.max(60000, Math.min(120000, 35000 + Math.ceil((payloadByteLen || 0) / 80000) * 1000));
+}
+
+function isConnectionHealthy(basePongMaxMs = 25000) {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !isConnected) return false;
+  const effectivePongMaxMs = hasPendingFileTransfer() ? Math.max(basePongMaxMs, 150000) : basePongMaxMs;
+  return (Date.now() - lastPongTime) <= effectivePongMaxMs;
+}
+
+function registerPendingMessage(tempMessage, timeoutMs = 18000) {
+  if (!tempMessage || !tempMessage.id) return;
+  if (tempMessage._failTimer) {
+    clearTimeout(tempMessage._failTimer);
+  }
+  tempMessage._socket = socket;
+  pendingMessages.set(tempMessage.id, tempMessage);
+  tempMessage._failTimer = setTimeout(() => {
+    if (!pendingMessages.has(tempMessage.id)) return;
+    pendingMessages.delete(tempMessage.id);
+    tempMessage.isFailed = true;
+    tempMessage.isPending = false;
+    delete tempMessage._failTimer;
+    renderMessages();
+  }, timeoutMs);
+}
+
+function clearAllPendingMessages() {
+  for (const msg of pendingMessages.values()) {
+    if (msg._failTimer) {
+      clearTimeout(msg._failTimer);
+      delete msg._failTimer;
+    }
+  }
+  pendingMessages.clear();
+}
+
+function failPendingMessagesForSocket(deadSocket) {
+  if (!deadSocket || pendingMessages.size === 0) return;
+  let changed = false;
+  for (const [pendingId, msg] of Array.from(pendingMessages.entries())) {
+    if (!msg._socket || msg._socket === deadSocket) {
+      if (msg._failTimer) {
+        clearTimeout(msg._failTimer);
+        delete msg._failTimer;
+      }
+      pendingMessages.delete(pendingId);
+      msg.isFailed = true;
+      msg.isPending = false;
+      changed = true;
+    }
+  }
+  if (changed) renderMessages();
+}
 let currentRoomId = getRoomIdFromUrl();
 let intentionalDisconnect = false;
 let isConnected = false;
@@ -820,6 +886,7 @@ function disconnect(options = {}) {
     s.onmessage = null;
     s.onerror = null;
     s.onclose = null;
+    failPendingMessagesForSocket(s);
     try {
       if (s.readyState === WebSocket.OPEN || s.readyState === WebSocket.CONNECTING) {
         s.close(1000, "leaving_room");
@@ -843,6 +910,7 @@ function forceReconnect(reason = "auto") {
     s.onmessage = null;
     s.onerror = null;
     s.onclose = null;
+    failPendingMessagesForSocket(s);
     try {
       if (s.readyState === WebSocket.OPEN) {
         s.close(1000, "force_reconnect");
@@ -881,6 +949,9 @@ async function connect(options = {}) {
     sessionId = generateSecureToken();
     localStorage.setItem("shareli_session_id", sessionId);
   }
+  if (!clientTabId) {
+    clientTabId = generateSecureToken().slice(0, 16);
+  }
 
   const queryParams = new URLSearchParams();
   if (currentRoomId !== "public") {
@@ -894,6 +965,7 @@ async function connect(options = {}) {
     }
   }
   queryParams.set("sessionId", sessionId);
+  queryParams.set("tabId", clientTabId);
 
   // Developer admin: handled via shareli_dev_mode cookie (set by /admin/enter)
   // Cookie is HttpOnly so JS can't read it, but browser sends it automatically
@@ -1000,7 +1072,27 @@ async function connect(options = {}) {
       if (idx !== -1) {
         messages[idx] = payload.message;
       } else {
-        messages.push(payload.message);
+        // Reconcile temp/failed optimistic message if it actually reached the server right before disconnect
+        const tempIdx = payload.message.authorId === clientId
+          ? messages.findIndex(m =>
+              typeof m.id === "string" &&
+              m.id.startsWith("temp-") &&
+              m.authorId === clientId &&
+              m.text === payload.message.text &&
+              Math.abs((m.createdAt || 0) - (payload.message.createdAt || 0)) < 30000
+            )
+          : -1;
+        if (tempIdx !== -1) {
+          const tempMsg = messages[tempIdx];
+          if (tempMsg._failTimer) {
+            clearTimeout(tempMsg._failTimer);
+            delete tempMsg._failTimer;
+          }
+          pendingMessages.delete(tempMsg.id);
+          messages[tempIdx] = payload.message;
+        } else {
+          messages.push(payload.message);
+        }
       }
       debouncedRenderMessages(isAtBottom);
     }
@@ -1019,6 +1111,10 @@ async function connect(options = {}) {
       let matched = false;
       if (payload.clientMsgId && pendingMessages.has(payload.clientMsgId)) {
         const tmp = pendingMessages.get(payload.clientMsgId);
+        if (tmp._failTimer) {
+          clearTimeout(tmp._failTimer);
+          delete tmp._failTimer;
+        }
         pendingMessages.delete(payload.clientMsgId);
         const idx = messages.findIndex(m => m.id === tmp.id);
         if (idx !== -1) messages[idx] = payload.message;
@@ -1027,6 +1123,10 @@ async function connect(options = {}) {
       } else {
         for (const [pendingId, tmp] of pendingMessages.entries()) {
           if (tmp.authorId === clientId) {
+            if (tmp._failTimer) {
+              clearTimeout(tmp._failTimer);
+              delete tmp._failTimer;
+            }
             pendingMessages.delete(pendingId);
             const idx = messages.findIndex(m => m.id === tmp.id);
             if (idx !== -1) messages[idx] = payload.message;
@@ -1122,6 +1222,10 @@ async function connect(options = {}) {
           targetPending = Array.from(pendingMessages.values()).pop();
         }
         if (targetPending) {
+          if (targetPending._failTimer) {
+            clearTimeout(targetPending._failTimer);
+            delete targetPending._failTimer;
+          }
           targetPending.isFailed = true;
           targetPending.isPending = false;
           pendingMessages.delete(targetPending.id);
@@ -1142,6 +1246,7 @@ async function connect(options = {}) {
   curSocket.addEventListener("close", () => {
     if (socket !== curSocket) return;
     stopHeartbeat();
+    failPendingMessagesForSocket(curSocket);
     scheduleReconnect();
   });
 
@@ -1163,15 +1268,17 @@ function startHeartbeat() {
       return;
     }
 
-    // If no pong or server message received for > 75s, connection is a zombie
-    // (75s threshold prevents false disconnects during large 5MB file downloads on 2G/3G mobile networks)
+    // If no pong or server message received for > 75s (150s during active large file transfer), connection is a zombie
     const timeSincePong = Date.now() - lastPongTime;
-    if (timeSincePong > 75000) {
+    if (!isConnectionHealthy(75000)) {
       console.warn("[Shareli] Heartbeat timeout: no response in", Math.round(timeSincePong / 1000), "s. Forcing reconnect.");
       stopHeartbeat();
       forceReconnect("heartbeat_timeout");
       return;
     }
+
+    // Avoid queuing redundant pings behind an actively draining large file frame
+    if (socket.bufferedAmount > 0) return;
 
     try {
       send({ type: "ping" });
@@ -1304,7 +1411,7 @@ function switchRoom(roomId, options = {}) {
 
   messages = [];
   typingDrafts = [];
-  pendingMessages.clear();
+  clearAllPendingMessages();
   lastTypingSentText = "";
   clientId = "";
   pinnedMessageIds = [];
@@ -1656,12 +1763,7 @@ function send(payload) {
 }
 
 async function waitForConnection(timeoutMs = 8000) {
-  const isHealthy = socket &&
-                    socket.readyState === WebSocket.OPEN &&
-                    isConnected &&
-                    (Date.now() - lastPongTime <= 25000);
-
-  if (isHealthy) {
+  if (isConnectionHealthy(25000)) {
     return true;
   }
 
@@ -1670,7 +1772,7 @@ async function waitForConnection(timeoutMs = 8000) {
 
   const startTime = Date.now();
   while (Date.now() - startTime < timeoutMs) {
-    if (socket && socket.readyState === WebSocket.OPEN && isConnected && (Date.now() - lastPongTime <= 25000)) {
+    if (isConnectionHealthy(25000)) {
       return true;
     }
     await new Promise(r => setTimeout(r, 100));
@@ -2196,7 +2298,6 @@ async function retryPendingMessage(messageId) {
   try {
     msg.isFailed = false;
     msg.isPending = true;
-    pendingMessages.set(messageId, msg);
     renderMessages();
 
     const connected = await waitForConnection(6000);
@@ -2208,6 +2309,8 @@ async function retryPendingMessage(messageId) {
       return;
     }
 
+    msg.authorId = clientId || msg.authorId;
+    msg.authorColor = myColor;
     const encryptedText = await encryptText(msg.text);
     const payload = {
       type: "create",
@@ -2228,15 +2331,7 @@ async function retryPendingMessage(messageId) {
       return;
     }
 
-    setTimeout(() => {
-      if (!pendingMessages.has(messageId)) return;
-      const pendingMsg = pendingMessages.get(messageId);
-      if (pendingMsg) {
-        pendingMsg.isFailed = true;
-        pendingMsg.isPending = false;
-        renderMessages();
-      }
-    }, 18000);
+    registerPendingMessage(msg, getPendingTimeoutMs(Boolean(msg.isFile), encryptedText.length));
   } finally {
     delete msg.isRetrying;
   }
@@ -3588,24 +3683,14 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
     expiresAt: null,
     isPending: true
   };
-  pendingMessages.set(pendingId, tempMessage);
+  registerPendingMessage(tempMessage, getPendingTimeoutMs(true, encryptedText.length));
   messages.push(tempMessage);
   renderMessages();
-
-  setTimeout(() => {
-    if (!pendingMessages.has(pendingId)) return;
-    const msg = pendingMessages.get(pendingId);
-    if (msg) {
-      msg.isFailed = true;
-      msg.isPending = false;
-      renderMessages();
-    }
-  }, 25000);
 
   // Monitor WebSocket network buffer
   if (socket && typeof socket.bufferedAmount === "number" && socket.bufferedAmount > 0) {
     const startBuffered = socket.bufferedAmount;
-    const maxBufferWait = Date.now() + 90000;
+    const maxBufferWait = Date.now() + 120000;
     await new Promise((resolve) => {
       const checkInterval = setInterval(() => {
         const currentBuffered = socket ? socket.bufferedAmount : 0;
@@ -4533,7 +4618,7 @@ newRoomButton.addEventListener("click", () => {
     roomSwitchInProgress = true;
     messages = [];
     typingDrafts = [];
-    pendingMessages.clear();
+    clearAllPendingMessages();
     lastTypingSentText = "";
     reportedSeenIds.clear();
     pendingSeenBatch.clear();
@@ -4752,26 +4837,15 @@ messageForm.addEventListener("submit", async (event) => {
     expiresAt: null, // Don't start timer until server confirms
     isPending: true
   };
-  pendingMessages.set(pendingId, tempMessage);
+  registerPendingMessage(tempMessage, getPendingTimeoutMs(Boolean(snapshotAttachment), encryptedText.length));
   messages.push(tempMessage);
   renderMessages();
-
-  // Timeout: if server doesn't confirm within 18s, mark as failed visually
-  setTimeout(() => {
-    if (!pendingMessages.has(pendingId)) return; // already confirmed
-    const msg = pendingMessages.get(pendingId);
-    if (msg) {
-      msg.isFailed = true;
-      msg.isPending = false;
-      renderMessages();
-    }
-  }, 18000);
 
   // Track network upload progress for attachments before resetting composer controls
   if (snapshotAttachment) {
     if (socket && typeof socket.bufferedAmount === "number" && socket.bufferedAmount > 0) {
       const startBuffered = socket.bufferedAmount;
-      const maxWait = Date.now() + 90000;
+      const maxWait = Date.now() + 120000;
       await new Promise((resolve) => {
         const checkInterval = setInterval(() => {
           const currentBuffered = socket ? socket.bufferedAmount : 0;
@@ -5020,19 +5094,9 @@ async function startVoiceRecording() {
       expiresAt: null,
       isPending: true
     };
-    pendingMessages.set(pendingId, tempMessage);
+    registerPendingMessage(tempMessage, getPendingTimeoutMs(true, encryptedText.length));
     messages.push(tempMessage);
     renderMessages();
-
-    setTimeout(() => {
-      if (!pendingMessages.has(pendingId)) return;
-      const msg = pendingMessages.get(pendingId);
-      if (msg) {
-        msg.isFailed = true;
-        msg.isPending = false;
-        renderMessages();
-      }
-    }, 25000);
 
     resetSendButtonState();
     showToast("🎙️ Voice note sent!");
@@ -5175,10 +5239,21 @@ if (localStorage.getItem("shareli-notif") === "true" && !localStorage.getItem(NO
 }
 let notificationsEnabled = notifPrefs.enabled; // keep for backward compat with showBrowserNotification guard
 
+function isNotificationApiSupported() {
+  return typeof window !== "undefined" && typeof window.Notification !== "undefined";
+}
+
+function isIosDevice() {
+  if (typeof navigator === "undefined") return false;
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
 function updateNotifUI() {
   if (!notifToggle) return;
   const notifLabel = document.getElementById("notif-label");
-  if (notifPrefs.enabled && Notification.permission === "granted") {
+  const isGranted = isNotificationApiSupported() && Notification.permission === "granted";
+  if (notifPrefs.enabled && isGranted) {
     notifToggle.classList.add("notif-active");
     if (notifLabel) notifLabel.textContent = "Notification settings";
   } else {
@@ -5260,8 +5335,21 @@ if (notifVibrateToggle) {
 if (notifToggle) {
   notifToggle.addEventListener("click", async (e) => {
     e.stopPropagation();
-    if (!("Notification" in window)) {
-      showToast("Your browser doesn't support notifications");
+    if (!isNotificationApiSupported()) {
+      showToast(
+        isIosDevice()
+          ? "On iPhone/iPad, tap Share → Add to Home Screen first to enable notifications."
+          : "Your browser doesn't support notifications",
+        4500
+      );
+      return;
+    }
+    if (Notification.permission === "denied") {
+      notifPrefs.enabled = false;
+      notificationsEnabled = false;
+      saveNotifPrefs(notifPrefs);
+      updateNotifUI();
+      showToast("Notifications are blocked in your browser/phone settings. Please allow notifications for Shareli.", 4500);
       return;
     }
     // Request permission if not granted yet
@@ -5273,6 +5361,10 @@ if (notifToggle) {
         notificationsEnabled = true;
         showToast("Notifications enabled!");
       } else {
+        notifPrefs.enabled = false;
+        notificationsEnabled = false;
+        saveNotifPrefs(notifPrefs);
+        updateNotifUI();
         showToast("Notification permission denied");
         return;
       }
@@ -5310,27 +5402,34 @@ if (muteRoomBtn) {
   });
 }
 
-// Play synthetic beep sound for notification
+let notifAudioCtx = null;
+
+// Play synthetic beep sound for notification (reuses shared AudioContext to avoid hardware limit)
 function playNotificationSound() {
-  if (typeof window.AudioContext !== "undefined" || typeof window.webkitAudioContext !== "undefined") {
-    try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioContext();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(600, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(800, ctx.currentTime + 0.1);
-      gain.gain.setValueAtTime(0, ctx.currentTime);
-      gain.gain.linearRampToValueAtTime(0.5, ctx.currentTime + 0.05);
-      gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.15);
-      osc.start(ctx.currentTime);
-      osc.stop(ctx.currentTime + 0.2);
-    } catch (e) {
-      // Ignore audio errors
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (typeof AudioCtx === "undefined") return;
+  try {
+    if (!notifAudioCtx || notifAudioCtx.state === "closed") {
+      notifAudioCtx = new AudioCtx();
     }
+    if (notifAudioCtx.state === "suspended") {
+      notifAudioCtx.resume().catch(() => {});
+    }
+    const ctx = notifAudioCtx;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(600, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(800, ctx.currentTime + 0.1);
+    gain.gain.setValueAtTime(0, ctx.currentTime);
+    gain.gain.linearRampToValueAtTime(0.5, ctx.currentTime + 0.05);
+    gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.15);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.2);
+  } catch (e) {
+    // Ignore audio errors
   }
 }
 
@@ -5357,7 +5456,7 @@ async function showBrowserNotification(message) {
   // If tab is visible, don't show OS notification popup, just rely on the sound/UI
   if (!document.hidden) return;
 
-  if (Notification.permission !== "granted") return;
+  if (!isNotificationApiSupported() || Notification.permission !== "granted") return;
 
   // Trigger vibration directly (notification API vibrate is unreliable on Android)
   if (notifPrefs.vibrate && navigator.vibrate) {
@@ -5380,15 +5479,20 @@ async function showBrowserNotification(message) {
   }
 
   try {
-    // Use Service Worker notification (works on mobile + desktop)
-    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-      const registration = await navigator.serviceWorker.ready;
-      await registration.showNotification("Shareli", options);
-      return;
+    // Use Service Worker notification (works on mobile even on first load without controller yet)
+    if ('serviceWorker' in navigator) {
+      const registration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 3000))
+      ]).catch(() => null);
+      if (registration && typeof registration.showNotification === 'function') {
+        await registration.showNotification("Shareli", options);
+        return;
+      }
     }
 
     // Fallback: try direct Notification constructor (desktop only)
-    if (typeof Notification !== "undefined") {
+    if (isNotificationApiSupported()) {
       const notif = new Notification("Shareli", options);
       notif.onclick = () => {
         window.focus();
@@ -5617,11 +5721,7 @@ function checkAndRecoverConnection(reason) {
   const isConnecting = socket && socket.readyState === WebSocket.CONNECTING;
   if (isConnecting) return;
 
-  const isStale = !socket ||
-                  socket.readyState !== WebSocket.OPEN ||
-                  !isConnected ||
-                  (now - lastPongTime > 25000);
-  if (isStale) {
+  if (!isConnectionHealthy(25000)) {
     console.log(`[Shareli] ${reason}: connection was not healthy. Reconnecting...`);
     forceReconnect(reason);
   }

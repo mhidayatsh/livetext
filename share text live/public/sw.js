@@ -1,9 +1,9 @@
-const CACHE_NAME = 'shareli-cache-v64';
+const CACHE_NAME = 'shareli-cache-v66';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
-  '/styles.css?v=64',
-  '/app.js?v=64',
+  '/styles.css?v=66',
+  '/app.js?v=66',
   '/styles.css',
   '/app.js',
   '/manifest.json',
@@ -29,7 +29,7 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
 
-// Activate Event: Clean up all old caches
+// Activate Event: Clean up all old caches and claim open tabs immediately
 self.addEventListener('activate', (event) => {
   const cacheWhitelist = [CACHE_NAME];
   event.waitUntil(
@@ -42,10 +42,8 @@ self.addEventListener('activate', (event) => {
           }
         })
       );
-    })
+    }).then(() => self.clients.claim())
   );
-  // Ensure that the new service worker takes control immediately across all tabs.
-  self.clients.claim();
 });
 
 // Fetch Event: Smart routing

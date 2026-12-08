@@ -244,7 +244,10 @@ function cleanupClient(connectionId, client, room) {
   if (!clients.has(connectionId)) return;
   clients.delete(connectionId);
   if (room) {
-    room.typingDrafts.delete(client.id);
+    const stillConnectedInRoom = clientsInRoom(room.id).some((c) => c.id === client.id);
+    if (!stillConnectedInRoom) {
+      room.typingDrafts.delete(client.id);
+    }
     broadcastPresence(room.id);
     broadcastTyping(room);
 
@@ -277,17 +280,24 @@ function broadcastToAll(payload) {
 
 function broadcastPresence(roomId) {
   const roomClients = clientsInRoom(roomId);
+  const uniqueUsers = new Map();
+  for (const client of roomClients) {
+    if (!uniqueUsers.has(client.id)) {
+      uniqueUsers.set(client.id, {
+        id: client.id,
+        name: client.name,
+        color: client.color,
+        isDevAdmin: client.isDevAdmin || false
+      });
+    }
+  }
+  const users = Array.from(uniqueUsers.values());
 
   broadcastToRoom(roomId, {
     type: "presence",
     roomId,
-    count: roomClients.length,
-    users: roomClients.map((client) => ({
-      id: client.id,
-      name: client.name,
-      color: client.color,
-      isDevAdmin: client.isDevAdmin || false
-    }))
+    count: users.length,
+    users
   });
 }
 
@@ -488,8 +498,21 @@ function tryParseFrame(buffer) {
   }
 
   const payload = Buffer.allocUnsafe(length);
-  for (let index = 0; index < length; index += 1) {
-    payload[index] = masked ? buffer[offset + index] ^ mask[index % 4] : buffer[offset + index];
+  if (masked) {
+    const m0 = mask[0], m1 = mask[1], m2 = mask[2], m3 = mask[3];
+    let index = 0;
+    const alignedEnd = length - (length & 3);
+    for (; index < alignedEnd; index += 4) {
+      payload[index] = buffer[offset + index] ^ m0;
+      payload[index + 1] = buffer[offset + index + 1] ^ m1;
+      payload[index + 2] = buffer[offset + index + 2] ^ m2;
+      payload[index + 3] = buffer[offset + index + 3] ^ m3;
+    }
+    for (; index < length; index += 1) {
+      payload[index] = buffer[offset + index] ^ mask[index & 3];
+    }
+  } else {
+    buffer.copy(payload, 0, offset, offset + length);
   }
 
   let frame = null;
@@ -1946,6 +1969,8 @@ server.on("upgrade", (req, socket) => {
   const room = getRoom(requestUrl.searchParams.get("room"), providedAdminToken, providedAuth);
   const connectionId = crypto.randomUUID();
   const sessionId = requestUrl.searchParams.get("sessionId");
+  const rawTabId = requestUrl.searchParams.get("tabId");
+  const tabId = rawTabId ? String(rawTabId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
   const id = sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID();
 
   // Authentication check for private room:
@@ -1969,15 +1994,22 @@ server.on("upgrade", (req, socket) => {
     }
   }
 
-  // Close and cleanup any existing stale connection from this same session (e.g. WiFi <-> Cellular switch)
+  // Close and cleanup existing stale connection from this same tab/instance (e.g. WiFi <-> Cellular switch),
+  // while allowing distinct browser tabs with different tabIds to stay connected concurrently.
+  let inheritedColor = null;
   if (sessionId && isAuthenticated) {
     for (const [existingConnId, existingClient] of clients.entries()) {
       if (existingClient.id === id) {
-        const oldRoom = rooms.get(existingClient.roomId);
-        cleanupClient(existingConnId, existingClient, oldRoom);
-        try {
-          existingClient.socket.destroy();
-        } catch {}
+        if (!inheritedColor && existingClient.color) {
+          inheritedColor = existingClient.color;
+        }
+        if ((!tabId && !existingClient.tabId) || (tabId && existingClient.tabId === tabId)) {
+          const oldRoom = rooms.get(existingClient.roomId);
+          cleanupClient(existingConnId, existingClient, oldRoom);
+          try {
+            existingClient.socket.destroy();
+          } catch {}
+        }
       }
     }
   }
@@ -2005,12 +2037,13 @@ server.on("upgrade", (req, socket) => {
   const client = {
     connectionId,
     id,
+    tabId,
     socket,
     ip: clientIp,
     roomId: room.id,
     isAuthenticated,
     name: `Guest ${String(clients.size + 1).padStart(2, "0")}`,
-    color: `hsl(${Math.floor(Math.random() * 360)} 70% 45%)`,
+    color: inheritedColor || `hsl(${Math.floor(Math.random() * 360)} 70% 45%)`,
     messageBuffer: [],
     messageBufferBytes: 0,
     // Anti-spam tracking

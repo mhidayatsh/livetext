@@ -288,8 +288,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=64/);
-  assert.match(html, /\/styles\.css\?v=64/);
+  assert.match(html, /\/app\.js\?v=66/);
+  assert.match(html, /\/styles\.css\?v=66/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -603,6 +603,59 @@ test('Frontend app.js and sw.js safety checks', async () => {
   const stylesCss = fs.readFileSync(path.join(ROOT_DIR, 'public', 'styles.css'), 'utf8');
   assert.match(stylesCss, /\.action-buttons-grid\s*\{[^}]*minmax\(0,\s*1fr\)/, 'action-buttons-grid must constrain tracks with minmax(0, 1fr)');
   assert.match(stylesCss, /\.expires-label\s*\{[^}]*white-space:\s*nowrap/, 'expires-label must not wrap onto two lines');
+
+  assert.match(appJs, /function isNotificationApiSupported\(/, 'app.js must guard Notification API availability');
+  assert.doesNotMatch(appJs, /navigator\.serviceWorker\.controller\s*\)/, 'showBrowserNotification must not require SW controller on first load');
+  assert.match(appJs, /Notification\.permission\s*===\s*["']denied["']/, 'app.js must handle denied notification permission explicitly');
+  assert.match(appJs, /function failPendingMessagesForSocket\(/, 'app.js must fail pending messages from closed sockets');
+  assert.match(appJs, /function getPendingTimeoutMs\(/, 'app.js must scale timeout for large file uploads');
+  assert.match(appJs, /function isConnectionHealthy\(/, 'app.js must protect active uploads from premature reconnect');
+});
+
+test('Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly', async () => {
+  const room = `bigfile-${crypto.randomBytes(4).toString('hex')}`;
+  const client = await connectWs(`/?room=${room}`);
+  await client.waitForMessage(m => m.type === 'hello');
+
+  // 1,600,003 bytes -> guarantees unaligned 4-byte XOR tail on server frame parser
+  const payloadText = 'B'.repeat(1600003);
+  client.sendJson({ type: 'create', text: payloadText, isFile: true, clientMsgId: 'big-1', expiresInMs: 120000 });
+  const ack = await client.waitForMessage(m => m.type === 'newMessage' && m.clientMsgId === 'big-1', 10000);
+  assert.equal(ack.message.isFile, true);
+  assert.equal(ack.message.text.length, 1600003);
+
+  client.close();
+});
+
+test('Multi-tab sessionId with distinct tabIds preserves both connections while same tabId replaces stale socket', async () => {
+  const room = `multitab-${crypto.randomBytes(4).toString('hex')}`;
+  const sessionId = `sess-${crypto.randomBytes(6).toString('hex')}`;
+
+  const tab1 = await connectWs(`/?room=${room}&sessionId=${sessionId}&tabId=tabA`);
+  const hello1 = await tab1.waitForMessage(m => m.type === 'hello');
+
+  const tab2 = await connectWs(`/?room=${room}&sessionId=${sessionId}&tabId=tabB`);
+  const hello2 = await tab2.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello1.clientId, hello2.clientId);
+
+  // Presence count stays 1 (deduplicated by clientId) and tab1 stays alive & receives messages
+  const presence = await tab2.waitForMessage(m => m.type === 'presence');
+  assert.equal(presence.count, 1);
+
+  tab2.sendJson({ type: 'create', text: 'from-tab-2', clientMsgId: 'mt-1', expiresInMs: 120000 });
+  const recvOnTab1 = await tab1.waitForMessage(m => m.type === 'newMessage' && m.clientMsgId === 'mt-1');
+  assert.equal(recvOnTab1.message.text, 'from-tab-2');
+
+  // Reconnecting with same sessionId AND same tabId replaces tab1 cleanly while keeping tab2 alive
+  const tab1Reconnected = await connectWs(`/?room=${room}&sessionId=${sessionId}&tabId=tabA`);
+  await tab1Reconnected.waitForMessage(m => m.type === 'hello');
+  tab2.sendJson({ type: 'create', text: 'after-reconnect', clientMsgId: 'mt-2', expiresInMs: 120000 });
+  const recvOnReconnected = await tab1Reconnected.waitForMessage(m => m.type === 'newMessage' && m.clientMsgId === 'mt-2');
+  assert.equal(recvOnReconnected.message.text, 'after-reconnect');
+
+  tab1.close();
+  tab2.close();
+  tab1Reconnected.close();
 });
 
 test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId error instead of text mute', async () => {
