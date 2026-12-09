@@ -3,14 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Shareli Privacy Policy — Learn how our zero-knowledge architecture protects you: no personal data collected, no cookies, and all messages self-destruct fast." />
+    <meta name="description" content="How Shareli handles temporary messages, public and private rooms, browser storage, and connection metadata." />
     <meta name="robots" content="index, follow" />
     <link rel="canonical" href="https://shareli.online/privacy.html" />
-    <meta property="og:title" content="Privacy Policy | Shareli — Zero Data Retention" />
-    <meta property="og:description" content="Shareli collects no personal data, uses no tracking cookies, and stores no messages permanently. Read our full privacy policy." />
+    <meta property="og:title" content="Privacy Policy | Shareli" />
+    <meta property="og:description" content="Read how Shareli handles temporary messages, browser preferences and connection metadata." />
     <meta property="og:url" content="https://shareli.online/privacy.html" />
     <meta property="og:type" content="website" />
-    <title>Privacy Policy | Shareli — Zero Data Retention & No Tracking</title>
+    <title>Privacy Policy | Shareli</title>
     <link rel="stylesheet" href="styles.css" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
@@ -55,26 +55,26 @@
 
       <div class="page-hero">
         <h1>Privacy Policy</h1>
-        <p>Shareli is built around a single privacy principle: <strong>your data belongs to you</strong>. We do not collect, sell, or store your personal information.</p>
+        <p>Shareli is built around a single privacy principle: <strong>your data belongs to you</strong>. No account is required. This page describes the data used to deliver messages and protect the service.</p>
       </div>
-      <p class="last-updated">Last updated: August 2026</p>
+      <p class="last-updated">Last updated: December 9, 2026</p>
 
       <div class="highlight-box">
-        <p>🔒 <strong>Summary:</strong> Shareli collects no personal data, uses no tracking cookies, stores no messages permanently, and cannot read your encrypted content. All data self-destructs.</p>
+        <p>🔒 <strong>Summary:</strong> Public rooms are accessible to everyone. Private-room content is encrypted in your browser. Server message storage is temporary; browser drafts and downloaded copies have separate lifetimes.</p>
       </div>
 
       <h2>1. What Information We Collect</h2>
-      <p>We collect <strong>no personal information</strong>. You do not need to provide a name, email address, phone number, or any other personal detail to use Shareli. When you connect to Shareli, the server assigns you a temporary anonymous display name (e.g. "Guest 04") that is discarded when you disconnect.</p>
+      <p>We process connection metadata, room membership, display names and messages to operate the service. You do not need to provide a name, email address, phone number, or any other personal detail to use Shareli. When you connect to Shareli, the server assigns you a temporary anonymous display name (e.g. "Guest 04") while your connection is active. A chosen nickname can also appear on retained messages until they expire or are deleted.</p>
 
       <h2>2. How We Handle Your Messages and Files</h2>
       <p>All messages and files shared through Shareli are:</p>
       <ul>
-        <li>Encrypted in your browser using AES-GCM 256-bit encryption before being transmitted.</li>
+        <li>Encrypted in supported secure browsers using AES-GCM 256-bit encryption. Private-room sending stops if encryption fails. The public room uses a publicly known key and provides no content confidentiality; on insecure local-network HTTP it can operate without encryption.</li>
         <li>Stored only in the server's RAM (temporary memory) — never written to a database or permanent disk storage.</li>
-        <li>Automatically deleted when the self-destruct timer you set expires.</li>
+        <li>Removed from server memory when their timer expires. The Keep option retains messages for at most six hours. Pinning protects against capacity eviction but does not extend the selected timer; other messages may be removed sooner when room capacity is reached.</li>
         <li>Permanently lost when the server restarts — there is no backup or recovery mechanism by design.</li>
       </ul>
-      <p>The server never has access to the encryption keys used to protect your content. Keys are generated in your browser and exist only in the room URL that you share with your recipients.</p>
+      <p>Private-room keys are derived in the browser from a room-link fragment or password. The fragment is not part of the HTTP request; a separate authentication proof is sent for protected rooms. Anyone with the required link or password can read the room. Recipients can save copies, so server expiry cannot erase downloads or screenshots. The public room is not private.</p>
 
       <h2>3. Cookies and Tracking</h2>
       <p>Shareli does <strong>not</strong> use:</p>
@@ -89,16 +89,16 @@
         <li><strong>Display name</strong> — your chosen nickname for chat rooms</li>
         <li><strong>Theme preference</strong> — dark or light mode selection</li>
         <li><strong>Notification settings</strong> — sound, browser notification, and mute preferences</li>
-        <li><strong>Room admin tokens</strong> — encrypted tokens that identify you as the creator of private rooms you created</li>
-        <li><strong>Message drafts</strong> — unsent text is temporarily saved so you don't lose it on page refresh</li>
+        <li><strong>Room admin tokens</strong> — credentials saved locally and sent to the server to authorize room administration</li>
+        <li><strong>Message drafts</strong> — unsent text is saved locally without an automatic expiry so it can survive refresh; sending or clearing it removes the draft</li>
       </ul>
-      <p>None of this data is ever transmitted to our server. It stays entirely on your device and can be cleared at any time by clearing your browser's site data.</p>
+      <p>Display names, session identifiers and admin credentials are transmitted when needed. Theme and notification preferences stay local. Live draft preview is off by default; enabling it shares a short preview with others in the room before you press Send. Shared files imported through the operating system are staged in browser storage until the app imports them for review. Clear browser site data to remove local preferences, drafts and cached app resources. Administrator login uses a session cookie.</p>
 
       <h2>4. Server Logs</h2>
-      <p>Our hosting provider (Render) may collect basic server access logs (IP address, request timestamps, HTTP status codes) as part of normal infrastructure operation. These logs are managed by Render under their own privacy policy and are not used by Shareli for any purpose.</p>
+      <p>The application keeps IP addresses in memory for daily unique-visitor counts, connection limits and abuse prevention; the daily count resets on the next day. Rate-limit records expire after inactivity. Our hosting provider (Render) may collect basic server access logs (IP address, request timestamps, HTTP status codes) as part of normal infrastructure operation. These logs are managed by Render under their own privacy policy and are not used by Shareli for any purpose.</p>
 
       <h2>5. Third-Party Services</h2>
-      <p>Shareli loads fonts from Google Fonts and syntax highlighting libraries from CDN providers. These external requests may result in your IP address being visible to those providers. No personal data is shared with these services by Shareli.</p>
+      <p>Shareli loads fonts from Google Fonts and syntax highlighting libraries from CDN providers. These external requests may result in your IP address being visible to those providers. These providers receive normal request metadata, including your IP address.</p>
 
       <h2>6. Browser Permissions</h2>
       <p>Shareli may request the following optional browser permissions:</p>

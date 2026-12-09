@@ -1,6 +1,6 @@
 # 🚀 Shareli
 
-> **Ephemeral, zero-trace, end-to-end encrypted live text, voice notes, and file sharing with no database and no sign-up.**
+> **Ephemeral text, voice notes, and file sharing with encrypted private rooms, RAM-only message storage, and no sign-up.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B-green.svg)](https://nodejs.org/)
@@ -18,14 +18,14 @@
 
 ## ✨ Features
 
-- 🔐 **End-to-End Encryption (E2EE):** AES-GCM 256-bit client-side encryption via WebCrypto API. Server never sees plaintext.
+- 🔐 **End-to-End Encryption (E2EE):** AES-GCM 256-bit client-side encryption via WebCrypto API. Private rooms fail closed if encryption is unavailable. The public room uses a publicly known key and provides no confidentiality.
 - 🎤 **Encrypted Voice Notes:** Record and transmit in-browser audio messages with inline playback.
 - 📎 **File & Image Sharing:** Transfer images (with lightbox preview) and files up to 5MB.
 - 📤 **Multi-File Upload:** Send multiple files in batch with real-time transfer progress.
 - ⏱️ **Self-Destructing Timers:** 10s, 30s, 2m, 10m, or keep up to 6 hours. Spliced out of RAM upon expiry.
 - 📌 **Message Pinning:** Pin crucial snippets or links to the top of the room.
 - ✏️ **Edit & Delete:** Edit or remove your own messages in real time.
-- 💬 **Live Typing Indicators:** Real-time character-by-character typing previews across connected peers.
+- 💬 **Live Typing Indicators:** Optional live draft previews, off by default; separate preferences for public and private rooms.
 - 📱 **QR Code Room Sync:** Instant cross-device pairing via QR code generation and built-in camera scanner.
 - 🔒 **Password-Protected Rooms:** Client-side PBKDF2 (200,000 iterations) key derivation.
 - 🌗 **Dark / Light Theme:** Seamless theme toggling with zero flash of unstyled content.
@@ -39,12 +39,12 @@
 ### 1. Client-Side Encryption
 All encryption and decryption happens inside the user's browser using the native **WebCrypto API** (`crypto.subtle`). 
 - **Cipher:** `AES-GCM` with a 256-bit key.
-- **IV (Initialization Vector):** A fresh, cryptographically secure 12-byte random IV (`crypto.getRandomValues`) is generated for every single message, preventing replay attacks and pattern analysis.
+- **IV (Initialization Vector):** A fresh, cryptographically secure 12-byte random IV (`crypto.getRandomValues`) is generated for every single message, avoiding IV reuse. Create-request deduplication separately protects retry delivery; IV randomness alone does not prevent replay.
 
 ### 2. URL Hash Key Distribution (Zero-Knowledge)
 - In private rooms, the decryption key is embedded in the URL fragment: `https://shareli.online/#key=...`
 - Per **RFC 3986**, URL hash fragments are handled exclusively by the client browser and are **never sent to the server** in HTTP request lines, headers, or WebSocket handshakes.
-- The server physically cannot decrypt any payload it relays.
+- The server does not receive private-room decryption keys. Public-room content is readable by anyone with the public key; room IDs, membership and other metadata are visible to the server.
 
 ### 3. Password Rooms (PBKDF2)
 When password protection is enabled, the encryption key is derived client-side using:
@@ -55,7 +55,7 @@ When password protection is enabled, the encryption key is derived client-side u
 ### 4. Zero Database / RAM-Only Storage
 - All room state and active connections live purely in the Node.js process memory (RAM).
 - There is no SQL database, MongoDB, Redis, or disk storage for messages.
-- When message timers expire or the server restarts, data is permanently erased.
+- When message timers expire or the server restarts, server-held messages are removed. Recipients may retain downloads or screenshots, and unsent browser drafts have a separate lifetime.
 
 ---
 
@@ -74,7 +74,7 @@ You don't need to trust our claims — verify them directly in 10 seconds:
      "expiresInMs": 120000
    }
    ```
-5. Notice that the server receives only raw ciphertext. Plaintext never leaves your machine.
+5. Notice that the server receives only raw ciphertext. Private-room content is encrypted before transmission and decrypted on recipient devices.
 
 ---
 
@@ -83,7 +83,7 @@ You don't need to trust our claims — verify them directly in 10 seconds:
 Shareli is built with zero external runtime dependencies on the backend (pure native Node.js HTTP/WebSocket).
 
 ### Prerequisites
-- Node.js `18.0.0` or higher
+- Use a supported Node.js LTS release in production; v68 was tested locally on Node.js 24.11.1. The declared compatibility floor is Node.js 18, which is no longer supported upstream.
 
 ### Installation & Run
 
@@ -111,6 +111,7 @@ npm run start:lan
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
+| `HOST` | Optional | `0.0.0.0` | Bind address; use `127.0.0.1` for local-only development. |
 | `PORT` | Optional | `3000` | Port for the HTTP and WebSocket server. |
 | `ADMIN_SECRET` | Optional | `null` | Secret password for accessing `/admin` dashboard. |
 
@@ -127,3 +128,17 @@ This project is open source and available under the [MIT License](LICENSE).
 **Md Hidayatullah Shaikh**
 - Website: [https://shareli.online](https://shareli.online)
 - GitHub: [@hidayashaikh86-tech](https://github.com/hidayashaikh86-tech)
+
+
+## v68 reliability and bandwidth improvements
+
+See [release assessment and rollout plan](audits/shareli-v68-release.md) for verified results and remaining work.
+
+- New browsers negotiate WebSocket protocol 2: metadata-only create acknowledgements and reconnect sync by message ID/version. Legacy browser clients still receive the original event format.
+- Message expiry sends deletion events, never a full room snapshot. Retry IDs are deduplicated per room/sender for up to six hours (bounded 5,000-entry room ledger).
+- Spam counters/mutes survive socket replacement for the same session. Raw ingress is budgeted per session, IP and room; edits and typing have limits; slow-client output queues are capped.
+- Versioned core assets use immutable caching; unversioned assets revalidate with ETags. Bump `BUILD_ID`, HTML asset versions and service-worker version together for each release.
+- Draft preview is optional; OS-shared file batches are reviewed before sending. Core sharing, voice notes, private/password rooms, pinning, expiry, Markdown, QR and offline informational pages remain available.
+- After admin login, `/admin/metrics` reports process memory and aggregate WebSocket bytes by outbound event type. Values reset on restart and exclude HTTP/CDN traffic, TLS overhead and provider billing adjustments.
+
+Run `npm test` for acceptance tests. `audits/shareli-reproduction-checks.cjs` is a historical defect reproduction script: its PASS assertions describe the old bugs and are not current acceptance criteria.

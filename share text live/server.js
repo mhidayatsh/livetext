@@ -14,7 +14,8 @@ const SECURITY_HEADERS = {
 };
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = "0.0.0.0";
+const HOST = process.env.HOST || "0.0.0.0";
+const BUILD_ID = "69";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
 const DEFAULT_EXPIRES_IN_MS = 2 * 60 * 1000;
@@ -94,6 +95,52 @@ const ROOM_AUTH_LOCKOUT_MS = 5 * 60 * 1000;
 
 const clients = new Map();
 const rooms = new Map();
+const roomConnections = new Map();
+const abuseStates = new Map();
+const ingressBudgets = new Map();
+const MAX_ABUSE_RECORDS = 10000;
+const ABUSE_TTL_MS = 15 * 60 * 1000;
+const MAX_TYPING_BYTES = 2048;
+const MAX_OUTGOING_BYTES = 64 * 1024 * 1024;
+const traffic = { inboundBytes: 0, outboundBytes: 0, byType: Object.create(null), throttled: 0, slowClients: 0, resumedMessages: 0 };
+
+function getAbuseState(key) {
+  let state = abuseStates.get(key);
+  if (!state) {
+    // Never evict an active mute to admit an attacker-created identity.
+    if (abuseStates.size >= MAX_ABUSE_RECORDS) return null;
+    state = { spamTextTimestamps: [], spamFileTimestamps: [], spamWarnings: 0, muteCount: 0, mutedUntil: 0 };
+    abuseStates.set(key, state);
+  }
+  state.lastActiveAt = Date.now();
+  return state;
+}
+
+function consumeIngress(key, bytes, limit) {
+  const now = Date.now();
+  let budget = ingressBudgets.get(key);
+  if (!budget) {
+    if (ingressBudgets.size >= MAX_ABUSE_RECORDS) return false;
+    budget = { tokens: limit, updatedAt: now };
+    ingressBudgets.set(key, budget);
+  }
+  budget.tokens = Math.min(limit, budget.tokens + (now - budget.updatedAt) * limit / 60000);
+  budget.updatedAt = now;
+  if (budget.tokens < bytes) { traffic.throttled++; return false; }
+  budget.tokens -= bytes;
+  return true;
+}
+
+function allowAction(client, name, limit, windowMs) {
+  const state = client.abuse;
+  const now = Date.now();
+  state.lastActiveAt = now;
+  state[name] = (state[name] || []).filter(t => now - t < windowMs);
+  if (state[name].length >= limit) { traffic.throttled++; return false; }
+  state[name].push(now);
+  return true;
+}
+
 
 // Daily unique visitor tracking (resets each day)
 let dailyVisitors = new Set();
@@ -137,7 +184,7 @@ const NO_CACHE_EXTENSIONS = new Set(['.html']);
 const NO_CACHE_FILES = new Set(['sw.js', 'robots.txt', 'sitemap.xml']);
 
 // Returns appropriate Cache-Control header based on file type
-function getCacheHeaders(filePath) {
+function getCacheHeaders(filePath, version = null) {
   const ext = path.extname(filePath);
   const basename = path.basename(filePath);
 
@@ -148,7 +195,7 @@ function getCacheHeaders(filePath) {
 
   // Core app bundles — always revalidate so UI updates are immediately visible
   if (basename === 'styles.css' || basename === 'app.js' || basename === 'admin.js') {
-    return { 'Cache-Control': 'no-cache, no-store, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0' };
+    return { 'Cache-Control': version === BUILD_ID ? 'public, max-age=31536000, immutable' : 'no-cache' };
   }
 
   // Other CSS & JS — 7-day cache with background revalidation
@@ -165,36 +212,37 @@ function getCacheHeaders(filePath) {
   return {};
 }
 
-function sendJson(socket, payload) {
-  if (socket.destroyed) return;
-
+function encodeJsonFrame(payload) {
   const message = Buffer.from(JSON.stringify(payload));
-  const header = [];
-
-  header.push(0x81);
-
-  if (message.length < 126) {
-    header.push(message.length);
-  } else if (message.length < 65536) {
-    header.push(126, (message.length >> 8) & 255, message.length & 255);
+  let header;
+  if (message.length < 126) header = Buffer.from([0x81, message.length]);
+  else if (message.length < 65536) {
+    header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126;
+    header.writeUInt16BE(message.length, 2);
   } else {
-    header.push(
-      127,
-      0,
-      0,
-      0,
-      0,
-      (message.length >> 24) & 255,
-      (message.length >> 16) & 255,
-      (message.length >> 8) & 255,
-      message.length & 255
-    );
+    header = Buffer.alloc(10); header[0] = 0x81; header[1] = 127;
+    header.writeBigUInt64BE(BigInt(message.length), 2);
   }
+  return Buffer.concat([header, message]);
+}
 
-  if (!socket || socket.destroyed || !socket.writable) return;
+function writeJsonFrame(socket, frame, type) {
+  if (!socket || socket.destroyed || !socket.writable) return false;
+  if (socket.writableLength + frame.length > MAX_OUTGOING_BYTES) {
+    traffic.slowClients++;
+    socket.destroy();
+    return false;
+  }
   try {
-    socket.write(Buffer.concat([Buffer.from(header), message]), () => {});
-  } catch {}
+    socket.write(frame);
+    traffic.outboundBytes += frame.length;
+    traffic.byType[type] = (traffic.byType[type] || 0) + frame.length;
+    return true;
+  } catch { socket.destroy(); return false; }
+}
+
+function sendJson(socket, payload) {
+  return writeJsonFrame(socket, encodeJsonFrame(payload), payload.type);
 }
 
 function normalizeRoomId(value) {
@@ -211,6 +259,7 @@ function getRoom(roomId, adminToken = null, authHash = null) {
     rooms.set(id, {
       id,
       messages: [],
+      processedCreates: new Map(),
       typingDrafts: new Map(),
       pinnedMessageIds: [],
       pinnedMessageId: null,
@@ -237,12 +286,17 @@ function getRoom(roomId, adminToken = null, authHash = null) {
 }
 
 function clientsInRoom(roomId) {
-  return Array.from(clients.values()).filter((client) => client.roomId === roomId);
+  return Array.from(roomConnections.get(roomId) || []);
 }
 
 function cleanupClient(connectionId, client, room) {
   if (!clients.has(connectionId)) return;
   clients.delete(connectionId);
+  const connections = roomConnections.get(client.roomId);
+  if (connections) {
+    connections.delete(client);
+    if (!connections.size) roomConnections.delete(client.roomId);
+  }
   if (room) {
     const stillConnectedInRoom = clientsInRoom(room.id).some((c) => c.id === client.id);
     if (!stillConnectedInRoom) {
@@ -265,9 +319,8 @@ function cleanupClient(connectionId, client, room) {
 }
 
 function broadcastToRoom(roomId, payload) {
-  for (const { socket } of clientsInRoom(roomId)) {
-    sendJson(socket, payload);
-  }
+  const frame = encodeJsonFrame(payload);
+  for (const { socket } of clientsInRoom(roomId)) writeJsonFrame(socket, frame, payload.type);
 }
 
 function broadcastToAll(payload) {
@@ -306,6 +359,7 @@ function formatMessageForClient(message) {
   return {
     id: message.id,
     text: message.text,
+    clientMsgId: message.clientMsgId || null,
     isFile: Boolean(message.isFile || (message.text && message.text.length > 40000)),
     authorId: message.authorId,
     authorName: message.authorName,
@@ -321,12 +375,33 @@ function formatMessageForClient(message) {
   };
 }
 
-function broadcastNewMessage(room, message, clientMsgId = null) {
-  const payload = { type: "newMessage", message: formatMessageForClient(message) };
-  if (clientMsgId) {
-    payload.clientMsgId = clientMsgId;
+function acknowledgeMessage(client, message, clientMsgId) {
+  const metadata = formatMessageForClient(message);
+  delete metadata.text;
+  sendJson(client.socket, { type: "messageAck", clientMsgId, message: metadata });
+}
+
+function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
+  const payload = { type: "newMessage", message: formatMessageForClient(message), clientMsgId };
+  const frame = encodeJsonFrame(payload);
+  for (const recipient of clientsInRoom(room.id)) {
+    if (recipient === sender && recipient.protocolVersion >= 2 && clientMsgId) {
+      acknowledgeMessage(recipient, message, clientMsgId);
+    } else writeJsonFrame(recipient.socket, frame, payload.type);
   }
-  broadcastToRoom(room.id, payload);
+}
+
+function syncRoom(client, known = []) {
+  const room = rooms.get(client.roomId);
+  if (!room) return;
+  removeExpiredMessages(room);
+  const versions = new Map(known.slice(0, 5000).filter(m => m && typeof m.id === 'string').map(m => [m.id, m.updatedAt]));
+  const active = activeMessages(room);
+  for (const message of active) {
+    if (versions.get(message.id) === message.updatedAt) { traffic.resumedMessages++; continue; }
+    sendJson(client.socket, { type: 'history', message });
+  }
+  sendJson(client.socket, { type: 'syncComplete', ids: active.map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
 }
 
 function broadcastUpdateMessage(room, message) {
@@ -553,6 +628,7 @@ function removeExpiredMessages(room) {
         room.pinnedMessageId = null;
       }
       room.messages.splice(index, 1);
+      broadcastDeleteMessage(room, expiredId);
       removed = true;
     }
 
@@ -604,78 +680,48 @@ function getRoomPoolBytes(room, isMedia) {
 }
 
 // Dual-Pool Eviction Engine: Independent quotas for Media vs Text + Pinned Protection
-function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = false, isUpdate = false) {
+function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = false, isUpdate = false, excludedId = null) {
   if (!room || !Array.isArray(room.messages)) return true;
   removeExpiredMessages(room);
-
-  if (isIncomingMedia) {
-    // -------------------------------------------------------------
-    // MEDIA POOL EVICTION: Files ONLY evict other unpinned files!
-    // Text messages are NEVER touched to make room for files.
-    // -------------------------------------------------------------
-    let currentMediaBytes = getRoomPoolBytes(room, true);
-    
-    while (
-      (currentMediaBytes + incomingBytes > MAX_MEDIA_POOL_BYTES) ||
-      (getRoomTotalBytes(room) + incomingBytes > MAX_ROOM_MEMORY_BYTES)
-    ) {
-      // Find oldest UNPINNED media message
-      const oldestMediaIndex = room.messages.findIndex(m => isMediaMessage(m) && !isMessagePinned(room, m.id));
-      if (oldestMediaIndex !== -1) {
-        const evicted = room.messages.splice(oldestMediaIndex, 1)[0];
-        if (evicted) {
-          currentMediaBytes -= calculateMessageBytes(evicted);
-          broadcastDeleteMessage(room, evicted.id);
-        }
-      } else {
-        // All active media files in this room are PINNED!
-        // We refuse to silently destroy pinned files. Reject incoming file gracefully.
-        return false;
-      }
-    }
-    return true;
-  } else {
-    // -------------------------------------------------------------
-    // TEXT POOL EVICTION: Text chat rolls off oldest unpinned text.
-    // Media files are NEVER evicted by text chatting!
-    // -------------------------------------------------------------
-    const textMessages = room.messages.filter(m => !isMediaMessage(m));
-    let textCount = textMessages.length;
-    let currentTextBytes = getRoomPoolBytes(room, false);
-
-    while (
-      (!isUpdate && textCount >= MAX_ROOM_MESSAGES) ||
-      (currentTextBytes + incomingBytes > MAX_TEXT_POOL_BYTES) ||
-      (getRoomTotalBytes(room) + incomingBytes > MAX_ROOM_MEMORY_BYTES)
-    ) {
-      // Find oldest UNPINNED text message
-      const oldestTextIndex = room.messages.findIndex(m => !isMediaMessage(m) && !isMessagePinned(room, m.id));
-      if (oldestTextIndex !== -1) {
-        const evicted = room.messages.splice(oldestTextIndex, 1)[0];
-        if (evicted) {
-          textCount--;
-          currentTextBytes -= calculateMessageBytes(evicted);
-          broadcastDeleteMessage(room, evicted.id);
-        }
-      } else {
-        // If all text messages are pinned, they have immunity. We never evict media for text chat!
-        break;
-      }
-    }
-
-    if (
-      (!isUpdate && textCount >= MAX_ROOM_MESSAGES) ||
-      (currentTextBytes + incomingBytes > MAX_TEXT_POOL_BYTES) ||
-      (getRoomTotalBytes(room) + incomingBytes > MAX_ROOM_MEMORY_BYTES)
-    ) {
-      return false;
-    }
-    return true;
+  const poolLimit = isIncomingMedia ? MAX_MEDIA_POOL_BYTES : MAX_TEXT_POOL_BYTES;
+  let total = getRoomTotalBytes(room);
+  let pool = getRoomPoolBytes(room, isIncomingMedia);
+  let count = room.messages.filter(m => !isMediaMessage(m)).length;
+  const fits = () => total + incomingBytes <= MAX_ROOM_MEMORY_BYTES &&
+    pool + incomingBytes <= poolLimit && (isIncomingMedia || isUpdate || count < MAX_ROOM_MESSAGES);
+  const evictions = [];
+  for (const message of room.messages) {
+    if (fits()) break;
+    if (message.id === excludedId || isMediaMessage(message) !== isIncomingMedia || isMessagePinned(room, message.id)) continue;
+    const bytes = calculateMessageBytes(message);
+    total -= bytes; pool -= bytes;
+    if (!isIncomingMedia) count--;
+    evictions.push(message.id);
   }
+  // Plan first: a rejected change must not delete unrelated retained messages.
+  if (!fits()) return false;
+  const ids = new Set(evictions);
+  room.messages = room.messages.filter(m => !ids.has(m.id));
+  for (const id of evictions) broadcastDeleteMessage(room, id);
+  return true;
 }
 
 function handleClientAction(client, action) {
-  if (!action || typeof action !== "object") return;
+  if (!action || typeof action !== "object" || Array.isArray(action)) return;
+  if (!allowAction(client, 'allActions', 180, 10000)) return;
+  if (['create', 'update', 'typing'].includes(action.type) && typeof action.text !== 'string') return;
+  if (action.type === 'typing' && Buffer.byteLength(action.text) > MAX_TYPING_BYTES) {
+    sendJson(client.socket, { type: 'error', message: 'Typing preview is too large.' });
+    return;
+  }
+  if (action.type === 'update' && !allowAction(client, 'updates', 12, 10000)) {
+    sendJson(client.socket, { type: 'error', message: 'Too many edits. Please wait a moment.' });
+    return;
+  }
+  if (action.type === 'sync') {
+    if (allowAction(client, 'syncs', 6, 10000)) syncRoom(client, Array.isArray(action.known) ? action.known : []);
+    return;
+  }
   
   // Heartbeat ping: Keep connection alive through college/corporate proxies and sync server clock
   if (action.type === "ping") {
@@ -702,19 +748,32 @@ function handleClientAction(client, action) {
   }
 
   // Anti-Spam: Check if user is currently muted (applies to create/update/delete/clear actions)
-  if (action.type === "create" || action.type === "update" || action.type === "delete" || action.type === "clear") {
+  if (["create", "update", "delete", "clear", "typing", "pin", "unpin"].includes(action.type)) {
     if (client.mutedUntil > now) {
       const remainingSec = Math.ceil((client.mutedUntil - now) / 1000);
       sendJson(client.socket, {
         type: 'muted',
         message: `You are muted. ${remainingSec} seconds remaining.`,
-        mutedUntil: client.mutedUntil
+        mutedUntil: client.mutedUntil,
+        clientMsgId: typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null
       });
       return;
     }
   }
 
   const reqClientMsgId = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
+
+  // Idempotency is scoped to the authenticated room and sender, never to a socket.
+  if (action.type === 'create' && reqClientMsgId) {
+    removeExpiredMessages(currentRoom);
+    const previous = currentRoom.processedCreates.get(`${client.id}:${reqClientMsgId}`);
+    if (previous) {
+      const message = currentRoom.messages.find(m => m.id === previous.id);
+      if (message) sendJson(client.socket, { type: 'newMessage', message: formatMessageForClient(message), clientMsgId: reqClientMsgId });
+      else sendJson(client.socket, { type: 'error', clientMsgId: reqClientMsgId, message: 'This message was already accepted and has since been removed.' });
+      return;
+    }
+  }
 
   // Anti-Spam: Rate check on 'create' messages (only DevAdmin is exempt — room admins are not)
   if (action.type === "create" && !client.isDevAdmin) {
@@ -840,6 +899,7 @@ function handleClientAction(client, action) {
     const clientMsgId = reqClientMsgId;
     const message = {
       id: crypto.randomUUID(),
+      clientMsgId,
       text,
       isFile,
       authorId: client.id,
@@ -868,9 +928,13 @@ function handleClientAction(client, action) {
     }
 
     room.messages.push(message);
+    if (clientMsgId) {
+      room.processedCreates.set(`${client.id}:${clientMsgId}`, { id: message.id, at: Date.now() });
+      if (room.processedCreates.size > 5000) room.processedCreates.delete(room.processedCreates.keys().next().value);
+    }
     room.lastActiveAt = Date.now();
     room.typingDrafts.delete(client.id);
-    broadcastNewMessage(room, message, clientMsgId);
+    broadcastNewMessage(room, message, clientMsgId, client);
     broadcastTyping(room);
     return;
   }
@@ -896,7 +960,7 @@ function handleClientAction(client, action) {
     const deltaBytes = newBytes - oldBytes;
 
     if (deltaBytes > 0) {
-      const hasSpace = evictRoomMemoryIfNeeded(room, deltaBytes, isFile, true);
+      const hasSpace = evictRoomMemoryIfNeeded(room, deltaBytes, isFile, true, message.id);
       if (!hasSpace) {
         sendJson(client.socket, {
           type: 'error',
@@ -907,7 +971,7 @@ function handleClientAction(client, action) {
     }
 
     message.text = text;
-    message.updatedAt = Date.now();
+    message.updatedAt = Math.max(Date.now(), (message.updatedAt || message.createdAt) + 1);
     message.editorId = client.id;
     message.editorName = client.name;
     broadcastUpdateMessage(room, message);
@@ -915,8 +979,7 @@ function handleClientAction(client, action) {
   }
 
   if (action.type === "typing") {
-    const draftText = String(action.text || "");
-    const text = draftText.length > MAX_TEXT_LENGTH ? draftText.slice(0, MAX_TEXT_LENGTH) : draftText;
+    const text = action.text;
 
     if (!text) {
       room.typingDrafts.delete(client.id);
@@ -1131,6 +1194,16 @@ function serveFile(req, res) {
     return;
   }
 
+  if (requestedPath === '/admin/metrics') {
+    const cookies = parseCookies(req);
+    if (!verifyAdminToken(cookies.shareli_admin)) {
+      res.writeHead(403, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' }); res.end('Forbidden'); return;
+    }
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ buildId: BUILD_ID, uptimeSeconds: process.uptime(), connections: clients.size, rooms: rooms.size, memory: process.memoryUsage(), traffic }));
+    return;
+  }
+
   // Web Share Target API: Redirect fallback for browser native shares
   if (requestedPath === "/share-target") {
     res.writeHead(303, { 'Location': '/?shared_target=1', ...SECURITY_HEADERS });
@@ -1170,6 +1243,7 @@ function serveFile(req, res) {
             broadcastToRoom(targetRoom, { type: "clearMessages" });
             broadcastToRoom(targetRoom, { type: "error", message: "This room has been closed by the administrator." });
             room.messages.length = 0;
+            for (const client of clientsInRoom(targetRoom)) client.socket.destroy();
             rooms.delete(targetRoom);
             successMsg = "deleted";
           }
@@ -1656,6 +1730,13 @@ function serveFile(req, res) {
     </div>
 
     <div class="metric-card">
+      <div class="metric-header"><span class="metric-label">WebSocket traffic</span><span class="metric-icon">↗</span></div>
+      <div class="metric-value">${(traffic.outboundBytes / 1024 / 1024).toFixed(1)}<span style="font-size:1rem;color:#9ba1a6"> MiB out</span></div>
+      <div class="metric-sub">${(traffic.inboundBytes / 1024 / 1024).toFixed(1)} MiB in · since server start</div>
+      <div class="metric-sub"><a href="/admin/metrics" style="color:#a5b4fc">Traffic breakdown</a></div>
+    </div>
+
+    <div class="metric-card">
       <div class="metric-header">
         <span class="metric-label">RAM Usage</span>
         <span class="metric-icon">⚡</span>
@@ -1842,7 +1923,15 @@ function serveFile(req, res) {
 
     const ext = path.extname(filePath);
     const contentType = mimeTypes[ext] || "application/octet-stream";
-    const cacheHeaders = getCacheHeaders(filePath);
+    const version = parseRequestUrl(req)?.searchParams.get('v');
+    const cacheHeaders = process.env.NODE_ENV === 'development'
+      ? { 'Cache-Control': 'no-store' }
+      : getCacheHeaders(filePath, version);
+    const etag = '"' + crypto.createHash('sha256').update(content).digest('hex').slice(0, 24) + '"';
+    cacheHeaders.ETag = etag;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ...SECURITY_HEADERS, ...cacheHeaders, Vary: 'Accept-Encoding' }); res.end(); return;
+    }
 
     // Check if client accepts Gzip and file type is compressible
     const acceptEncoding = req.headers['accept-encoding'] || '';
@@ -1852,7 +1941,7 @@ function serveFile(req, res) {
     if (clientAcceptsGzip && isCompressible) {
       // Check in-memory cache first (compress once, serve many times)
       const cached = gzipCache.get(filePath);
-      if (cached && cached.originalSize === content.length) {
+      if (cached && cached.etag === etag) {
         // Serve from cache — zero CPU cost
         res.writeHead(200, {
           'Content-Type': contentType,
@@ -1875,7 +1964,7 @@ function serveFile(req, res) {
         }
 
         // Store in cache for instant serving on next request
-        gzipCache.set(filePath, { data: compressed, originalSize: content.length });
+        gzipCache.set(filePath, { data: compressed, etag });
 
         res.writeHead(200, {
           'Content-Type': contentType,
@@ -1931,6 +2020,10 @@ server.on("upgrade", (req, socket) => {
 
   // Connection limits
   const clientIp = getRequestIp(req);
+  if (!consumeIngress(`connections:${clientIp}`, 1, 300)) {
+    socket.end('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+    return;
+  }
   trackVisitor(clientIp);
   if (clients.size >= MAX_TOTAL_CONNECTIONS) {
     socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
@@ -2039,6 +2132,7 @@ server.on("upgrade", (req, socket) => {
     id,
     tabId,
     socket,
+    protocolVersion: requestUrl.searchParams.get('protocol') === '2' ? 2 : 1,
     ip: clientIp,
     roomId: room.id,
     isAuthenticated,
@@ -2075,10 +2169,22 @@ server.on("upgrade", (req, socket) => {
     return;
   }
 
+  const abuse = getAbuseState(`${room.id}:${client.id}`);
+  if (!abuse) { socket.destroy(); return; }
+  client.abuse = abuse;
+  for (const field of ['spamTextTimestamps', 'spamFileTimestamps', 'spamWarnings', 'muteCount', 'mutedUntil', 'typingTimestamps', 'metaTimestamps', 'pinTimestamps', 'seenTimestamps']) {
+    Object.defineProperty(client, field, { get: () => abuse[field], set: value => { abuse[field] = value; abuse.lastActiveAt = Date.now(); } });
+  }
+  if (!rooms.has(room.id)) rooms.set(room.id, room);
   clients.set(connectionId, client);
+  if (!roomConnections.has(room.id)) roomConnections.set(room.id, new Set());
+  roomConnections.get(room.id).add(client);
 
   sendJson(socket, {
     type: "hello",
+    protocolVersion: client.protocolVersion,
+    buildId: BUILD_ID,
+    mutedUntil: client.mutedUntil,
     clientId: id,
     roomId: room.id,
     name: client.name,
@@ -2091,7 +2197,7 @@ server.on("upgrade", (req, socket) => {
     hasAdmin: !!room.adminToken
   });
 
-  const historyMsgs = activeMessages(room);
+  const historyMsgs = client.protocolVersion >= 2 ? [] : activeMessages(room);
   historyMsgs.forEach(msg => {
     sendJson(socket, {
       type: "history",
@@ -2105,6 +2211,14 @@ server.on("upgrade", (req, socket) => {
   let pendingBytes = 0;
 
   socket.on("data", (chunk) => {
+    traffic.inboundBytes += chunk.length;
+    if (!consumeIngress(`session:${client.id}`, chunk.length, 320 * 1024 * 1024) ||
+        !consumeIngress(`ip:${clientIp}`, chunk.length, 1024 * 1024 * 1024) ||
+        !consumeIngress(`room:${room.id}`, chunk.length, 512 * 1024 * 1024)) {
+      cleanupClient(connectionId, client, room);
+      socket.destroy();
+      return;
+    }
     pendingBytes += chunk.length;
 
     // Memory protection: kill connection if buffer grows beyond safe limit (prevents OOM attack)
@@ -2196,6 +2310,12 @@ server.on("upgrade", (req, socket) => {
 
 const cleanupInterval = setInterval(() => {
   const now = Date.now();
+  for (const [key, state] of abuseStates) {
+    if (now - state.lastActiveAt > ABUSE_TTL_MS && state.mutedUntil <= now) abuseStates.delete(key);
+  }
+  for (const [key, budget] of ingressBudgets) {
+    if (now - budget.updatedAt > ABUSE_TTL_MS) ingressBudgets.delete(key);
+  }
   // Prune expired brute-force tracking entries to prevent unbounded Map growth
   for (const [ip, attempt] of adminFailedAttempts.entries()) {
     if (now - attempt.lastAttempt >= ADMIN_LOCKOUT_MS) {
@@ -2216,8 +2336,9 @@ const cleanupInterval = setInterval(() => {
   }
 
   for (const room of rooms.values()) {
-    if (removeExpiredMessages(room)) {
-      broadcastMessages(room);
+    removeExpiredMessages(room);
+    for (const [key, record] of room.processedCreates) {
+      if (now - record.at > 6 * 60 * 60 * 1000) room.processedCreates.delete(key);
     }
 
     const beforeTypingCount = room.typingDrafts.size;

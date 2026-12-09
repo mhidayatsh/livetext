@@ -142,6 +142,7 @@ function detectCodeLanguage(text) {
 
   // 3. Python patterns
   const pythonPatterns = [
+    /^\s*#!\/(?:usr\/)?bin\/(?:env\s+)?python(?:3(?:\.\d+)?)?\b/,
     /(?:^|\n)\s*(?:import\s+[a-zA-Z0-9_.]+(?:\s*,\s*[a-zA-Z0-9_.]+)*(?:\s+as\s+[a-zA-Z0-9_]+)?|from\s+[a-zA-Z0-9_.]+\s+import)/,
     /(?:^|\n)\s*(?:async\s+)?def\s+[a-zA-Z_]\w*\s*\([^)]*\)\s*(?:->\s*[^:]+)?\s*:/,
     /(?:^|\n)\s*class\s+[a-zA-Z_]\w*(?:\([^)]*\))?\s*:/,
@@ -153,7 +154,8 @@ function detectCodeLanguage(text) {
     /(?:^|\n)\s*print\s*\(/,
     /(?:^|\n)\s*@\w+(?:\(.*\))?\s*$/m,
     /(?:^|\n)\s*with\s+.*(?:\s+as\s+\w+)?\s*:\s*$/m,
-    /(?:^|\n)\s*lambda\s+[^:]+:/
+    /(?:^|\n)\s*lambda\s+[^:]+:/,
+    /(?:^|\n)\s*[a-zA-Z_]\w*\s*=\s*(?:\{|\[|pd\.|np\.|plt\.|tf\.|torch\.)/
   ];
   if (pythonPatterns.some(p => p.test(sample))) return 'python';
 
@@ -270,6 +272,275 @@ function highlightAndBuildCodeLines(codeStr, langToUse, startLineIndex = 0) {
   ).join('');
 }
 
+function isSingleHashComment(trimmedLine) {
+  return /^#(?!#)/.test(trimmedLine);
+}
+
+function hasMarkdownProseMarkers(paragraph) {
+  const trimmed = paragraph.trim();
+  if (!trimmed) return false;
+  if (/^(?:---+|\*\*\*+|===+)\s*$/.test(trimmed)) return true;
+  return /^#{2,6}\s+\S/.test(trimmed) && !/(?:^|\n)\s*(?:import\s+|from\s+\S+\s+import|def\s+|class\s+|print\s*\(|const\s+|let\s+|var\s+)/.test(trimmed);
+}
+
+function isLikelyCodeLine(rawLine) {
+  const line = rawLine.trim();
+  if (!line) return false;
+  return (
+    /^(?:import\s+[a-zA-Z0-9_.]+|from\s+[a-zA-Z0-9_.]+\s+import\b)/.test(line) ||
+    /^(?:async\s+)?(?:def|class)\s+[a-zA-Z_]\w*/.test(line) ||
+    /^[a-zA-Z_$][\w.]*\s*=\s*[^=]/.test(line) ||
+    /^[a-zA-Z_$][\w.]*\([^)]*(?:\);?|$)/.test(line) ||
+    /^[\}\]\)]+[,;]?$/.test(line) ||
+    /^["'][^"']+["']\s*:\s*/.test(line) ||
+    /^["'][^"']+["']\s*(?:,\s*["'][^"']+["'])+,?$/.test(line) ||
+    /^(?:return|yield|raise|pass|break|continue)\b/.test(line) ||
+    /^(?:if|elif|else|for|while|with|try|except|finally)\b.*:\s*$/.test(line) ||
+    /^(?:const|let|var|function|export)\b/.test(line) ||
+    /^@\w+/.test(line) ||
+    /^\/\/.*|^\/\*|\*\//.test(line)
+  );
+}
+
+function isStandaloneCommentParagraph(paragraph) {
+  const nonEmpty = paragraph.split('\n').map(l => l.trim()).filter(Boolean);
+  return nonEmpty.length > 0 && nonEmpty.every(isSingleHashComment);
+}
+
+function isLikelyCodeParagraph(paragraph, inCodeRun = false) {
+  if (!paragraph || !paragraph.trim() || hasMarkdownProseMarkers(paragraph)) return false;
+
+  let codeLines = 0;
+  let proseLines = 0;
+  let commentLines = 0;
+
+  for (const rawLine of paragraph.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (isSingleHashComment(line)) {
+      commentLines++;
+      continue;
+    }
+    if (isLikelyCodeLine(rawLine)) {
+      codeLines++;
+    } else if (/^\s*[-*+]\s+\S/.test(rawLine) || /^\s*\d+\.\s+\S/.test(rawLine) || /^#{2,6}\s/.test(line)) {
+      proseLines++;
+    } else if (/^\s{2,}\S/.test(rawLine) && inCodeRun) {
+      codeLines++;
+    } else if (!/[=(){}[\];<>\\]/.test(line)) {
+      proseLines++;
+    }
+  }
+
+  if (proseLines > 0) return false;
+  if (detectCodeLanguage(paragraph) !== null) return true;
+  return codeLines >= 2 || (codeLines >= 1 && (commentLines >= 1 || inCodeRun));
+}
+
+function findFirstCodeLineIndex(lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (isLikelyCodeLine(lines[i])) {
+      // Preserve an adjacent # comment right above the first code line
+      return (i > 0 && isSingleHashComment(lines[i - 1].trim())) ? i - 1 : i;
+    }
+    if (isSingleHashComment(t) || /[=(){}[\];<>\\]/.test(t)) return i;
+  }
+  return -1;
+}
+
+function splitLeadingProse(text, checkBodyFn) {
+  const lines = text.split('\n');
+  const splitIdx = findFirstCodeLineIndex(lines);
+  if (splitIdx > 0) {
+    const head = lines.slice(0, splitIdx).join('\n');
+    const tail = lines.slice(splitIdx).join('\n');
+    if (checkBodyFn(tail)) return { head, tail };
+  }
+  return { head: null, tail: text };
+}
+
+function formatFencedBlock(codeText, explicitLang = null) {
+  const trimmed = codeText.replace(/^\n+|\n+$/g, '');
+  const lang = explicitLang || detectCodeLanguage(trimmed) || (/(?:^|\n)\s*#(?![#])/.test(trimmed) ? 'python' : '');
+  return '```' + lang + '\n' + trimmed + '\n```';
+}
+
+// Repairs stray closing fences (e.g. missing top ```python leaving an orphan ``` before ```python)
+function repairOrphanCodeFences(rawText, depth = 0) {
+  if (!rawText || depth >= 5 || !rawText.includes('```')) return rawText;
+  const lines = rawText.split('\n');
+  const fences = [];
+  let inLongFence = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^\s*(`{3,})([a-zA-Z0-9_+-]*)\s*$/);
+    if (!m) continue;
+    if (m[1].length >= 4) { inLongFence = !inLongFence; continue; }
+    if (!inLongFence) fences.push({ lineIdx: i, lang: m[2] || '' });
+  }
+
+  let openFencePos = -1;
+  for (let f = 0; f < fences.length; f++) {
+    if (openFencePos === -1) { openFencePos = f; continue; }
+    const openFence = fences[openFencePos];
+    const cur = fences[f];
+
+    // Untagged opener swallowing a tagged fence ahead indicates an orphan closing fence above code
+    if (openFence.lang === '' && cur.lang !== '' && f + 1 < fences.length) {
+      let pEnd = openFence.lineIdx - 1;
+      const minBound = openFencePos > 0 ? fences[openFencePos - 1].lineIdx + 1 : 0;
+      let codeStart = -1;
+      while (pEnd >= minBound) {
+        while (pEnd >= minBound && !lines[pEnd].trim()) pEnd--;
+        if (pEnd < minBound) break;
+        let pStart = pEnd;
+        while (pStart > minBound && lines[pStart - 1].trim()) pStart--;
+        const para = lines.slice(pStart, pEnd + 1).join('\n');
+        if (isLikelyCodeParagraph(para, true) || isStandaloneCommentParagraph(para)) {
+          codeStart = pStart;
+          pEnd = pStart - 1;
+        } else {
+          break;
+        }
+      }
+      if (codeStart !== -1) {
+        const detected = detectCodeLanguage(lines.slice(codeStart, openFence.lineIdx).join('\n')) || '';
+        lines.splice(codeStart, 0, '```' + detected);
+        return repairOrphanCodeFences(lines.join('\n'), depth + 1);
+      }
+    }
+    if (cur.lang === '') openFencePos = -1;
+  }
+  return lines.join('\n');
+}
+
+function wrapUnfencedSegment(segment) {
+  if (!segment || !segment.trim()) return segment;
+
+  const wholeLang = detectCodeLanguage(segment);
+  const hasMdMarker = /(?:^|\n)\s*(?:---+|\*\*\*+|===+)\s*(?:\n|$)|(?:^|\n)\s*#{2,6}\s+\S/.test(segment);
+  if (wholeLang && !hasMdMarker) {
+    const { head, tail } = splitLeadingProse(segment, (body) => Boolean(detectCodeLanguage(body)));
+    if (head) return head + '\n' + formatFencedBlock(tail);
+    return formatFencedBlock(segment, wholeLang);
+  }
+
+  const tokens = [];
+  for (const part of segment.split(/(\n[ \t]*\n+)/)) {
+    if (!part) continue;
+    if (/^\n[ \t]*\n+$/.test(part)) {
+      tokens.push({ isGap: true, text: part });
+      continue;
+    }
+    if (hasMarkdownProseMarkers(part)) {
+      tokens.push({ isGap: false, isCode: false, isStandaloneComment: false, text: part });
+      continue;
+    }
+    const { head, tail } = splitLeadingProse(part, (body) => isLikelyCodeParagraph(body, false));
+    if (head) {
+      tokens.push({ isGap: false, isCode: false, isStandaloneComment: false, text: head });
+      tokens.push({ isGap: true, text: '\n' });
+    }
+    tokens.push({
+      isGap: false,
+      isCode: head ? true : isLikelyCodeParagraph(tail, false),
+      isStandaloneComment: isStandaloneCommentParagraph(tail),
+      text: tail
+    });
+  }
+
+  let inRun = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.isGap) continue;
+    if (tok.isCode) {
+      inRun = true;
+    } else if (tok.isStandaloneComment && inRun) {
+      let nextCode = false;
+      for (let j = i + 1; j < tokens.length; j++) {
+        if (!tokens[j].isGap) {
+          nextCode = tokens[j].isCode || isLikelyCodeParagraph(tokens[j].text, true);
+          break;
+        }
+      }
+      if (nextCode) tok.isCode = true;
+      else inRun = false;
+    } else if (inRun && isLikelyCodeParagraph(tok.text, true)) {
+      tok.isCode = true;
+    } else {
+      inRun = false;
+    }
+  }
+
+  const out = [];
+  for (let i = 0; i < tokens.length;) {
+    if (tokens[i].isGap || !tokens[i].isCode) {
+      out.push(tokens[i++].text);
+      continue;
+    }
+    let lastCode = i;
+    for (let end = i; end + 1 < tokens.length;) {
+      if (tokens[end + 1].isGap) {
+        if (end + 2 < tokens.length && tokens[end + 2].isCode) {
+          end += 2;
+          lastCode = end;
+          continue;
+        }
+        break;
+      }
+      if (tokens[end + 1].isCode) {
+        end++;
+        lastCode = end;
+        continue;
+      }
+      break;
+    }
+    out.push(formatFencedBlock(tokens.slice(i, lastCode + 1).map(t => t.text).join('')));
+    i = lastCode + 1;
+  }
+  return out.join('');
+}
+
+function autoFenceCodeInText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  const repaired = repairOrphanCodeFences(rawText.replace(/\r\n/g, '\n'));
+  const segments = [];
+  let buf = [];
+  let activeFenceTicks = 0;
+
+  const flush = (isFenced) => {
+    if (buf.length > 0) {
+      segments.push({ isFenced, text: buf.join('\n') });
+      buf = [];
+    }
+  };
+
+  for (const line of repaired.split('\n')) {
+    const m = line.match(/^\s*(`{3,})([a-zA-Z0-9_+-]*)\s*$/);
+    if (m) {
+      const tickLen = m[1].length;
+      if (activeFenceTicks === 0) {
+        flush(false);
+        activeFenceTicks = tickLen;
+        buf.push(line);
+        continue;
+      }
+      if (tickLen >= activeFenceTicks && !m[2]) {
+        buf.push(line);
+        flush(true);
+        activeFenceTicks = 0;
+        continue;
+      }
+    }
+    buf.push(line);
+  }
+  flush(activeFenceTicks > 0);
+
+  return segments.map(seg => (seg.isFenced ? seg.text : wrapUnfencedSegment(seg.text))).join('\n');
+}
+
 function parseMarkdown(text) {
   if (!window.marked || !window.DOMPurify) {
     const div = document.createElement('div');
@@ -314,11 +585,14 @@ function parseMarkdown(text) {
       const language = langAliases[cleanLang] || cleanLang;
 
       let finalLang = language;
+      if (!finalLang) {
+        finalLang = detectCodeLanguage(code) || '';
+      }
       let langToUse = null;
 
       if (window.hljs) {
         try {
-          langToUse = language && hljs.getLanguage(language) ? language : null;
+          langToUse = finalLang && hljs.getLanguage(finalLang) ? finalLang : null;
           if (!langToUse) {
             // Sample first 1,200 chars for auto-detection to prevent mobile CPU freezing on large inputs
             const sample = code.length > 1200 ? code.slice(0, 1200) : code;
@@ -385,15 +659,7 @@ function parseMarkdown(text) {
     markedRendererConfigured = true;
   }
   
-  let processText = text || "";
-  
-  // Auto-detect Code Magic
-  if (processText && !processText.includes('```')) {
-    const detectedLang = detectCodeLanguage(processText);
-    if (detectedLang !== null) {
-      processText = '```' + detectedLang + '\n' + processText + '\n```';
-    }
-  }
+  const processText = autoFenceCodeInText(text || "");
 
   const rawHtml = marked.parse(processText, { breaks: true, gfm: true });
   return DOMPurify.sanitize(rawHtml, { ADD_TAGS: ['button', 'span'], ADD_ATTR: ['type', 'class', 'title', 'aria-label', 'aria-hidden', 'data-code', 'data-lines', 'data-md-action', 'data-code-id', 'data-truncated'] });
@@ -437,6 +703,7 @@ function registerPendingMessage(tempMessage, timeoutMs = 18000) {
     clearTimeout(tempMessage._failTimer);
   }
   tempMessage._socket = socket;
+  tempMessage._delivery = new Promise(resolve => { tempMessage._settleDelivery = resolve; });
   pendingMessages.set(tempMessage.id, tempMessage);
   tempMessage._failTimer = setTimeout(() => {
     if (!pendingMessages.has(tempMessage.id)) return;
@@ -444,12 +711,14 @@ function registerPendingMessage(tempMessage, timeoutMs = 18000) {
     tempMessage.isFailed = true;
     tempMessage.isPending = false;
     delete tempMessage._failTimer;
+    tempMessage._settleDelivery?.(false);
     renderMessages();
   }, timeoutMs);
 }
 
 function clearAllPendingMessages() {
   for (const msg of pendingMessages.values()) {
+    msg._settleDelivery?.(false);
     if (msg._failTimer) {
       clearTimeout(msg._failTimer);
       delete msg._failTimer;
@@ -468,6 +737,7 @@ function failPendingMessagesForSocket(deadSocket) {
         delete msg._failTimer;
       }
       pendingMessages.delete(pendingId);
+      msg._settleDelivery?.(false);
       msg.isFailed = true;
       msg.isPending = false;
       changed = true;
@@ -499,6 +769,9 @@ function syncPinnedPayload(payload) {
   }
 }
 let roomCryptoKey = null;
+let cryptoRoomId = null;
+let connectGeneration = 0;
+let lastConnectedRoomId = null;
 let isAwaitingPassword = false;
 const activeAudioPlayers = new Map(); // messageId -> { audio, stopUi }
 
@@ -573,7 +846,7 @@ async function computeAuthHash(secret, roomId) {
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
   } catch (e) {
-    return "";
+    throw new Error("Could not prepare private-room authentication. Please try again.");
   }
 }
 
@@ -614,71 +887,46 @@ async function derivePasswordCredentials(password, roomId) {
   return { cryptoKey, authHash };
 }
 
-async function setupCryptoKey() {
-  // SECURITY: Reset the crypto key immediately so no stale key can decrypt
-  // messages while the password prompt is visible.
+async function setupCryptoKey(expectedRoom = currentRoomId, generation = connectGeneration) {
+  const stillCurrent = () => expectedRoom === currentRoomId && generation === connectGeneration;
   roomCryptoKey = null;
-  currentRoomAuthHash = "";
-
-  if (!window.crypto || !window.crypto.subtle) {
-    if (currentRoomId !== "public") {
-      showToast("⚠️ Private room encryption requires HTTPS or localhost.");
-    }
+  currentRoomAuthHash = '';
+  if (!window.crypto?.subtle) {
+    if (expectedRoom !== 'public') throw new Error('Private room encryption requires HTTPS or localhost.');
     return;
   }
-
-  if (currentRoomId === "public") {
-    // Shared constant key for the public room so everyone can read each other's messages
-    const publicBase64Key = "U2hhcmVUZXh0TGl2ZVB1YmxpY1Jvb21LZXkxMjM0NTY="; // btoa("ShareTextLivePublicRoomKey123456")
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  let key, authHash = '';
+  if (expectedRoom === 'public') {
+    const publicKey = 'U2hhcmVUZXh0TGl2ZVB1YmxpY1Jvb21LZXkxMjM0NTY=';
+    const raw = new Uint8Array(atob(publicKey).split('').map(c => c.charCodeAt(0)));
+    key = await window.crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    if (stillCurrent() && window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  } else {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    let rawKey = params.get('key');
+    if (params.get('pwd') === '1' && !rawKey) {
+      const password = await promptForPassword();
+      if (!stillCurrent()) return;
+      if (!password) { window.location.href = '/'; return; }
+      const credentials = await derivePasswordCredentials(password, expectedRoom);
+      key = credentials.cryptoKey;
+      authHash = credentials.authHash;
+    } else {
+      if (!rawKey) {
+        const generated = await window.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+        const exported = await window.crypto.subtle.exportKey('raw', generated);
+        if (!stillCurrent()) return;
+        rawKey = btoa(String.fromCharCode(...new Uint8Array(exported)));
+        params.set('key', rawKey);
+        window.history.replaceState(null, '', '#' + params.toString());
+      }
+      const raw = new Uint8Array(atob(rawKey).split('').map(c => c.charCodeAt(0)));
+      key = await window.crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+      authHash = await computeAuthHash(rawKey, expectedRoom);
     }
-    const rawKey = new Uint8Array(atob(publicBase64Key).split('').map(c => c.charCodeAt(0)));
-    roomCryptoKey = await window.crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-    return;
   }
-
-  const hash = window.location.hash.slice(1);
-  const hashParams = new URLSearchParams(hash);
-  let keyBase64 = hashParams.get('key');
-  const isPasswordProtected = hashParams.get('pwd') === '1';
-
-  // If the room is password-protected and no raw key is embedded, prompt for password
-  if (isPasswordProtected && !keyBase64) {
-    const password = await promptForPassword();
-    if (!password) {
-      // User cancelled or entered nothing — redirect to public room
-      window.location.href = "/";
-      return;
-    }
-    const creds = await derivePasswordCredentials(password, currentRoomId);
-    roomCryptoKey = creds.cryptoKey;
-    currentRoomAuthHash = creds.authHash;
-    return;
-  }
-
-  if (!keyBase64) {
-    const key = await window.crypto.subtle.generateKey(
-      { name: "AES-GCM", length: 256 },
-      true,
-      ["encrypt", "decrypt"]
-    );
-    const exported = await window.crypto.subtle.exportKey("raw", key);
-    keyBase64 = btoa(String.fromCharCode(...new Uint8Array(exported)));
-    
-    hashParams.set('key', keyBase64);
-    window.history.replaceState(null, '', '#' + hashParams.toString());
-  }
-
-  const rawKey = new Uint8Array(atob(keyBase64).split('').map(c => c.charCodeAt(0)));
-  roomCryptoKey = await window.crypto.subtle.importKey(
-    "raw",
-    rawKey,
-    { name: "AES-GCM" },
-    false,
-    ["encrypt", "decrypt"]
-  );
-  currentRoomAuthHash = await computeAuthHash(keyBase64, currentRoomId);
+  // Async crypto from a previous room/connection can never replace the active keys.
+  if (stillCurrent()) { roomCryptoKey = key; currentRoomAuthHash = authHash; }
 }
 
 // Shows a styled password prompt overlay and resolves with the entered password
@@ -805,7 +1053,11 @@ window.retryPassword = async function() {
 
 async function encryptText(plainText) {
   if (!plainText) return plainText;
-  if (!roomCryptoKey) return plainText;
+  if (!roomCryptoKey) {
+    // Public LAN use can work without WebCrypto; private sends must always fail closed.
+    if (currentRoomId === 'public' && !window.crypto?.subtle) return plainText;
+    throw new Error('Encryption is not ready. Please reconnect before sending.');
+  }
   try {
     const iv = window.crypto.getRandomValues(new Uint8Array(12));
     const encoded = new TextEncoder().encode(plainText);
@@ -822,7 +1074,7 @@ async function encryptText(plainText) {
     return `${ivBase64}:${cipherBase64}`;
   } catch (e) {
     console.error("Encryption failed", e);
-    return plainText; 
+    throw new Error('Could not encrypt your message. Your draft has been kept.');
   }
 }
 
@@ -844,6 +1096,7 @@ async function base64ToBuffer(base64) {
 }
 
 async function decryptText(encryptedPayload) {
+  const decryptionKey = roomCryptoKey;
   if (!encryptedPayload) return encryptedPayload;
   if (!roomCryptoKey) return "🔒 Encrypted Message";
   if (!encryptedPayload.includes(':')) return encryptedPayload;
@@ -861,7 +1114,7 @@ async function decryptText(encryptedPayload) {
     
     const decrypted = await window.crypto.subtle.decrypt(
       { name: "AES-GCM", iv: iv },
-      roomCryptoKey,
+      decryptionKey,
       ciphertext
     );
     return new TextDecoder().decode(decrypted);
@@ -927,7 +1180,18 @@ function forceReconnect(reason = "auto") {
 }
 
 async function connect(options = {}) {
-  if (!options.skipCrypto) await setupCryptoKey();
+  const generation = ++connectGeneration;
+  const requestedRoom = currentRoomId;
+  try {
+    if (!options.skipCrypto && (!roomCryptoKey || cryptoRoomId !== requestedRoom)) await setupCryptoKey(requestedRoom, generation);
+    if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
+    cryptoRoomId = requestedRoom;
+  } catch (error) {
+    if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
+    setConnection('Encryption unavailable', 'offline');
+    showToast(error.message || 'Could not prepare room encryption.');
+    return;
+  }
   updateRoomUi();
 
   if (location.protocol === "file:") {
@@ -966,6 +1230,7 @@ async function connect(options = {}) {
   }
   queryParams.set("sessionId", sessionId);
   queryParams.set("tabId", clientTabId);
+  queryParams.set("protocol", "2");
 
   // Developer admin: handled via shareli_dev_mode cookie (set by /admin/enter)
   // Cookie is HttpOnly so JS can't read it, but browser sends it automatically
@@ -990,9 +1255,18 @@ async function connect(options = {}) {
     startHeartbeat();
   });
 
-  curSocket.addEventListener("message", async (event) => {
+  // Apply state in wire order, even when decryption takes different amounts of time.
+  let receiveQueue = Promise.resolve();
+  curSocket.addEventListener("message", (event) => {
     if (socket !== curSocket) return;
     lastPongTime = Date.now();
+    return receiveQueue = receiveQueue.then(() => applyServerEvent(event)).catch(error => {
+      console.error('Could not process room update', error);
+      if (socket === curSocket) forceReconnect('invalid_room_update');
+    });
+  });
+  async function applyServerEvent(event) {
+    if (socket !== curSocket || requestedRoom !== currentRoomId) return;
     const payload = JSON.parse(event.data);
     if (payload.type === "pong") {
       serverOffset = (payload.serverTime || Date.now()) - Date.now();
@@ -1006,9 +1280,10 @@ async function connect(options = {}) {
     if (payload.drafts) {
       await Promise.all(payload.drafts.map(async d => { d.text = await decryptText(d.text); }));
     }
-    if (payload.message) {
+    if (payload.message && payload.type !== 'messageAck') {
       payload.message.text = await decryptText(payload.message.text);
     }
+    if (socket !== curSocket || requestedRoom !== currentRoomId) return;
 
     if (payload.type === "authRequired") {
       disconnect();
@@ -1046,7 +1321,18 @@ async function connect(options = {}) {
 
       nameInput.value = localStorage.getItem("shareTextLiveName") || payload.name;
       send({ type: "setName", name: nameInput.value });
-      restoreDraft();
+      if (lastConnectedRoomId !== currentRoomId && !messageInput.value && !currentAttachment) restoreDraft();
+      lastConnectedRoomId = currentRoomId;
+      if (payload.mutedUntil > Date.now()) handleMuted(payload);
+      else {
+        window._mutedUntil = 0;
+        clearInterval(_muteCountdownTimer);
+        _muteCountdownTimer = null;
+        resetSendButtonState();
+      }
+      if (payload.protocolVersion >= 2) {
+        send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
+      }
       
       // Do NOT wipe messages if reconnecting to the same room — keeps chat stable without flashing
       if (roomSwitchInProgress || messages.length === 0) {
@@ -1073,14 +1359,8 @@ async function connect(options = {}) {
         messages[idx] = payload.message;
       } else {
         // Reconcile temp/failed optimistic message if it actually reached the server right before disconnect
-        const tempIdx = payload.message.authorId === clientId
-          ? messages.findIndex(m =>
-              typeof m.id === "string" &&
-              m.id.startsWith("temp-") &&
-              m.authorId === clientId &&
-              m.text === payload.message.text &&
-              Math.abs((m.createdAt || 0) - (payload.message.createdAt || 0)) < 30000
-            )
+        const tempIdx = payload.message.authorId === clientId && payload.message.clientMsgId
+          ? messages.findIndex(m => m.id === payload.message.clientMsgId && m.authorId === clientId)
           : -1;
         if (tempIdx !== -1) {
           const tempMsg = messages[tempIdx];
@@ -1089,12 +1369,25 @@ async function connect(options = {}) {
             delete tempMsg._failTimer;
           }
           pendingMessages.delete(tempMsg.id);
+          tempMsg._settleDelivery?.(true);
           messages[tempIdx] = payload.message;
         } else {
           messages.push(payload.message);
         }
       }
       debouncedRenderMessages(isAtBottom);
+    }
+
+    if (payload.type === 'syncComplete') {
+      const activeIds = new Set(payload.ids || []);
+      for (const message of messages) {
+        if (!activeIds.has(message.id) && !message.id.startsWith('temp-')) stopAudioPlayer(message.id);
+      }
+      messages = messages.filter(m => activeIds.has(m.id) || m.id.startsWith('temp-'));
+      syncPinnedPayload(payload);
+      serverOffset = (payload.serverTime || Date.now()) - Date.now();
+      renderMessages();
+      renderPinnedMessage();
     }
 
     if (payload.type === "messages") {
@@ -1106,42 +1399,31 @@ async function connect(options = {}) {
       if (isAtBottom) scrollToBottom();
     }
     
-    if (payload.type === "newMessage") {
-      // Match by exact clientMsgId first (fast + reliable even with concurrent uploads)
-      let matched = false;
-      if (payload.clientMsgId && pendingMessages.has(payload.clientMsgId)) {
-        const tmp = pendingMessages.get(payload.clientMsgId);
-        if (tmp._failTimer) {
-          clearTimeout(tmp._failTimer);
-          delete tmp._failTimer;
+    if (payload.type === "newMessage" || payload.type === 'messageAck') {
+      const requestId = payload.clientMsgId || payload.message.clientMsgId;
+      const own = payload.message.authorId === clientId;
+      const tmp = own && requestId ? messages.find(m => m.id === requestId && m.authorId === clientId) : null;
+      if (payload.type === 'messageAck') {
+        if (!tmp) {
+          send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
+          return;
         }
-        pendingMessages.delete(payload.clientMsgId);
-        const idx = messages.findIndex(m => m.id === tmp.id);
-        if (idx !== -1) messages[idx] = payload.message;
-        else messages.push(payload.message);
-        matched = true;
-      } else {
-        for (const [pendingId, tmp] of pendingMessages.entries()) {
-          if (tmp.authorId === clientId) {
-            if (tmp._failTimer) {
-              clearTimeout(tmp._failTimer);
-              delete tmp._failTimer;
-            }
-            pendingMessages.delete(pendingId);
-            const idx = messages.findIndex(m => m.id === tmp.id);
-            if (idx !== -1) messages[idx] = payload.message;
-            else messages.push(payload.message);
-            matched = true;
-            break;
-          }
-        }
+        payload.message.text = tmp.text;
       }
-      if (!matched) messages.push(payload.message);
-      showBrowserNotification(payload.message);
+      if (tmp) {
+        clearTimeout(tmp._failTimer);
+        pendingMessages.delete(requestId);
+        tmp._settleDelivery?.(true);
+        messages = messages.filter(m => m.id !== tmp.id);
+      }
+      const existing = messages.findIndex(m => m.id === payload.message.id);
+      if (existing >= 0) messages[existing] = payload.message;
+      else messages.push(payload.message);
+      if (existing < 0) showBrowserNotification(payload.message);
       renderMessages();
       if (isAtBottom) scrollToBottom();
     }
-    
+
     if (payload.type === "updateMessage") {
       const idx = messages.findIndex(m => m.id === payload.message.id);
       if (idx !== -1) messages[idx] = payload.message;
@@ -1218,14 +1500,13 @@ async function connect(options = {}) {
         let targetPending = null;
         if (payload.clientMsgId && pendingMessages.has(payload.clientMsgId)) {
           targetPending = pendingMessages.get(payload.clientMsgId);
-        } else if (pendingMessages.size > 0) {
-          targetPending = Array.from(pendingMessages.values()).pop();
         }
         if (targetPending) {
           if (targetPending._failTimer) {
             clearTimeout(targetPending._failTimer);
             delete targetPending._failTimer;
           }
+          targetPending._settleDelivery?.(false);
           targetPending.isFailed = true;
           targetPending.isPending = false;
           pendingMessages.delete(targetPending.id);
@@ -1241,7 +1522,7 @@ async function connect(options = {}) {
     if (payload.type === "systemNotice") {
       showSystemNotice(payload.message);
     }
-  });
+  }
 
   curSocket.addEventListener("close", () => {
     if (socket !== curSocket) return;
@@ -1323,8 +1604,8 @@ function scheduleReconnect() {
 
   setConnection("Reconnecting...", "waiting");
   reconnectAttempts += 1;
-  // Fast exponential backoff: 1.2s, 1.5s, 1.9s, capped at 5s max so user reconnects quickly
-  const delay = Math.min(1200 * Math.pow(1.25, reconnectAttempts - 1), 5000);
+  // Jitter prevents all clients reconnecting together during a server restart.
+  const delay = Math.min(1200 * Math.pow(1.6, reconnectAttempts - 1), 30000) * (0.8 + Math.random() * 0.4);
   reconnectTimer = setTimeout(connect, delay);
 }
 
@@ -1359,6 +1640,12 @@ function getRoomUrl(roomId = currentRoomId) {
 }
 
 function updateRoomUi() {
+  const preview = document.getElementById('live-preview-toggle');
+  if (preview) preview.checked = localStorage.getItem(`shareli-live-preview-${currentRoomId === 'public' ? 'public' : 'private'}`) === 'true';
+  const publicRoom = currentRoomId === 'public';
+  document.getElementById('room-security-label').textContent = publicRoom ? 'Public room' : 'End-to-end encrypted';
+  document.getElementById('room-access-label').textContent = publicRoom ? 'Open to everyone' : 'Keep the room link private';
+  document.querySelector('.trust-bar').setAttribute('aria-label', publicRoom ? 'Public room: accessible to everyone' : 'Private room: end-to-end encrypted; keep the room link private');
   roomLink.value = getRoomUrl();
   roomLabel.textContent = currentRoomId === "public"
     ? "Public room: everyone joins this room automatically."
@@ -1499,6 +1786,7 @@ let _muteCountdownTimer = null;
 function handleMuted(payload) {
   const mutedUntil = payload.mutedUntil || (Date.now() + 60000);
   window._mutedUntil = mutedUntil;
+  failPendingMessagesForSocket(socket);
 
   // Disable controls immediately
   shareButton.disabled = true;
@@ -2291,6 +2579,7 @@ function updateCountdowns() {
 }
 
 async function retryPendingMessage(messageId) {
+  const retryRoom = currentRoomId;
   const msg = messages.find(m => m.id === messageId);
   if (!msg || msg.isRetrying) return;
   msg.isRetrying = true;
@@ -2301,7 +2590,7 @@ async function retryPendingMessage(messageId) {
     renderMessages();
 
     const connected = await waitForConnection(6000);
-    if (!connected) {
+    if (!connected || retryRoom !== currentRoomId || !messages.includes(msg)) {
       msg.isFailed = true;
       msg.isPending = false;
       renderMessages();
@@ -2323,7 +2612,7 @@ async function retryPendingMessage(messageId) {
       payload.replyTo = msg.replyTo;
     }
 
-    if (!send(payload)) {
+    if (retryRoom !== currentRoomId || !messages.includes(msg) || !send(payload)) {
       msg.isFailed = true;
       msg.isPending = false;
       renderMessages();
@@ -2332,6 +2621,11 @@ async function retryPendingMessage(messageId) {
     }
 
     registerPendingMessage(msg, getPendingTimeoutMs(Boolean(msg.isFile), encryptedText.length));
+  } catch (error) {
+    msg.isFailed = true;
+    msg.isPending = false;
+    showToast(error.message || 'Could not retry message.');
+    renderMessages();
   } finally {
     delete msg.isRetrying;
   }
@@ -2449,6 +2743,26 @@ function getAndClearSharedPayload() {
   });
 }
 
+function stageSharedFiles(files) {
+  document.getElementById('shared-files-review')?.remove();
+  const panel = document.createElement('div');
+  panel.id = 'shared-files-review';
+  panel.className = 'shared-files-review';
+  const summary = document.createElement('p');
+  summary.textContent = `${files.length} files ready. Choose your room, then send.`;
+  const sendButton = document.createElement('button');
+  sendButton.type = 'button'; sendButton.className = 'secondary-action'; sendButton.textContent = 'Send these files';
+  const cancel = document.createElement('button');
+  cancel.type = 'button'; cancel.className = 'secondary-action'; cancel.textContent = 'Discard import';
+  sendButton.addEventListener('click', async () => {
+    if (currentRoomId === 'public' && !window.confirm('Send these files to the public room, where everyone can download them?')) return;
+    panel.remove(); await sendMultipleFiles(files);
+  });
+  cancel.addEventListener('click', () => panel.remove());
+  panel.append(summary, sendButton, cancel);
+  messageForm.before(panel);
+}
+
 async function checkWebShareTarget() {
   const params = new URLSearchParams(window.location.search);
   const isSharedTarget = params.get('shared_target') || params.get('shared');
@@ -2465,7 +2779,7 @@ async function checkWebShareTarget() {
         if (sharedData.files.length === 1) {
           await processFile(sharedData.files[0]);
         } else {
-          await sendMultipleFiles(sharedData.files);
+          stageSharedFiles(sharedData.files);
         }
         showToast(`📎 Shared ${sharedData.files.length} file(s) imported!`);
       }
@@ -2505,6 +2819,8 @@ function renderMessages() {
   if (exportRoomMdButton) exportRoomMdButton.disabled = messages.length === 0;
 
   if (messages.length === 0) {
+    codeSnippetStore.clear();
+    reportedSeenIds.clear();
     stopAudioPlayer();
     messagesEl.innerHTML = "";
     const empty = document.createElement("div");
@@ -3301,7 +3617,7 @@ function renderMessages() {
         
         const encryptedText = await encryptText(editPayloadData);
         send({ type: "update", id: message.id, text: encryptedText });
-        showToast("Edit saved!");
+        showToast("Edit submitted. Waiting for room update.");
         editForm.hidden = true;
         text.hidden = false;
       } catch (err) {
@@ -3376,6 +3692,9 @@ function renderMessages() {
     }
   }
 
+  const usedCodeIds = new Set(Array.from(document.querySelectorAll('[data-code-id]'), node => node.dataset.codeId));
+  for (const id of codeSnippetStore.keys()) if (!usedCodeIds.has(id)) codeSnippetStore.delete(id);
+  for (const id of reportedSeenIds) if (!messageIdSet.has(id)) reportedSeenIds.delete(id);
   updateCountdowns();
 }
 
@@ -3412,6 +3731,10 @@ function updateOwnLivePreview() {
   if (livePreview) livePreview.hidden = true;
 }
 
+function typingPreviewEnabled() {
+  return document.getElementById('live-preview-toggle')?.checked === true;
+}
+
 let lastTypingSentText = "";
 let lastTypingSentTime = 0;
 
@@ -3424,7 +3747,12 @@ async function sendTypingSoon() {
     if (snippet === lastTypingSentText && Date.now() - lastTypingSentTime < 2000) return;
     lastTypingSentText = snippet;
     lastTypingSentTime = Date.now();
-    send({ type: "typing", text: await encryptText(snippet) });
+    if (!typingPreviewEnabled()) return;
+    const roomAtStart = currentRoomId;
+    try {
+      const encrypted = await encryptText(snippet);
+      if (roomAtStart === currentRoomId && typingPreviewEnabled()) send({ type: "typing", text: encrypted });
+    } catch { /* A failed preview never sends plaintext. The composer remains usable. */ }
   }, 300);
 }
 
@@ -3587,6 +3915,7 @@ function clearAttachment() {
 }
 
 async function sendSingleFile(file, replyToId = null, progressOffset = 0, progressSpan = 100, labelPrefix = "") {
+  const sendRoom = currentRoomId;
   if (isUserMuted()) {
     const remaining = Math.ceil((window._mutedUntil - Date.now()) / 1000);
     showToast(`⛔ You are muted. Please wait ${remaining}s.`);
@@ -3664,6 +3993,7 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
   }
 
   // 4. Send via WebSocket & register optimistic message BEFORE awaiting buffer drainage
+  if (sendRoom !== currentRoomId) throw new Error('Room changed during file preparation. Please select the file again.');
   if (!send(payload)) {
     uploadProgress.hide();
     return false;
@@ -3705,11 +4035,15 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
     });
   }
 
+  uploadProgress.update(progressOffset + progressSpan * 0.95, `${prefix}Waiting for confirmation...`);
+  const accepted = await tempMessage._delivery;
   if (progressSpan === 100) {
-    uploadProgress.complete("Sent!");
+    if (accepted) uploadProgress.complete("Sent!");
+    else uploadProgress.hide();
   }
-
-  return true;
+  // A queued-but-unconfirmed message is kept with its original retry ID.
+  if (!accepted) showToast('Delivery not confirmed. Use Retry on the message.');
+  return accepted;
 }
 
 const MAX_FILES_PER_BATCH = 15;
@@ -3767,10 +4101,8 @@ async function sendMultipleFiles(files) {
       let ok = await sendSingleFile(file, replyingToMessage ? replyingToMessage.id : null, progressOffset, progressSpan, labelPrefix);
       if (!ok) {
         if (isUserMuted() || batchRejectedReason) break;
-        // Retry once after waiting 1s for connection recovery
-        await new Promise(r => setTimeout(r, 1000));
-        if (isUserMuted() || batchRejectedReason) break;
-        ok = await sendSingleFile(file, replyingToMessage ? replyingToMessage.id : null, progressOffset, progressSpan, labelPrefix);
+        // Stop this batch; the retained message offers an idempotent manual retry.
+        break;
       }
 
       if (ok) {
@@ -4573,80 +4905,98 @@ newRoomButton.addEventListener("click", () => {
   pwModal.setAttribute("aria-hidden", "false");
   setTimeout(() => pwInput.focus(), 50);
 
+  let creatingRoom = false;
+  let creationCancelled = false;
   const createRoom = async () => {
-    const password = pwInput.value.trim();
-    saveDraft();
-    stopAudioPlayer();
-    const roomId = generateRoomId();
-    localStorage.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
+    if (creatingRoom) return;
+    creatingRoom = true;
+    pwConfirm.disabled = true;
+    try {
+      const roomBeforeCreation = currentRoomId;
+      let nextKey, nextAuthHash, nextHash;
+      const password = pwInput.value.trim();
+      saveDraft();
+      stopAudioPlayer();
+      const roomId = generateRoomId();
 
-    if (password) {
-      // Derive AES key + hardened server authHash from a single PBKDF2 run
-      const creds = await derivePasswordCredentials(password, roomId);
-      roomCryptoKey = creds.cryptoKey;
-      currentRoomAuthHash = creds.authHash;
-      // Store pwd=1 in the hash so visitors know to prompt for password
-      // We do NOT embed the raw key in the URL — only the password flag
-      const hashParams = new URLSearchParams();
-      hashParams.set('pwd', '1');
-      history.replaceState({}, "", window.location.pathname + `?room=${encodeURIComponent(roomId)}` + '#' + hashParams.toString());
-    } else {
-      // No password — generate a random key and embed it in the hash (existing behaviour)
-      const key = await window.crypto.subtle.generateKey(
-        { name: "AES-GCM", length: 256 },
-        true,
-        ["encrypt", "decrypt"]
-      );
-      const exported = await window.crypto.subtle.exportKey("raw", key);
-      const keyBase64 = btoa(String.fromCharCode(...new Uint8Array(exported)));
-      roomCryptoKey = key;
-      currentRoomAuthHash = await computeAuthHash(keyBase64, roomId);
-      const hashParams = new URLSearchParams();
-      hashParams.set('key', keyBase64);
-      history.replaceState({}, "", window.location.pathname + `?room=${encodeURIComponent(roomId)}` + '#' + hashParams.toString());
+
+      if (password) {
+        // Derive AES key + hardened server authHash from a single PBKDF2 run
+        const creds = await derivePasswordCredentials(password, roomId);
+        nextKey = creds.cryptoKey;
+        nextAuthHash = creds.authHash;
+        // Store pwd=1 in the hash so visitors know to prompt for password
+        // We do NOT embed the raw key in the URL — only the password flag
+        const hashParams = new URLSearchParams();
+        hashParams.set('pwd', '1');
+        nextHash = hashParams.toString();
+      } else {
+        // No password — generate a random key and embed it in the hash (existing behaviour)
+        const key = await window.crypto.subtle.generateKey(
+          { name: "AES-GCM", length: 256 },
+          true,
+          ["encrypt", "decrypt"]
+        );
+        const exported = await window.crypto.subtle.exportKey("raw", key);
+        const keyBase64 = btoa(String.fromCharCode(...new Uint8Array(exported)));
+        nextKey = key;
+        nextAuthHash = await computeAuthHash(keyBase64, roomId);
+        const hashParams = new URLSearchParams();
+        hashParams.set('key', keyBase64);
+        nextHash = hashParams.toString();
+      }
+
+      if (creationCancelled || roomBeforeCreation !== currentRoomId) return;
+      localStorage.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
+      history.replaceState({}, '', window.location.pathname + `?room=${encodeURIComponent(roomId)}#${nextHash}`);
+      closeModal();
+
+      // switchRoom resets state and calls connect(), but we already have the crypto key set
+      // so we pass skipCrypto via a temporary flag to avoid re-running setupCryptoKey
+      const prevKey = nextKey;
+
+      // Reset state manually then call connect directly to avoid key overwrite
+      clearTimeout(reconnectTimer);
+      currentRoomId = normalizeRoomId(roomId);
+      roomSwitchInProgress = true;
+      messages = [];
+      typingDrafts = [];
+      clearAllPendingMessages();
+      lastTypingSentText = "";
+      reportedSeenIds.clear();
+      pendingSeenBatch.clear();
+      pinnedMessageIds = [];
+      currentPinnedIndex = 0;
+      setReplyingTo(null);
+      clearAttachment();
+      messageInput.value = "";
+      messageInput.style.height = "auto";
+      charCount.textContent = "0/50000";
+      renderMessages();
+      renderPinnedMessage();
+      renderTypingDrafts();
+      renderPeople([], 0);
+      updateOwnLivePreview();
+
+      disconnect();
+
+      // Restore key (switchRoom->connect would overwrite it)
+      roomCryptoKey = prevKey;
+      currentRoomAuthHash = nextAuthHash;
+      connect({ skipCrypto: true });
+
+      if (sidebar) sidebar.classList.remove('open');
+      if (sidebarOverlay) {
+        sidebarOverlay.classList.remove('active');
+        sidebarOverlay.classList.add('hidden');
+      }
+      showToast(password ? "🔐 Password-protected room created!" : "Private room is ready to share.");
+    } catch (error) {
+      showToast(error.message || 'Could not create room. Please try again.');
+    } finally {
+      creatingRoom = false;
+      pwConfirm.disabled = false;
     }
-
-    closeModal();
-
-    // switchRoom resets state and calls connect(), but we already have the crypto key set
-    // so we pass skipCrypto via a temporary flag to avoid re-running setupCryptoKey
-    const prevKey = roomCryptoKey;
-
-    // Reset state manually then call connect directly to avoid key overwrite
-    clearTimeout(reconnectTimer);
-    currentRoomId = normalizeRoomId(roomId);
-    roomSwitchInProgress = true;
-    messages = [];
-    typingDrafts = [];
-    clearAllPendingMessages();
-    lastTypingSentText = "";
-    reportedSeenIds.clear();
-    pendingSeenBatch.clear();
-    pinnedMessageIds = [];
-    currentPinnedIndex = 0;
-    setReplyingTo(null);
-    clearAttachment();
-    messageInput.value = "";
-    messageInput.style.height = "auto";
-    charCount.textContent = "0/50000";
-    renderMessages();
-    renderPinnedMessage();
-    renderTypingDrafts();
-    renderPeople([], 0);
-    updateOwnLivePreview();
-
-    disconnect();
-
-    // Restore key (switchRoom->connect would overwrite it)
-    roomCryptoKey = prevKey;
-    connect({ skipCrypto: true });
-
-    if (sidebar) sidebar.classList.remove('open');
-    if (sidebarOverlay) {
-      sidebarOverlay.classList.remove('active');
-      sidebarOverlay.classList.add('hidden');
-    }
-    showToast(password ? "🔐 Password-protected room created!" : "Private room is ready to share.");
   };
 
   const closeModal = () => {
@@ -4661,21 +5011,21 @@ newRoomButton.addEventListener("click", () => {
   };
 
   const onConfirm = () => createRoom();
-  const onCancel = () => closeModal();
+  const onCancel = () => { creationCancelled = true; closeModal(); };
   const onKeydown = (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       createRoom();
     } else if (e.key === "Escape") {
       e.preventDefault();
-      closeModal();
+      onCancel();
     }
   };
   const onDocKeydown = (e) => {
-    if (e.key === "Escape") closeModal();
+    if (e.key === "Escape") onCancel();
   };
   const onOverlayClick = (e) => {
-    if (e.target === pwModal) closeModal();
+    if (e.target === pwModal) onCancel();
   };
 
   pwConfirm.addEventListener("click", onConfirm);
@@ -4750,8 +5100,13 @@ messageInput.addEventListener("keydown", (event) => {
 
 window.addEventListener("beforeunload", saveDraft);
 
+let composerSending = false;
 messageForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (composerSending) return;
+  composerSending = true;
+  const sendRoom = currentRoomId;
+  try {
 
   if (isUserMuted()) {
     const remaining = Math.ceil((window._mutedUntil - Date.now()) / 1000);
@@ -4793,6 +5148,7 @@ messageForm.addEventListener("submit", async (event) => {
 
   // Encrypt and send
   const encryptedText = await encryptText(payloadData);
+  if (sendRoom !== currentRoomId) throw new Error('Room changed. Please send from the intended room.');
   if (snapshotAttachment) {
     uploadProgress.update(45, "Sending over secure connection...");
   }
@@ -4815,6 +5171,7 @@ messageForm.addEventListener("submit", async (event) => {
 
   // Wait for connection if recovering from sleep/background
   const connected = await waitForConnection(6000);
+  if (sendRoom !== currentRoomId) throw new Error('Room changed before sending.');
   if (!connected || !send(payload)) {
     if (snapshotAttachment) uploadProgress.hide();
     showToast("⚠️ Waiting for the live connection before sharing.");
@@ -4859,7 +5216,11 @@ messageForm.addEventListener("submit", async (event) => {
         }, 50);
       });
     }
-    uploadProgress.complete("Sent!");
+    uploadProgress.update(95, 'Waiting for confirmation...');
+    const accepted = await tempMessage._delivery;
+    if (sendRoom !== currentRoomId) return;
+    if (accepted) uploadProgress.complete("Sent!");
+    else { uploadProgress.hide(); showToast('Delivery not confirmed. Use Retry on the message.'); }
   }
 
   // Reset UI after upload completes so spinner and disabled state stay consistent
@@ -4878,6 +5239,13 @@ messageForm.addEventListener("submit", async (event) => {
     messageInput.focus();
   }
   setTimeout(scrollToBottom, 50);
+  } catch (error) {
+    uploadProgress.hide();
+    showToast(error.message || 'Could not send. Your draft has been kept.');
+  } finally {
+    composerSending = false;
+    resetSendButtonState();
+  }
 });
 
 if (clearRoomButton) {
@@ -4928,6 +5296,7 @@ function updateRecTimer() {
 }
 
 async function startVoiceRecording() {
+  const recordingRoom = currentRoomId;
   if (isUserMuted()) {
     const remaining = Math.ceil((window._mutedUntil - Date.now()) / 1000);
     showToast(`⛔ You are muted. Please wait ${remaining}s.`);
@@ -4944,7 +5313,7 @@ async function startVoiceRecording() {
   }
 
   // If user cancelled while waiting for microphone permission, release tracks immediately
-  if (voiceRecCancelled) {
+  if (voiceRecCancelled || recordingRoom !== currentRoomId) {
     if (voiceRecStream) {
       voiceRecStream.getTracks().forEach(t => t.stop());
       voiceRecStream = null;
@@ -5039,6 +5408,8 @@ async function startVoiceRecording() {
       reader.readAsDataURL(blob);
     });
 
+    if (recordingRoom !== currentRoomId) { showToast('Recording cancelled because the room changed.'); return; }
+
     // Determine file extension
     const ext = voiceRecorder.mimeType.includes("webm") ? "webm" : "m4a";
     const durationSec = Math.round(durationMs / 1000);
@@ -5060,7 +5431,9 @@ async function startVoiceRecording() {
     await new Promise(r => setTimeout(r, 15));
 
     // Encrypt and send
-    const encryptedText = await encryptText(payloadData);
+    let encryptedText;
+    try { encryptedText = await encryptText(payloadData); }
+    catch (error) { showToast(error.message); resetSendButtonState(); return; }
     const expiresInMs = Number(expirySelect.value);
     const now = Date.now();
     const pendingId = "temp-voice-" + now + "-" + generateSecureToken().slice(0, 12);
@@ -5073,8 +5446,8 @@ async function startVoiceRecording() {
     };
 
     const connected = await waitForConnection(6000);
-    if (!connected || !send(payload)) {
-      showToast("⚠️ Waiting for connection before sending voice note.");
+    if (!connected || recordingRoom !== currentRoomId || !send(payload)) {
+      showToast("Voice note was not sent. Check your room and connection.");
       resetSendButtonState();
       return;
     }
@@ -5099,7 +5472,7 @@ async function startVoiceRecording() {
     renderMessages();
 
     resetSendButtonState();
-    showToast("🎙️ Voice note sent!");
+    tempMessage._delivery.then(accepted => showToast(accepted ? '🎙️ Voice note sent!' : 'Voice note not confirmed. Use Retry on the message.'));
     setTimeout(scrollToBottom, 50);
   });
 
@@ -5765,3 +6138,59 @@ if (typeof checkWebShareTarget === "function") {
   checkWebShareTarget();
 }
 
+
+
+// Draft previews are explicit, separately remembered choices for public/private rooms.
+document.getElementById('live-preview-toggle').addEventListener('change', (event) => {
+  localStorage.setItem(`shareli-live-preview-${currentRoomId === 'public' ? 'public' : 'private'}`, String(event.target.checked));
+  clearTimeout(typingTimer);
+  lastTypingSentText = '';
+  lastTypingSentTime = 0;
+  if (event.target.checked) sendTypingSoon();
+  else send({ type: 'typing', text: '' });
+});
+
+// Keep keyboard focus inside open dialogs, and out of the closed mobile sidebar.
+(() => {
+  const dialogs = [...document.querySelectorAll('.modal-overlay, #lightbox')];
+  const shell = document.querySelector('.app-shell');
+  const sidebar = document.getElementById('sidebar');
+  const smallScreen = window.matchMedia('(max-width: 820px)');
+  let active = null;
+  let opener = null;
+  const focusable = dialog => [...dialog.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]')]
+    .filter(el => !el.disabled && !el.closest('[hidden], .hidden') && el.getClientRects().length);
+  function syncFocus() {
+    const next = dialogs.filter(el => !el.classList.contains('hidden')).at(-1) || null;
+    if (sidebar) sidebar.inert = smallScreen.matches && !sidebar.classList.contains('open');
+    if (next === active) return;
+    if (next && !active) opener = document.activeElement;
+    active = next;
+    if (shell) shell.inert = Boolean(active);
+    for (const dialog of dialogs) dialog.inert = Boolean(active && dialog !== active);
+    if (active) {
+      active.setAttribute('aria-hidden', 'false');
+      (focusable(active)[0] || active).focus();
+    } else if (opener?.isConnected && !opener.closest('[inert]')) opener.focus();
+  }
+  const observer = new MutationObserver(syncFocus);
+  dialogs.forEach(dialog => observer.observe(dialog, { attributes: true, attributeFilter: ['class'] }));
+  if (sidebar) observer.observe(sidebar, { attributes: true, attributeFilter: ['class'] });
+  smallScreen.addEventListener('change', syncFocus);
+  document.addEventListener('keydown', event => {
+    if (!active) return;
+    if (event.key === 'Escape') {
+      const close = active.querySelector('.notif-close-btn, #lightbox-close');
+      if (close) { event.preventDefault(); close.click(); }
+    } else if (event.key === 'Tab') {
+      const items = focusable(active);
+      const first = items[0] || active, last = items.at(-1) || active;
+      if (event.shiftKey && (document.activeElement === first || !active.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && (document.activeElement === last || !active.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
+    }
+  }, true);
+  document.addEventListener('focusin', event => {
+    if (active && !active.contains(event.target)) (focusable(active)[0] || active).focus();
+  });
+  syncFocus();
+})();

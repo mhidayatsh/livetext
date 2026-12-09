@@ -1,0 +1,78 @@
+{
+  "date": "2026-12-09",
+  "timezone": "Asia/Kolkata",
+  "scope": "Local source audit, isolated synthetic tests, public live-site read-only UI and asset inspection",
+  "existing_tests": {
+    "passed": 13,
+    "failed": 0
+  },
+  "defects_reproduced": [
+    "Mute reset on same-session reconnect",
+    "16KiB typing preview accepted; 30 rapid edits accepted",
+    "Same clientMsgId creates duplicate messages",
+    "Tiny text expiry resends 1MiB retained file (1049007 JSON bytes)",
+    "Expanding oldest file can evict itself then broadcast its update",
+    "Other sender message consumes local pending message",
+    "Delayed decryption restores content after clear",
+    "Encryption error returns plaintext"
+  ],
+  "live_samples": [
+    {
+      "asset": "HTML",
+      "bytes_compressed": 11938,
+      "ttfb_seconds": 0.481214,
+      "total_seconds": 0.484346
+    },
+    {
+      "asset": "app.js?v=67",
+      "bytes_compressed": 51872,
+      "ttfb_seconds": 0.333293,
+      "total_seconds": 0.3748
+    },
+    {
+      "asset": "styles.css?v=67",
+      "bytes_compressed": 15702,
+      "ttfb_seconds": 0.33638,
+      "total_seconds": 0.33877
+    },
+    {
+      "asset": "sw.js",
+      "bytes_compressed": 2495,
+      "ttfb_seconds": 0.30992,
+      "total_seconds": 0.310776
+    }
+  ],
+  "measurement_limits": "Single curl sample per asset; not browser LCP, INP, CLS, Lighthouse, a load test, or user percentile measurements. Query version 67 fetched the deployed static asset; live HTML references version 66.",
+  "deployment": {
+    "live_asset_version": 66,
+    "local_asset_version": 67,
+    "css_matches": true,
+    "encryption_function_matches": true,
+    "websocket_message_handler_matches": true,
+    "server_source_deployment_match": "not verified"
+  },
+  "ui": {
+    "viewports_reviewed": [
+      "1440x900",
+      "390x844",
+      "320x568"
+    ],
+    "narrow_options_button": {
+      "viewport_width": 320,
+      "left": 327.8671875,
+      "right": 367.8671875
+    },
+    "modal_focus_escape": "Tab exited the private-room dialog and reached close-sidebar while the dialog was open",
+    "modal_role": null,
+    "aria_modal": null
+  },
+  "not_tested": [
+    "Real mobile keyboard and physical device behavior",
+    "Camera/microphone end-to-end",
+    "Installed PWA share-target workflow",
+    "Production load/abuse",
+    "Hosting billing, logs, edge configuration",
+    "Real-user Core Web Vitals",
+    "Formal security penetration testing"
+  ]
+}

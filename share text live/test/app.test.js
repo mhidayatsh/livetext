@@ -263,6 +263,8 @@ test.before(async () => {
     env: {
       ...process.env,
       PORT: String(PORT),
+      HOST: '127.0.0.1',
+      NODE_ENV: 'test',
       ADMIN_SECRET
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -288,8 +290,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=66/);
-  assert.match(html, /\/styles\.css\?v=66/);
+  assert.match(html, /\/app\.js\?v=69/);
+  assert.match(html, /\/styles\.css\?v=69/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -610,6 +612,89 @@ test('Frontend app.js and sw.js safety checks', async () => {
   assert.match(appJs, /function failPendingMessagesForSocket\(/, 'app.js must fail pending messages from closed sockets');
   assert.match(appJs, /function getPendingTimeoutMs\(/, 'app.js must scale timeout for large file uploads');
   assert.match(appJs, /function isConnectionHealthy\(/, 'app.js must protect active uploads from premature reconnect');
+  assert.match(appJs, /function autoFenceCodeInText\(/, 'app.js must normalize mixed Python/Markdown code blocks');
+});
+
+test('Python comments inside mixed or unwrapped code snippets are fenced as Python instead of bold headings', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const appJs = fs.readFileSync(path.join(ROOT_DIR, 'public', 'app.js'), 'utf8');
+  const start = appJs.indexOf('function detectCodeLanguage(');
+  const end = appJs.indexOf('let markedRendererConfigured = false;');
+  const helpersStart = appJs.indexOf('function isSingleHashComment(');
+  const helpersEnd = appJs.indexOf('function parseMarkdown(');
+  assert.ok(start !== -1 && end !== -1 && helpersStart !== -1 && helpersEnd !== -1);
+
+  const snippet = appJs.slice(start, end) + '\n' + appJs.slice(helpersStart, helpersEnd);
+  const ctx = vm.createContext({});
+  vm.runInContext(snippet, ctx);
+
+  // 1. Mixed raw Python (with # comments) + --- + ### heading + fenced ```python block
+  const mixed = [
+    'import pandas as pd',
+    'from sklearn.preprocessing import StandardScaler',
+    '',
+    '# Dataset from Image 1',
+    'data = {',
+    '  "Age": [44, 27]',
+    '}',
+    '',
+    '# Verify Normalization',
+    'print(data)',
+    '',
+    '---',
+    '',
+    '### 2. Second Dataset (`Make`, `Model`)',
+    '',
+    '```python',
+    'import pandas as pd',
+    '# Second comment',
+    'print("ok")',
+    '```'
+  ].join('\n');
+
+  const outMixed = ctx.autoFenceCodeInText(mixed);
+  assert.match(outMixed, /^```python\nimport pandas as pd[\s\S]*# Dataset from Image 1[\s\S]*# Verify Normalization\nprint\(data\)\n```/);
+  assert.match(outMixed, /\n---\n\n### 2\. Second Dataset \(`Make`, `Model`\)\n\n```python/);
+
+  // 2. Odd-fence copy (missing top ```python, orphan ``` before ---, then ```python ... ```)
+  const oddFence = [
+    'import pandas as pd',
+    '',
+    '# Verify Normalization',
+    'print(normalized_df.max())',
+    '```',
+    '',
+    '---',
+    '### 2. Second Dataset (`Make`, `Model`)',
+    '',
+    '```python',
+    'import pandas as pd',
+    '# Dataset from the new image',
+    '```'
+  ].join('\n');
+
+  const outOdd = ctx.autoFenceCodeInText(oddFence);
+  assert.match(outOdd, /^```python\nimport pandas as pd[\s\S]*# Verify Normalization\nprint\(normalized_df\.max\(\)\)\n```/);
+  assert.match(outOdd, /```\n\n---\n### 2\. Second Dataset[\s\S]*\n```python\nimport pandas as pd\n# Dataset from the new image\n```$/);
+
+  // 3. Pure Python dict snippet starting with # comment (no imports)
+  const dictOnly = '# Dataset from Image 1\ndata = {\n  "Country": ["France", "Spain"]\n}\ndf = pd.DataFrame(data)';
+  const outDict = ctx.autoFenceCodeInText(dictOnly);
+  assert.match(outDict, /^```python\n# Dataset from Image 1[\s\S]*\n```$/);
+
+  // 4. Genuine Markdown with # heading and prose must NOT be turned into code
+  const markdownDoc = '# Project Notes\nHere is the update for today:\n- Fix parser\n- Test edge cases';
+  assert.equal(ctx.autoFenceCodeInText(markdownDoc), markdownDoc);
+
+  // 5. Valid 2-block Markdown (untagged block + python block) stays untouched
+  const twoValidBlocks = '```\necho hi\n```\n\nSome text\n\n```python\nprint(1)\n```';
+  assert.equal(ctx.autoFenceCodeInText(twoValidBlocks), twoValidBlocks);
+
+  // 6. Python with #no-space, # === dividers, leading intro prose, and CRLF line endings
+  const mixedIntro = 'Here is the script:\r\n#section-1\r\nx = 10\r\n\r\n# =====\r\n\r\nprint(x)';
+  const outIntro = ctx.autoFenceCodeInText(mixedIntro);
+  assert.match(outIntro, /^Here is the script:\n```python\n#section-1\nx = 10\n\n# =====\n\nprint\(x\)\n```$/);
 });
 
 test('Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly', async () => {
@@ -678,3 +763,293 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
   client.close();
 });
 
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('v69 cache validation and admin-only bandwidth metrics', async () => {
+  const asset = await httpRequest({ path: '/app.js?v=69' });
+  assert.match(asset.headers['cache-control'], /immutable/);
+  const unchanged = await httpRequest({ path: '/app.js?v=69', headers: { 'If-None-Match': asset.headers.etag } });
+  assert.equal(unchanged.status, 304);
+  assert.equal(unchanged.body.length, 0);
+  const unversioned = await httpRequest({ path: '/app.js' });
+  assert.doesNotMatch(unversioned.headers['cache-control'], /immutable/);
+  assert.equal((await httpRequest({ path: '/admin/metrics' })).status, 403);
+  const login = await httpRequest({ method: 'POST', path: '/admin/login', body: `key=${ADMIN_SECRET}` });
+  const metrics = await httpRequest({ path: '/admin/metrics', headers: { Cookie: login.headers['set-cookie'][0].split(';')[0] } });
+  assert.equal(metrics.status, 200);
+  assert.equal(metrics.headers['cache-control'], 'no-store');
+  const data = JSON.parse(metrics.body);
+  assert.equal(data.buildId, '69');
+  assert.ok(data.traffic.outboundBytes > 0);
+  assert.ok(data.memory.rss > 0);
+});
+
+test('Mute persists across reconnection and another tab in the same session', async t => {
+  const url = '/?room=regression-mute&sessionId=regression-muted-session';
+  const a = await connectWs(url + '&tabId=one'); t.after(() => a.close());
+  await a.waitForMessage(m => m.type === 'hello');
+  for (let i = 0; i < 14; i++) a.sendJson({ type: 'create', text: 'spam-' + i });
+  const muted = await a.waitForMessage(m => m.type === 'muted');
+  a.close();
+  const b = await connectWs(url + '&tabId=two'); t.after(() => b.close());
+  const hello = await b.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.mutedUntil, muted.mutedUntil);
+  b.sendJson({ type: 'create', text: 'blocked', clientMsgId: 'blocked-reconnect' });
+  await b.waitForMessage(m => m.type === 'muted' && m.clientMsgId === 'blocked-reconnect');
+  assert.equal(b.messages.some(m => m.type === 'newMessage'), false);
+});
+
+test('Typing payload and update rate limits reject broadcast amplification', async t => {
+  const client = await connectWs('/?room=regression-limits'); t.after(() => client.close());
+  await client.waitForMessage(m => m.type === 'hello');
+  client.sendJson({ type: 'typing', text: 'x'.repeat(16384) });
+  await client.waitForMessage(m => m.type === 'error' && /preview is too large/.test(m.message));
+  assert.equal(client.messages.some(m => m.type === 'typing' && m.drafts.some(d => d.text.length === 16384)), false);
+  client.sendJson({ type: 'create', text: 'original' });
+  const created = await client.waitForMessage(m => m.type === 'newMessage');
+  for (let i = 0; i < 30; i++) client.sendJson({ type: 'update', id: created.message.id, text: 'edit-' + i });
+  await client.waitForMessage(m => m.type === 'error' && /Too many edits/.test(m.message));
+  await pause(40);
+  assert.equal(client.messages.filter(m => m.type === 'updateMessage').length, 12);
+});
+
+test('Create retries are idempotent, scoped to sender, and cannot resurrect deleted messages', async t => {
+  const a = await connectWs('/?room=regression-dedupe&sessionId=dedupe-one'); t.after(() => a.close());
+  const b = await connectWs('/?room=regression-dedupe&sessionId=dedupe-two'); t.after(() => b.close());
+  await a.waitForMessage(m => m.type === 'hello');
+  const payload = { type: 'create', text: 'original', clientMsgId: 'same-id' };
+  a.sendJson(payload);
+  const first = await a.waitForMessage(m => m.type === 'newMessage');
+  a.sendJson(payload);
+  a.sendJson({ type: 'ping' });
+  await a.waitForMessage(m => m.type === 'pong');
+  assert.equal(a.messages.filter(m => m.type === 'newMessage').length, 2);
+  assert.equal(new Set(a.messages.filter(m => m.type === 'newMessage').map(m => m.message.id)).size, 1);
+  b.sendJson({ ...payload, text: 'different sender' });
+  const other = await b.waitForMessage(m => m.type === 'newMessage' && m.message.text === 'different sender');
+  assert.notEqual(other.message.id, first.message.id);
+  a.sendJson({ type: 'delete', id: first.message.id });
+  await a.waitForMessage(m => m.type === 'deleteMessage' && m.messageId === first.message.id);
+  a.sendJson(payload);
+  await a.waitForMessage(m => m.type === 'error' && /already accepted/.test(m.message));
+});
+
+test('Protocol 2 file acknowledgements omit body; reconnect sync sends only changes', async t => {
+  const url = '/?room=regression-sync&sessionId=sync-author&tabId=one&protocol=2';
+  const a = await connectWs(url); t.after(() => a.close());
+  const b = await connectWs('/?room=regression-sync&protocol=2'); t.after(() => b.close());
+  await a.waitForMessage(m => m.type === 'hello');
+  a.sendJson({ type: 'create', text: 'f'.repeat(1024 * 1024), isFile: true, clientMsgId: 'file-ack', expiresInMs: 0 });
+  const ack = await a.waitForMessage(m => m.type === 'messageAck');
+  const received = await b.waitForMessage(m => m.type === 'newMessage');
+  assert.equal(Object.hasOwn(ack.message, 'text'), false);
+  assert.equal(received.message.text.length, 1024 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(ack)) < 1024);
+  a.close();
+  const reconnected = await connectWs(url); t.after(() => reconnected.close());
+  await reconnected.waitForMessage(m => m.type === 'hello');
+  reconnected.sendJson({ type: 'sync', known: [{ id: ack.message.id, updatedAt: ack.message.updatedAt }] });
+  const synced = await reconnected.waitForMessage(m => m.type === 'syncComplete');
+  assert.deepEqual(synced.ids, [ack.message.id]);
+  assert.equal(reconnected.messages.filter(m => m.type === 'history').length, 0);
+  reconnected.sendJson({ type: 'update', id: ack.message.id, text: 'updated' });
+  await reconnected.waitForMessage(m => m.type === 'updateMessage');
+  reconnected.sendJson({ type: 'sync', known: [{ id: ack.message.id, updatedAt: ack.message.updatedAt }] });
+  const changed = await reconnected.waitForMessage(m => m.type === 'history');
+  assert.equal(changed.message.text, 'updated');
+  assert.ok(changed.message.updatedAt > ack.message.updatedAt);
+});
+
+test('Expiry emits a small deletion instead of resending retained files', async t => {
+  const a = await connectWs('/?room=regression-expiry'); t.after(() => a.close());
+  await a.waitForMessage(m => m.type === 'hello');
+  a.sendJson({ type: 'create', text: 'f'.repeat(1024 * 1024), isFile: true, expiresInMs: 0 });
+  await a.waitForMessage(m => m.type === 'newMessage');
+  a.sendJson({ type: 'create', text: 'expires', expiresInMs: 10000 });
+  const short = await a.waitForMessage(m => m.type === 'newMessage' && m.message.text === 'expires');
+  const deletion = await a.waitForMessage(m => m.type === 'deleteMessage' && m.messageId === short.message.id, 14000);
+  assert.ok(Buffer.byteLength(JSON.stringify(deletion)) < 1024);
+  assert.equal(a.messages.some(m => m.type === 'messages'), false);
+  console.log(`Expiry update: ${Buffer.byteLength(JSON.stringify(deletion))} JSON bytes with a retained 1 MiB file.`);
+});
+
+test('Growing a large message evicts a different eligible message and persists the edit', async t => {
+  const a = await connectWs('/?room=regression-eviction&protocol=2'); t.after(() => a.close());
+  await a.waitForMessage(m => m.type === 'hello');
+  a.sendJson({ type: 'create', text: 'a'.repeat(2 * 1024 * 1024), isFile: true, expiresInMs: 0, clientMsgId: 'oldest' });
+  const created = await a.waitForMessage(m => m.type === 'messageAck');
+  for (let i = 0; i < 4; i++) {
+    a.sendJson({ type: 'create', text: String(i).repeat(10 * 1024 * 1024), isFile: true, expiresInMs: 0, clientMsgId: 'large-' + i });
+    await a.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'large-' + i);
+  }
+  a.sendJson({ type: 'update', id: created.message.id, text: 'b'.repeat(10 * 1024 * 1024) });
+  const updated = await a.waitForMessage(m => m.type === 'updateMessage');
+  assert.equal(updated.message.id, created.message.id);
+  assert.equal(a.messages.some(m => m.type === 'deleteMessage' && m.messageId === created.message.id), false);
+  a.sendJson({ type: 'sync', known: [{ id: created.message.id, updatedAt: updated.message.updatedAt }] });
+  const sync = await a.waitForMessage(m => m.type === 'syncComplete');
+  assert.ok(sync.ids.includes(created.message.id));
+});
+
+const vm = require('node:vm');
+const fs = require('node:fs');
+const appSource = fs.readFileSync(path.join(ROOT_DIR, 'public/app.js'), 'utf8');
+function clientEventHarness(decryptText = async text => text) {
+  let listener;
+  const currentSocket = { addEventListener(type, fn) { if (type === 'message') listener = fn; } };
+  const ctx = {
+    socket: currentSocket, curSocket: currentSocket, currentRoomId: 'test', requestedRoom: 'test',
+    lastPongTime: 0, boardScrollArea: null, decryptText,
+    messages: [], pendingMessages: new Map(), clientId: 'ours', pinnedMessageIds: [], currentPinnedIndex: 0,
+    showBrowserNotification() {}, renderMessages() {}, renderPinnedMessage() {}, stopAudioPlayer() {},
+    syncPinnedPayload() {}, clearTimeout, setTimeout, debouncedRenderMessages() {},
+    console, forceReconnect() { throw new Error('Unexpected reconnect'); }
+  };
+  const source = appSource.slice(appSource.indexOf('  let receiveQueue = Promise.resolve();'), appSource.indexOf('  curSocket.addEventListener("close"'));
+  vm.runInNewContext(source, ctx);
+  return { ctx, deliver: payload => listener({ data: JSON.stringify(payload) }) };
+}
+
+test('Other authors and unrelated errors never consume an optimistic message', async () => {
+  const h = clientEventHarness();
+  const pending = { id: 'temp-ours', authorId: 'ours', text: 'our draft' };
+  h.ctx.messages.push(pending); h.ctx.pendingMessages.set(pending.id, pending);
+  await h.deliver({ type: 'newMessage', clientMsgId: pending.id, message: { id: 'other-real', authorId: 'other', text: 'their content' } });
+  assert.equal(h.ctx.pendingMessages.size, 1);
+  assert.ok(h.ctx.messages.some(m => m.id === pending.id));
+  h.ctx.showToast = () => {};
+  h.ctx.activeBatchRejectionHandler = null;
+  await h.deliver({ type: 'error', message: 'Typing preview rejected' });
+  assert.equal(h.ctx.pendingMessages.size, 1);
+});
+
+test('Metadata-only acknowledgement reconciles exactly once with local plaintext', async () => {
+  const h = clientEventHarness(); let accepted = false;
+  const pending = { id: 'temp-ours', authorId: 'ours', text: 'local file body', _settleDelivery(value) { accepted = value; } };
+  h.ctx.messages.push(pending); h.ctx.pendingMessages.set(pending.id, pending);
+  await h.deliver({ type: 'messageAck', clientMsgId: pending.id, message: { id: 'real', authorId: 'ours', updatedAt: 2 } });
+  assert.equal(accepted, true);
+  assert.equal(h.ctx.pendingMessages.size, 0);
+  assert.equal(h.ctx.messages.length, 1);
+  assert.equal(h.ctx.messages[0].text, 'local file body');
+});
+
+test('Decryption preserves wire order and ignores an old room after an async pause', async () => {
+  let release;
+  const h = clientEventHarness(text => new Promise(resolve => { release = () => resolve(text); }));
+  const pending = h.deliver({ type: 'newMessage', message: { id: 'old', authorId: 'other', text: 'old' } });
+  await Promise.resolve();
+  const clearing = h.deliver({ type: 'clearMessages' });
+  release(); await Promise.all([pending, clearing]);
+  assert.equal(h.ctx.messages.length, 0);
+  const second = h.deliver({ type: 'newMessage', message: { id: 'stale', authorId: 'other', text: 'secret' } });
+  await Promise.resolve();
+  h.ctx.currentRoomId = 'another-room';
+  release(); await second;
+  assert.equal(h.ctx.messages.length, 0);
+});
+
+test('Private encryption failures never return plaintext', async () => {
+  const start = appSource.indexOf('async function encryptText(');
+  const end = appSource.indexOf('// Helper to convert Uint8Array', start);
+  const ctx = { roomCryptoKey: {}, currentRoomId: 'private', TextEncoder, console: { error() {} }, window: { crypto: { getRandomValues() { throw new Error('simulated failure'); } } } };
+  const encrypt = vm.runInNewContext('(' + appSource.slice(start, end).trim() + ')', ctx);
+  await assert.rejects(encrypt('private secret'), /Could not encrypt/);
+  ctx.roomCryptoKey = null;
+  await assert.rejects(encrypt('private secret'), /Encryption is not ready/);
+});
+
+test('An obsolete crypto setup cannot overwrite keys after switching rooms', async () => {
+  let release;
+  const ctx = {
+    currentRoomId: 'public', connectGeneration: 1, roomCryptoKey: null, currentRoomAuthHash: '', atob,
+    window: { crypto: { subtle: { importKey: () => new Promise(resolve => { release = resolve; }) } }, location: { hash: '' } }
+  };
+  const start = appSource.indexOf('async function setupCryptoKey(');
+  const end = appSource.indexOf('// Shows a styled password prompt', start);
+  const setup = vm.runInNewContext('(' + appSource.slice(start, end).trim() + ')', ctx);
+  const pending = setup('public', 1);
+  ctx.currentRoomId = 'private'; ctx.connectGeneration = 2;
+  ctx.roomCryptoKey = 'private-key'; ctx.currentRoomAuthHash = 'private-auth';
+  release('stale-public-key'); await pending;
+  assert.equal(ctx.roomCryptoKey, 'private-key');
+  assert.equal(ctx.currentRoomAuthHash, 'private-auth');
+});
+
+test('A retry interrupted by room switching never sends the previous room content', async () => {
+  let release, started, sent = false;
+  const encryptStarted = new Promise(resolve => { started = resolve; });
+  const message = { id: 'temp-private', text: 'secret', authorId: 'ours' };
+  const ctx = {
+    currentRoomId: 'private', messages: [message], clientId: 'ours', myColor: 'blue',
+    waitForConnection: async () => true, encryptText: () => new Promise(resolve => { release = resolve; started(); }),
+    renderMessages() {}, showToast() {}, send() { sent = true; }, expirySelect: { value: '0' }
+  };
+  const start = appSource.indexOf('async function retryPendingMessage(');
+  const end = appSource.indexOf('// ═', start);
+  const retry = vm.runInNewContext('(' + appSource.slice(start, end).trim() + ')', ctx);
+  const pending = retry(message.id); await encryptStarted;
+  ctx.currentRoomId = 'public'; ctx.messages = [];
+  release('encrypted-secret'); await pending;
+  assert.equal(sent, false);
+});
+
+test('Service worker bypasses privileged endpoints and reuses immutable app assets', async () => {
+  const handlers = new Map(); let fetches = 0; const writes = [];
+  const cache = {
+    async match(key) { return String(key.url || key).includes('app.js') ? new Response('cached bundle') : undefined; },
+    async put(key) { writes.push(key); }
+  };
+  const ctx = {
+    self: { addEventListener(type, fn) { handlers.set(type, fn); }, location: { origin: 'https://shareli.test', hostname: 'shareli.test' } },
+    caches: { async open() { return cache; } }, URL, Response,
+    async fetch() { fetches++; return { ok: true, type: 'basic', headers: new Headers({ 'Cache-Control': 'no-store' }), clone() { return this; } }; }
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT_DIR, 'public/sw.js'), 'utf8'), ctx);
+  const handler = handlers.get('fetch');
+  function event(path) {
+    return { request: new Request('https://shareli.test' + path), result: null, pending: [], respondWith(value) { this.result = value; }, waitUntil(value) { this.pending.push(value); } };
+  }
+  for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
+    const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
+  }
+  const core = event('/app.js?v=69'); handler(core);
+  assert.equal(await (await core.result).text(), 'cached bundle');
+  assert.equal(fetches, 0);
+  const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
+  assert.deepEqual(writes, ['/']);
+});
+
+test('Slow viewers are disconnected before outgoing queue exceeds the cap', () => {
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'server.js'), 'utf8');
+  const start = source.indexOf('function writeJsonFrame(');
+  const end = source.indexOf('function sendJson(', start);
+  const stats = { slowClients: 0, outboundBytes: 0, byType: {} };
+  const write = vm.runInNewContext('(' + source.slice(start, end).trim() + ')', { MAX_OUTGOING_BYTES: 1024, traffic: stats });
+  let destroyed = false, writes = 0;
+  const socket = { writable: true, destroyed: false, writableLength: 1000, destroy() { destroyed = true; }, write() { writes++; } };
+  assert.equal(write(socket, Buffer.alloc(25), 'history'), false);
+  assert.equal(destroyed, true); assert.equal(writes, 0); assert.equal(stats.slowClients, 1);
+  socket.writableLength = 0; destroyed = false;
+  assert.equal(write(socket, Buffer.alloc(100), 'messageAck'), true);
+  assert.equal(stats.outboundBytes, 100); assert.equal(stats.byType.messageAck, 100);
+});
+
+test('Rejected capacity reservation leaves unpinned messages intact', () => {
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'server.js'), 'utf8');
+  const start = source.indexOf('function evictRoomMemoryIfNeeded(');
+  const end = source.indexOf('function handleClientAction(', start);
+  const deleted = [];
+  const room = { messages: [{ id: 'pinned', bytes: 80, media: true }, { id: 'keep', bytes: 10, media: true }] };
+  const reserve = vm.runInNewContext('(' + source.slice(start, end).trim() + ')', {
+    MAX_ROOM_MEMORY_BYTES: 100, MAX_MEDIA_POOL_BYTES: 100, MAX_TEXT_POOL_BYTES: 10, MAX_ROOM_MESSAGES: 200,
+    removeExpiredMessages() {}, getRoomTotalBytes: r => r.messages.reduce((n, m) => n + m.bytes, 0),
+    getRoomPoolBytes: r => r.messages.reduce((n, m) => n + m.bytes, 0), isMediaMessage: m => m.media,
+    isMessagePinned: (r, id) => id === 'pinned', calculateMessageBytes: m => m.bytes,
+    broadcastDeleteMessage: (r, id) => deleted.push(id)
+  });
+  assert.equal(reserve(room, 30, true), false);
+  assert.deepEqual(room.messages.map(m => m.id), ['pinned', 'keep']);
+  assert.deepEqual(deleted, []);
+});

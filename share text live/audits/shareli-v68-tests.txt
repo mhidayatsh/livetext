@@ -1,0 +1,42 @@
+
+> share-text-live@1.0.0 test
+> node --test test/app.test.js
+
+✔ HTTP security headers, static routing, gzip, and traversal protection (98.844375ms)
+✔ Malformed Cookie and malformed Host header do not crash server (2.280583ms)
+✔ Admin login, CSRF protection, and GET action blocking (3.759625ms)
+✔ WebSocket upgrade rejects bad Origin and handles fragmented/split/ping frames (38.334208ms)
+✔ Public room cannot be hijacked and private room rejects wrong auth cleanly (3.629542ms)
+✔ Fragmented WebSocket OOM attack and memory ceiling bypass are blocked (277.215125ms)
+✔ PBKDF2 512-bit key derivation splits cleanly and matches AES-256 decrypt (52.395042ms)
+✔ Message lifecycle: create, edit, pin, unpin, seen, delete, clear, and anti-spam notice (88.370625ms)
+✔ Frontend app.js and sw.js safety checks (3.107042ms)
+✔ Python comments inside mixed or unwrapped code snippets are fenced as Python instead of bold headings (8.472709ms)
+✔ Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly (18.561375ms)
+✔ Multi-tab sessionId with distinct tabIds preserves both connections while same tabId replaces stale socket (4.458291ms)
+✔ Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId error instead of text mute (3.266125ms)
+✔ v68 cache validation and admin-only bandwidth metrics (3.789542ms)
+✔ Mute persists across reconnection and another tab in the same session (2.335375ms)
+✔ Typing payload and update rate limits reject broadcast amplification (44.010084ms)
+✔ Create retries are idempotent, scoped to sender, and cannot resurrect deleted messages (2.573625ms)
+✔ Protocol 2 file acknowledgements omit body; reconnect sync sends only changes (19.881459ms)
+Expiry update: 120 JSON bytes with a retained 1 MiB file.
+✔ Expiry emits a small deletion instead of resending retained files (10364.685125ms)
+✔ Growing a large message evicts a different eligible message and persists the edit (957.397958ms)
+✔ Other authors and unrelated errors never consume an optimistic message (5.917375ms)
+✔ Metadata-only acknowledgement reconciles exactly once with local plaintext (0.524833ms)
+✔ Decryption preserves wire order and ignores an old room after an async pause (0.4375ms)
+✔ Private encryption failures never return plaintext (0.822167ms)
+✔ An obsolete crypto setup cannot overwrite keys after switching rooms (0.653125ms)
+✔ A retry interrupted by room switching never sends the previous room content (0.451333ms)
+✔ Service worker bypasses privileged endpoints and reuses immutable app assets (19.307208ms)
+✔ Slow viewers are disconnected before outgoing queue exceeds the cap (0.809333ms)
+✔ Rejected capacity reservation leaves unpinned messages intact (0.608ms)
+ℹ tests 29
+ℹ suites 0
+ℹ pass 29
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 12102.966709

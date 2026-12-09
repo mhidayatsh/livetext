@@ -4451,3 +4451,44 @@ textarea {
     background: rgba(255, 255, 255, 0.98);
   }
 }
+
+
+/* Compact controls stay reachable on narrow phones and with larger text. */
+.topbar-left { min-width: 0; flex: 1; }
+.topbar-left .room-info { min-width: 0; }
+.topbar-left .room-info h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.header-status { flex-shrink: 0; }
+.compose-privacy { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 7px 0 9px; color: var(--muted); font-size: 11px; }
+.compose-privacy label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.compose-privacy input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
+.compose-privacy span { font-size: 10px; }
+.shared-files-review { padding: 12px; margin: 8px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); display: flex; flex-wrap: wrap; gap: 8px; }
+.shared-files-review p { width: 100%; margin: 0 0 4px; font-size: 13px; }
+.shared-files-review button { padding: 8px 12px; border-radius: 8px; }
+.modal-overlay .modal-content { max-height: calc(100dvh - 32px); overflow-y: auto; }
+:where(button, a, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 480px) {
+  .mobile-brand { flex-shrink: 0; }
+  .mobile-brand > span { display: inline; }
+  .topbar-left .room-info h2 { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.2; }
+  .room-chip { flex-shrink: 0; }
+  .topbar { gap: 6px; padding-left: 8px; padding-right: 8px; }
+  .topbar-left { gap: 6px; }
+  .topbar-left .room-info { gap: 4px !important; }
+  .room-chip { padding-left: 5px; padding-right: 5px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+
+.trust-bar { max-width: 100%; flex-wrap: wrap; white-space: normal; gap: 5px 8px; }
+.trust-bar .trust-dot { display: none; }
+
+/* Preserve the full wordmark on the smallest phones by stacking room details. */
+@media (max-width: 360px) {
+  .topbar-left { gap: 4px; }
+  .topbar-left .room-info { flex-direction: column; align-items: flex-start !important; gap: 2px !important; }
+  .topbar-left .room-info h2 { font-size: 0.75rem !important; }
+  .topbar .header-status { gap: 2px; }
+  .topbar .connection-card { padding: 4px; }
+}

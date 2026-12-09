@@ -1,21 +1,6 @@
-const CACHE_NAME = 'shareli-cache-v66';
-const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
-  '/styles.css?v=66',
-  '/app.js?v=66',
-  '/styles.css',
-  '/app.js',
-  '/manifest.json',
-  '/logo.jpg',
-  '/badge-mono.png',
-  '/faq.html',
-  '/privacy.html',
-  '/terms.html',
-  '/about.html',
-  '/contact.html',
-  '/blog.html'
-];
+const CACHE_NAME = 'shareli-cache-v69';
+const OFFLINE_PAGES = ['/faq.html', '/privacy.html', '/terms.html', '/about.html', '/contact.html', '/blog.html'];
+const ASSETS_TO_CACHE = ['/', '/styles.css?v=69', '/app.js?v=69', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
 
 // Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {
@@ -36,7 +21,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((cacheNames) => {
       return Promise.all(
         cacheNames.map((cacheName) => {
-          if (!cacheWhitelist.includes(cacheName)) {
+          if (cacheName.startsWith('shareli-cache-') && !cacheWhitelist.includes(cacheName)) {
             console.log('Deleting old cache:', cacheName);
             return caches.delete(cacheName);
           }
@@ -101,75 +86,32 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // ON LOCALHOST / DEV: Always fetch fresh from network to prevent dev caching issues
-  if (self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1') {
-    event.respondWith(
-      fetch(event.request).catch(async () => {
-        return (await caches.match(event.request)) || new Response('', { status: 408, statusText: 'Offline' });
-      })
-    );
-    return;
-  }
+  // Admin responses, metrics and connection probes must never enter offline storage.
+  if (/^\/(admin(?:\/|$)|api(?:\/|$)|health$|ping$)/.test(parsedUrl.pathname)) return;
 
-  const isHtml = event.request.mode === 'navigate' || (event.request.headers.get('accept') && event.request.headers.get('accept').includes('text/html'));
-  const isCoreAsset = parsedUrl.pathname.endsWith('styles.css') || parsedUrl.pathname.endsWith('app.js');
+  const shell = parsedUrl.pathname === '/' || parsedUrl.pathname === '/index.html';
+  const offlinePage = OFFLINE_PAGES.includes(parsedUrl.pathname);
+  const key = shell ? '/' : offlinePage ? parsedUrl.pathname : event.request;
+  const versionedCore = ['/app.js', '/styles.css'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '69';
+  const immutableAsset = versionedCore || ['/logo.jpg', '/badge-mono.png'].includes(parsedUrl.pathname);
+  const isDev = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 
-  // Network-First strategy for HTML and core application bundles (CSS, JS)
-  // Ensures fresh code is always delivered when connected, falling back to cache if offline
-  if (isHtml || isCoreAsset) {
-    event.respondWith(
-      fetch(event.request).then((response) => {
-        if (response && response.status === 200 && response.type === 'basic') {
-          const responseToCache = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache).catch(() => {});
-          });
-        }
-        return response;
-      }).catch(async () => {
-        const cachedResponse = await caches.match(event.request);
-        if (cachedResponse) return cachedResponse;
-        if (isHtml) {
-          return (await caches.match('/index.html')) || (await caches.match('/')) || new Response('Offline', { status: 503, statusText: 'Offline' });
-        }
-        return new Response('', { status: 408, statusText: 'Offline' });
-      })
-    );
-    return;
-  }
-
-  // Cache-First with background revalidation for immutable static assets (images, fonts)
-  event.respondWith(
-    caches.match(event.request).then((response) => {
-      if (response) {
-        fetch(event.request).then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, networkResponse.clone()).catch(() => {});
-            });
-          }
-        }).catch(() => {});
-        return response;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(key);
+    if (cached && immutableAsset && !isDev) return cached;
+    try {
+      const response = await fetch(event.request);
+      const noStore = /no-store/i.test(response.headers.get('cache-control') || '');
+      // The offline app shell is shared across rooms; room URLs are never cache keys.
+      if (response.ok && response.type === 'basic' && (shell || offlinePage || (!noStore && immutableAsset))) {
+        event.waitUntil(cache.put(key, response.clone()));
       }
-
-      return fetch(event.request).then((networkResponse) => {
-        if (!networkResponse || networkResponse.status !== 200 || networkResponse.type !== 'basic') {
-          return networkResponse;
-        }
-        const responseToCache = networkResponse.clone();
-        caches.open(CACHE_NAME).then((cache) => {
-          cache.put(event.request, responseToCache).catch(() => {});
-        });
-        return networkResponse;
-      }).catch(() => {
-        return caches.match(event.request).then((cached) => {
-          return cached || new Response('', { status: 408, statusText: 'Offline or network error' });
-        });
-      });
-    }).catch(() => {
-      return new Response('', { status: 408, statusText: 'Offline or network error' });
-    })
-  );
+      return response;
+    } catch {
+      return cached || new Response('Offline. Reconnect to share messages.', { status: 503 });
+    }
+  })());
 });
 
 // Notification click handler — brings the app tab into focus

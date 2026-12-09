@@ -92,7 +92,7 @@
     <!-- QRCode.js -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
     
-    <link rel="stylesheet" href="/styles.css?v=66" />
+    <link rel="stylesheet" href="/styles.css?v=69" />
     
     <!-- App Icons / Favicons (Google Search & Browsers) -->
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
@@ -208,15 +208,15 @@
 
           <!-- Footer -->
           <div class="sidebar-footer modern-footer">
-            <div class="trust-bar" aria-label="Security: End-to-end encrypted, zero knowledge">
+            <div class="trust-bar" aria-label="Public room: accessible to everyone">
               <span class="trust-item">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                E2E Encrypted
+                <span id="room-security-label">Public room</span>
               </span>
               <span class="trust-dot">•</span>
               <span class="trust-item">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-                Zero Knowledge
+                <span id="room-access-label">Open to everyone</span>
               </span>
             </div>
             
@@ -461,9 +461,13 @@
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 </button>
               </div>
-              <textarea id="message-input" rows="1" maxlength="50000" placeholder="Type a message..." spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" data-gramm="false"></textarea>
+              <textarea aria-label="Message" id="message-input" rows="1" maxlength="50000" placeholder="Type a message..." spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" data-gramm="false"></textarea>
             </div>
             
+            <div class="compose-privacy">
+              <label><input id="live-preview-toggle" type="checkbox" aria-describedby="live-preview-hint"> Live draft preview</label>
+              <span id="live-preview-hint">Shares text as you type</span>
+            </div>
             <div class="compose-footer">
               <div class="message-options">
                 <select id="expiry-select" aria-label="Message lifetime" class="minimal-select">
@@ -515,7 +519,7 @@
     </main>
 
     <!-- QR Code Modal -->
-    <div id="qr-modal" class="modal-overlay hidden" aria-hidden="true">
+    <div id="qr-modal" role="dialog" aria-modal="true" aria-label="Scan to join" tabindex="-1" class="modal-overlay hidden" aria-hidden="true">
       <div class="modal-content" style="max-width: 320px; padding: 20px 22px; border-radius: 16px;">
         <div class="modal-header" style="margin-bottom: 12px;">
           <h3 style="margin: 0; font-size: 1.05rem; font-weight: 600;">Scan to Join</h3>
@@ -535,7 +539,7 @@
     </div>
 
     <!-- Password Room Modal -->
-    <div id="pw-modal" class="modal-overlay hidden" aria-hidden="true">
+    <div id="pw-modal" role="dialog" aria-modal="true" aria-label="Private room" tabindex="-1" class="modal-overlay hidden" aria-hidden="true">
       <div class="modal-content pw-modal-content">
         <div class="pw-modal-header">
           <div>
@@ -577,7 +581,7 @@
     </div>
 
     <!-- Notification Settings Modal -->
-    <div id="notif-settings-modal" class="modal-overlay hidden" aria-hidden="true">
+    <div id="notif-settings-modal" role="dialog" aria-modal="true" aria-label="Notification settings" tabindex="-1" class="modal-overlay hidden" aria-hidden="true">
       <div class="modal-content notif-modal-content">
         <div class="notif-modal-header">
           <div>
@@ -670,7 +674,7 @@
     </div>
 
     <!-- QR Scanner Modal -->
-    <div id="qr-scanner-modal" class="modal-overlay hidden" aria-hidden="true">
+    <div id="qr-scanner-modal" role="dialog" aria-modal="true" aria-label="Scan QR code" tabindex="-1" class="modal-overlay hidden" aria-hidden="true">
       <div class="modal-content qr-scanner-content">
         <div class="modal-header" style="margin-bottom: 6px;">
           <h3 style="margin: 0; font-size: 1.05rem; font-weight: 600;">Scan QR Code</h3>
@@ -720,7 +724,7 @@
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     
     <!-- Lightbox Modal for Image Previews -->
-    <div id="lightbox" class="lightbox hidden">
+    <div id="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" tabindex="-1" class="lightbox hidden">
       <div class="lightbox-toolbar">
         <button id="lightbox-copy" class="icon-button" aria-label="Copy Image" title="Copy Image">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
@@ -809,7 +813,7 @@
     <script src="https://cdn.jsdelivr.net/npm/dompurify/dist/purify.min.js" defer></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/dart.min.js" defer></script>
-    <script src="/app.js?v=66" defer></script>
+    <script src="/app.js?v=69" defer></script>
 
     <!-- FAQPage Schema for Google Rich Results -->
     <script type="application/ld+json">
