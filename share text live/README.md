@@ -61,7 +61,7 @@ When password protection is enabled, the encryption key is derived client-side u
 
 ## 🔍 How to Verify the Encryption (DIY)
 
-You don't need to trust our claims — verify them directly in 10 seconds:
+You can inspect a private-room transfer yourself. This is a useful check, not a complete security audit; see [SECURITY.md](SECURITY.md) for the threat model and limitations.
 
 1. Open Shareli in your browser and press `F12` (or `Cmd+Option+I` on Mac) to open **Developer Tools**.
 2. Navigate to the **Network** tab and filter by **WS** (WebSockets).
@@ -114,6 +114,9 @@ npm run start:lan
 | `HOST` | Optional | `0.0.0.0` | Bind address; use `127.0.0.1` for local-only development. |
 | `PORT` | Optional | `3000` | Port for the HTTP and WebSocket server. |
 | `ADMIN_SECRET` | Optional | `null` | Secret password for accessing `/admin` dashboard. |
+| `SESSION_SECRET` | Optional | `ADMIN_SECRET` or a random process secret | Stable signing secret for anonymous session cookies. Set a strong random value to preserve sessions across restarts. |
+| `ADMIN_USERS` | Optional | Single owner login | JSON object of named owner/moderator/viewer accounts; each account has `role` and a unique `secret` of at least 24 characters. Requires `ADMIN_SECRET` as signing key and at least one owner. |
+| `ADMIN_AUDIT_PATH` | Optional | Memory only | Absolute path to a private audit JSON file outside `public`; parent directory must exist. Use persistent storage for retention across redeploys. |
 
 ---
 
@@ -142,3 +145,17 @@ See [release assessment and rollout plan](audits/shareli-v68-release.md) for ver
 - After admin login, `/admin/metrics` reports process memory and aggregate WebSocket bytes by outbound event type. Values reset on restart and exclude HTTP/CDN traffic, TLS overhead and provider billing adjustments.
 
 Run `npm test` for acceptance tests. `audits/shareli-reproduction-checks.cjs` is a historical defect reproduction script: its PASS assertions describe the old bugs and are not current acceptance criteria.
+
+## v70 attachment delivery and moderation
+
+For connection errors and the current admin dashboard, see the [v71 deployment troubleshooting guide](audits/shareli-v71-deployment-fix.md). Run `npm run check:deployment -- https://your-host` after deploying; use `npm run dev` for local backend auto-restarts.
+
+See [v70 release and setup guide](audits/shareli-v70-release.md) for verification, deployment steps and remaining work. Protocol 3 adds on-demand encrypted binary attachment delivery and signed anonymous sessions. Users can report a message or hide its sender; admins can review metadata-only reports and temporarily mute the reported identity. Optional named admin roles and bounded file-backed audit history are available. Existing protocol 1/2 clients remain compatible but do not receive all bandwidth savings.
+
+Configure secrets through the hosting provider's environment settings, never in public assets or source control. `ADMIN_USERS` has this shape (replace every placeholder with an independently generated secret):
+
+```json
+{"operator":{"role":"owner","secret":"REPLACE_WITH_UNIQUE_RANDOM_SECRET"},"support":{"role":"moderator","secret":"REPLACE_WITH_ANOTHER_RANDOM_SECRET"},"observer":{"role":"viewer","secret":"REPLACE_WITH_THIRD_RANDOM_SECRET"}}
+```
+
+Without `ADMIN_USERS`, the existing `ADMIN_SECRET` owner login continues to work. Named users sign in at `/admin`; role permissions are enforced by the server. To revoke an account, remove it or rotate its secret and restart the service. Keep at least one owner. Durable audit storage is optional and is not available merely by setting a path on an ephemeral filesystem. The report queue and room history remain in memory.

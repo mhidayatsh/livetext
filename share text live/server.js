@@ -3,6 +3,9 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
+const { packAttachment, unpackAttachment } = require("./lib/attachment-wire");
+const { createAdminAuth } = require("./lib/admin-auth");
+const { createAdminAudit } = require("./lib/admin-audit");
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -15,7 +18,7 @@ const SECURITY_HEADERS = {
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "69";
+const BUILD_ID = "71";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
 const DEFAULT_EXPIRES_IN_MS = 2 * 60 * 1000;
@@ -74,6 +77,8 @@ function getRequestIp(req) {
 // Access dashboard: /admin (login form — cookie-based session)
 // Enter rooms as admin: click "Enter" from dashboard (cookie-based — no secret in URL)
 const DEVELOPER_ADMIN_SECRET = process.env.ADMIN_SECRET || null;
+const adminAuth = createAdminAuth(DEVELOPER_ADMIN_SECRET, process.env.ADMIN_USERS);
+const adminAudit = createAdminAudit(process.env.ADMIN_AUDIT_PATH);
 
 // Timing-safe secret comparison (prevents timing attacks that can guess the key character by character)
 function safeCompare(a, b) {
@@ -103,6 +108,20 @@ const ABUSE_TTL_MS = 15 * 60 * 1000;
 const MAX_TYPING_BYTES = 2048;
 const MAX_OUTGOING_BYTES = 64 * 1024 * 1024;
 const traffic = { inboundBytes: 0, outboundBytes: 0, byType: Object.create(null), throttled: 0, slowClients: 0, resumedMessages: 0 };
+// Bounded operational history: no message bodies, credentials or IP addresses.
+const adminActions = adminAudit.entries;
+const moderationReports = [];
+const SESSION_SECRET = process.env.SESSION_SECRET || DEVELOPER_ADMIN_SECRET || crypto.randomBytes(32).toString('hex');
+function signedSessionId(req) {
+  const value = parseCookies(req).shareli_session || '';
+  const [id, expires, signature] = value.split('.');
+  if (!/^[a-f0-9]{32}$/.test(id || '') || !/^\d{13}$/.test(expires || '') || Number(expires) <= Date.now()) return null;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`${id}.${expires}`).digest('hex');
+  return safeCompare(signature, expected) ? `signed-${id}` : null;
+}
+function recordAdminAction(action, room, outcome, actor = 'owner') {
+  adminAudit.record({ at: new Date().toISOString(), actor, action, room: String(room || '').slice(0, 128), outcome });
+}
 
 function getAbuseState(key) {
   let state = abuseStates.get(key);
@@ -213,14 +232,16 @@ function getCacheHeaders(filePath, version = null) {
 }
 
 function encodeJsonFrame(payload) {
-  const message = Buffer.from(JSON.stringify(payload));
+  return encodeDataFrame(Buffer.from(JSON.stringify(payload)), 1);
+}
+function encodeDataFrame(message, opcode) {
   let header;
-  if (message.length < 126) header = Buffer.from([0x81, message.length]);
+  if (message.length < 126) header = Buffer.from([0x80 | opcode, message.length]);
   else if (message.length < 65536) {
-    header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126;
+    header = Buffer.alloc(4); header[0] = 0x80 | opcode; header[1] = 126;
     header.writeUInt16BE(message.length, 2);
   } else {
-    header = Buffer.alloc(10); header[0] = 0x81; header[1] = 127;
+    header = Buffer.alloc(10); header[0] = 0x80 | opcode; header[1] = 127;
     header.writeBigUInt64BE(BigInt(message.length), 2);
   }
   return Buffer.concat([header, message]);
@@ -375,6 +396,17 @@ function formatMessageForClient(message) {
   };
 }
 
+function messageForRecipient(message, client) {
+  const result = formatMessageForClient(message);
+  if (client.protocolVersion >= 3 && result.isFile) {
+    result.deferred = true;
+    const encrypted = /^[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]+={0,2}$/.test(result.text || '');
+    result.transferBytes = encrypted ? 12 + Buffer.byteLength(result.text.split(':')[1], 'base64') : Buffer.byteLength(result.text || '');
+    delete result.text;
+  }
+  return result;
+}
+
 function acknowledgeMessage(client, message, clientMsgId) {
   const metadata = formatMessageForClient(message);
   delete metadata.text;
@@ -382,12 +414,15 @@ function acknowledgeMessage(client, message, clientMsgId) {
 }
 
 function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
-  const payload = { type: "newMessage", message: formatMessageForClient(message), clientMsgId };
-  const frame = encodeJsonFrame(payload);
+  const frames = new Map();
   for (const recipient of clientsInRoom(room.id)) {
     if (recipient === sender && recipient.protocolVersion >= 2 && clientMsgId) {
       acknowledgeMessage(recipient, message, clientMsgId);
-    } else writeJsonFrame(recipient.socket, frame, payload.type);
+    } else {
+      const mode = recipient.protocolVersion >= 3 ? 3 : 1;
+      if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'newMessage', message: messageForRecipient(message, recipient), clientMsgId }));
+      writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage');
+    }
   }
 }
 
@@ -399,13 +434,18 @@ function syncRoom(client, known = []) {
   const active = activeMessages(room);
   for (const message of active) {
     if (versions.get(message.id) === message.updatedAt) { traffic.resumedMessages++; continue; }
-    sendJson(client.socket, { type: 'history', message });
+    sendJson(client.socket, { type: 'history', message: messageForRecipient(message, client) });
   }
   sendJson(client.socket, { type: 'syncComplete', ids: active.map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
 }
 
 function broadcastUpdateMessage(room, message) {
-  broadcastToRoom(room.id, { type: "updateMessage", message: formatMessageForClient(message) });
+  const frames = new Map();
+  for (const client of clientsInRoom(room.id)) {
+    const mode = client.protocolVersion >= 3 ? 3 : 1;
+    if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'updateMessage', message: messageForRecipient(message, client) }));
+    writeJsonFrame(client.socket, frames.get(mode), 'updateMessage');
+  }
 }
 
 function broadcastDeleteMessage(room, messageId) {
@@ -708,6 +748,10 @@ function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = fals
 
 function handleClientAction(client, action) {
   if (!action || typeof action !== "object" || Array.isArray(action)) return;
+  if (client.isDevAdmin && adminAuth.verify(client.devToken, 'dev2')?.role !== 'owner') {
+    client.isDevAdmin = false;
+    client.isAdmin = Boolean(client.isRoomAdmin);
+  }
   if (!allowAction(client, 'allActions', 180, 10000)) return;
   if (['create', 'update', 'typing'].includes(action.type) && typeof action.text !== 'string') return;
   if (action.type === 'typing' && Buffer.byteLength(action.text) > MAX_TYPING_BYTES) {
@@ -737,8 +781,49 @@ function handleClientAction(client, action) {
     return;
   }
 
+  if (action.type === 'fetchAttachment') {
+    if (typeof action.id !== 'string' || action.id.length > 36 || !Number.isFinite(action.updatedAt)) return;
+    removeExpiredMessages(currentRoom);
+    const message = currentRoom.messages.find(m => m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000));
+    const reject = (message) => sendJson(client.socket, { type: 'attachmentError', id: action.id, message });
+    if (!message) { reject('This attachment expired, changed or was removed.'); return; }
+    if (!allowAction(client, 'attachmentReads', 20, 60000) || !consumeIngress(`download:${client.id}`, Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
+      reject('Download limit reached. Please wait a minute and retry.'); return;
+    }
+    const payload = { type: 'attachmentBody', message: formatMessageForClient(message) };
+    const binary = client.protocolVersion >= 3 ? packAttachment(payload) : null;
+    if (binary) writeJsonFrame(client.socket, encodeDataFrame(binary, 2), 'attachmentBody');
+    else sendJson(client.socket, payload);
+    return;
+  }
+  if (action.type === 'report') {
+    removeExpiredMessages(currentRoom);
+    const target = currentRoom.messages.find(m => m.id === action.id);
+    const reasons = ['spam', 'harassment', 'unsafe', 'other'];
+    if (!target || !reasons.includes(action.reason)) {
+      sendJson(client.socket, { type: 'reportResult', ok: false, message: 'Message unavailable or invalid report reason.' }); return;
+    }
+    if (!allowAction(client, 'reports', 5, 600000)) {
+      sendJson(client.socket, { type: 'reportResult', ok: false, message: 'Report limit reached. Please try later.' }); return;
+    }
+    if (!moderationReports.some(r => r.room === currentRoom.id && r.messageId === target.id && r.reporter === client.id)) {
+      moderationReports.unshift({ id: crypto.randomUUID(), at: new Date().toISOString(), room: currentRoom.id, messageId: target.id, author: target.authorId, reporter: client.id, reason: action.reason, status: 'open' });
+      if (moderationReports.length > 200) moderationReports.length = 200;
+    }
+    sendJson(client.socket, { type: 'reportResult', ok: true, message: 'Report received. Only message identifiers and your selected reason were shared, not message content.' });
+    return;
+  }
+
   // Anti-Spam: Typing events have their own lightweight limiter
   const now = Date.now();
+  if (currentRoom.sharingPausedUntil > now && ['create', 'update', 'typing'].includes(action.type)) {
+    if (action.type !== 'typing') sendJson(client.socket, {
+      type: 'error',
+      clientMsgId: typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null,
+      message: `Sharing is temporarily paused by the administrator. Please retry in ${Math.ceil((currentRoom.sharingPausedUntil - now) / 1000)} seconds. Existing messages remain available.`
+    });
+    return;
+  }
   if (action.type === "typing") {
     client.typingTimestamps = (client.typingTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
     if (client.typingTimestamps.length >= 60) {
@@ -769,7 +854,7 @@ function handleClientAction(client, action) {
     const previous = currentRoom.processedCreates.get(`${client.id}:${reqClientMsgId}`);
     if (previous) {
       const message = currentRoom.messages.find(m => m.id === previous.id);
-      if (message) sendJson(client.socket, { type: 'newMessage', message: formatMessageForClient(message), clientMsgId: reqClientMsgId });
+      if (message) sendJson(client.socket, { type: 'newMessage', message: messageForRecipient(message, client), clientMsgId: reqClientMsgId });
       else sendJson(client.socket, { type: 'error', clientMsgId: reqClientMsgId, message: 'This message was already accepted and has since been removed.' });
       return;
     }
@@ -1160,23 +1245,11 @@ function verifyAdminCsrfToken(adminToken, providedCsrf) {
   return safeCompare(providedCsrf, expected);
 }
 
-function generateAdminToken() {
-  const expires = Date.now() + 2 * 60 * 60 * 1000; // 2 hours
-  const payload = `admin:${expires}`;
-  const signature = crypto.createHmac('sha256', DEVELOPER_ADMIN_SECRET).update(payload).digest('hex');
-  return `${payload}:${signature}`;
+function generateAdminToken(identity = { name: 'owner', role: 'owner' }) {
+  return adminAuth.issue(identity);
 }
-
 function verifyAdminToken(token) {
-  if (!token || !DEVELOPER_ADMIN_SECRET) return false;
-  const parts = token.split(':');
-  if (parts.length !== 3) return false;
-  const [prefix, expiresStr, signature] = parts;
-  if (prefix !== 'admin') return false;
-  const expires = parseInt(expiresStr, 10);
-  if (isNaN(expires) || Date.now() > expires) return false;
-  const expectedSig = crypto.createHmac('sha256', DEVELOPER_ADMIN_SECRET).update(`${prefix}:${expiresStr}`).digest('hex');
-  return safeCompare(signature, expectedSig);
+  return adminAuth.verify(token);
 }
 
 function serveFile(req, res) {
@@ -1194,13 +1267,42 @@ function serveFile(req, res) {
     return;
   }
 
+  if (requestedPath === '/api/status') {
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ service: 'shareli', buildId: BUILD_ID, protocol: 3, websocketPath: '/ws' }));
+    return;
+  }
+  // A stripped Upgrade header must never receive the cached app shell.
+  if (requestedPath === '/ws') {
+    res.writeHead(426, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store', Upgrade: 'websocket', 'Content-Type': 'text/plain' });
+    res.end('WebSocket upgrade required. Check the hosting server mode and reverse proxy.');
+    return;
+  }
+
+  if (requestedPath === '/api/session') {
+    if (req.method !== 'POST') { res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'POST', 'Cache-Control': 'no-store' }); res.end(); return; }
+    const origin = req.headers.origin;
+    const expectedHost = String(req.headers.host || '').toLowerCase();
+    let sameOrigin = false;
+    try { sameOrigin = !origin || new URL(origin).host.toLowerCase() === expectedHost; } catch {}
+    if (!sameOrigin || req.headers['sec-fetch-site'] === 'cross-site') { res.writeHead(403, SECURITY_HEADERS); res.end(); return; }
+    const headers = { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' };
+    if (!signedSessionId(req)) {
+      if (!consumeIngress(`sessionIssue:${getRequestIp(req)}`, 1, 60)) { res.writeHead(429, headers); res.end(); return; }
+      const value = `${crypto.randomBytes(16).toString('hex')}.${Date.now() + 30 * 86400000}`;
+      const signature = crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('hex');
+      headers['Set-Cookie'] = `shareli_session=${value}.${signature}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`;
+    }
+    res.writeHead(204, headers); res.end(); return;
+  }
+
   if (requestedPath === '/admin/metrics') {
     const cookies = parseCookies(req);
     if (!verifyAdminToken(cookies.shareli_admin)) {
       res.writeHead(403, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' }); res.end('Forbidden'); return;
     }
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ buildId: BUILD_ID, uptimeSeconds: process.uptime(), connections: clients.size, rooms: rooms.size, memory: process.memoryUsage(), traffic }));
+    res.end(JSON.stringify({ buildId: BUILD_ID, uptimeSeconds: process.uptime(), connections: clients.size, rooms: rooms.size, memory: process.memoryUsage(), traffic, adminActions, auditPersistence: adminAudit.status() }));
     return;
   }
 
@@ -1234,8 +1336,45 @@ function serveFile(req, res) {
       }
 
       const action = formData.get("action");
+      const actor = verifyAdminToken(cookies.shareli_admin);
+      if (!adminAuth.can(actor, action)) { res.writeHead(403, SECURITY_HEADERS); res.end('Your admin role cannot perform this action'); return; }
+      if (!['deleteRoom', 'clearChat', 'pruneRooms', 'broadcast', 'pauseSharing', 'resumeSharing', 'resolveReport', 'muteReportedUser'].includes(action)) {
+        res.writeHead(400, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+        res.end('Unknown admin action'); return;
+      }
       let successMsg = "done";
-      if (action === "deleteRoom") {
+      if (action === 'resolveReport' || action === 'muteReportedUser') {
+        const report = moderationReports.find(r => r.id === formData.get('report'));
+        if (!report) { res.writeHead(404, SECURITY_HEADERS); res.end('Report not found'); return; }
+        if (action === 'muteReportedUser') {
+          const state = getAbuseState(`${report.room}:${report.author}`);
+          if (!state) { res.writeHead(503, SECURITY_HEADERS); res.end('Moderation capacity reached'); return; }
+          state.mutedUntil = Date.now() + 10 * 60000;
+          for (const client of clientsInRoom(report.room)) {
+            if (client.id === report.author) sendJson(client.socket, { type: 'muted', mutedUntil: state.mutedUntil, message: 'Sharing has been restricted for 10 minutes by the administrator.' });
+          }
+          rooms.get(report.room)?.typingDrafts.delete(report.author);
+          const room = rooms.get(report.room); if (room) broadcastTyping(room);
+          report.status = 'muted';
+        } else report.status = 'resolved';
+        formData.set('room', report.room);
+        successMsg = report.status;
+      } else if (action === 'pauseSharing' || action === 'resumeSharing') {
+        const room = rooms.get(formData.get('room'));
+        if (!room) {
+          res.writeHead(404, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+          res.end('Room not found'); return;
+        }
+        room.sharingPausedUntil = action === 'pauseSharing' ? Date.now() + 10 * 60 * 1000 : 0;
+        if (action === 'pauseSharing') {
+          room.typingDrafts.clear();
+          broadcastTyping(room);
+        }
+        broadcastToRoom(room.id, { type: 'broadcast', message: action === 'pauseSharing'
+          ? 'Sharing is paused for up to 10 minutes while the administrator handles an issue. Existing messages remain available.'
+          : 'Sharing has resumed. You can send messages and files again.', timestamp: Date.now() });
+        successMsg = action === 'pauseSharing' ? 'paused' : 'resumed';
+      } else if (action === "deleteRoom") {
         const targetRoom = formData.get("room");
         if (targetRoom && targetRoom !== "public") {
           const room = rooms.get(targetRoom);
@@ -1277,7 +1416,8 @@ function serveFile(req, res) {
         }
       }
 
-      res.writeHead(302, { 'Location': `/admin?success=${encodeURIComponent(successMsg)}`, ...SECURITY_HEADERS });
+      recordAdminAction(action, formData.get('room'), successMsg, actor.name);
+      res.writeHead(302, { 'Location': `/admin?success=${encodeURIComponent(successMsg)}`, ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
       res.end();
     });
     return;
@@ -1292,14 +1432,12 @@ function serveFile(req, res) {
       return;
     }
 
+    if (!adminAuth.can(verifyAdminToken(cookies.shareli_admin), 'enterRoom')) { res.writeHead(403, SECURITY_HEADERS); res.end('Owner access required'); return; }
     const urlParams = parseRequestUrl(req);
     const targetRoom = urlParams ? (urlParams.searchParams.get("room") || "public") : "public";
 
-    // Generate a dev-mode token (HMAC-signed, 2 hour expiry) for WebSocket auth
-    const devExpires = Date.now() + 2 * 60 * 60 * 1000;
-    const devPayload = `dev:${devExpires}`;
-    const devSignature = crypto.createHmac('sha256', DEVELOPER_ADMIN_SECRET).update(devPayload).digest('hex');
-    const devToken = `${devPayload}:${devSignature}`;
+    // Purpose-bound token retains account-level revocation and role checks.
+    const devToken = adminAuth.issue(verifyAdminToken(cookies.shareli_admin), 'dev2');
     const isSecure = req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https';
 
     // Build redirect URL
@@ -1328,8 +1466,9 @@ function serveFile(req, res) {
 
     readFormBody(req, res, 1024, (formData) => {
       const providedKey = formData.get('key') || '';
+      const identity = adminAuth.authenticate(formData.get('username'), providedKey);
 
-      if (!DEVELOPER_ADMIN_SECRET || !safeCompare(providedKey, DEVELOPER_ADMIN_SECRET)) {
+      if (!identity) {
         const prev = adminFailedAttempts.get(reqIp) || { count: 0, lastAttempt: 0 };
         adminFailedAttempts.set(reqIp, { count: prev.count + 1, lastAttempt: Date.now() });
         res.writeHead(302, { 'Location': '/admin?error=1', ...SECURITY_HEADERS });
@@ -1339,7 +1478,7 @@ function serveFile(req, res) {
 
       // Success — set session cookie and redirect
       adminFailedAttempts.delete(reqIp);
-      const token = generateAdminToken();
+      const token = generateAdminToken(identity);
       res.writeHead(302, {
         'Location': '/admin',
         'Set-Cookie': `shareli_admin=${encodeURIComponent(token)}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=7200${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
@@ -1412,6 +1551,7 @@ function serveFile(req, res) {
     <h1>SHARELI <span class="dev-badge">ADMIN</span></h1>
     <p class="subtitle">Enter your secret key to access the control center.</p>
     <form method="POST" action="/admin/login" autocomplete="off">
+      ${adminAuth.named ? '<label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="32" style="width:100%;padding:12px;margin-bottom:16px">' : ''}
       <label for="key">Admin Secret Key</label>
       <input type="password" id="key" name="key" placeholder="Enter developer secret key" required autofocus>
       <button type="submit">Sign In to Dashboard</button>
@@ -1458,20 +1598,22 @@ function serveFile(req, res) {
 
     const now = Date.now();
     let activeMutes = 0;
-    for (const client of clients.values()) {
-      if (client.mutedUntil && client.mutedUntil > now) activeMutes++;
+    for (const state of abuseStates.values()) {
+      if (state.mutedUntil > now) activeMutes++;
     }
 
     const successParam = urlParams.searchParams.get("success");
     let successBanner = "";
-    if (successParam === "broadcasted") {
+    if (successParam === 'paused' || successParam === 'resumed') {
+      successBanner = `<div class="alert-success">Sharing ${successParam === 'paused' ? 'paused for 10 minutes. Existing messages are preserved.' : 'resumed.'}</div>`;
+    } else if (successParam === "broadcasted") {
       successBanner = '<div class="alert-success">📢 Global announcement has been broadcasted to all active rooms!</div>';
     } else if (successParam === "deleted") {
       successBanner = '<div class="alert-success">🗑️ The room was successfully terminated and closed.</div>';
     } else if (successParam === "cleared") {
       successBanner = '<div class="alert-success">🧹 All messages in the room were successfully cleared.</div>';
     } else if (successParam && successParam.startsWith("pruned_")) {
-      const count = successParam.split("_")[1] || "0";
+      const count = Number.parseInt(successParam.split("_")[1], 10) || 0;
       successBanner = `<div class="alert-success">✂️ Successfully pruned ${count} inactive empty rooms.</div>`;
     } else if (successParam) {
       successBanner = '<div class="alert-success">✅ Action executed successfully.</div>';
@@ -1519,7 +1661,9 @@ function serveFile(req, res) {
         ? `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="deleteRoom"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Terminate room '${escHtml(id)}'? All connected users will be disconnected." class="btn-table-action btn-delete" title="Terminate room">✕ Delete</button></form>`
         : '';
 
-      const actions = [enterBtn, clearBtn, deleteBtn].filter(Boolean).join(' ');
+      const paused = room.sharingPausedUntil > Date.now();
+      const pauseBtn = `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${paused ? 'resumeSharing' : 'pauseSharing'}"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" class="btn-table-action btn-clear" data-confirm="${paused ? 'Resume sharing in this room?' : 'Pause new messages, files and edits for 10 minutes? Existing messages will remain available.'}">${paused ? 'Resume sharing' : 'Pause 10 min'}</button></form>`;
+      const actions = [adminAuth.can(isAuthenticated, 'enterRoom') && enterBtn, adminAuth.can(isAuthenticated, 'pauseSharing') && pauseBtn, adminAuth.can(isAuthenticated, 'clearChat') && clearBtn, adminAuth.can(isAuthenticated, 'deleteRoom') && deleteBtn].filter(Boolean).join(' ');
 
       return `<tr data-room-id="${escHtml(id)}" data-room-type="${typeLabel}">
         <td>
@@ -1528,7 +1672,7 @@ function serveFile(req, res) {
             <button type="button" class="copy-room-id" data-room="${escHtml(id)}" title="Copy Room ID">📋</button>
           </div>
         </td>
-        <td>${typeBadge}</td>
+        <td>${typeBadge}${paused ? '<span class="badge-pill pill-muted">Sharing paused</span>' : ''}</td>
         <td style="text-align:center">${userBadge}</td>
         <td style="text-align:center"><span class="badge-count">${msgCount}</span></td>
         <td style="text-align:center;color:#9ba1a6;font-size:0.8rem">${created}</td>
@@ -1659,6 +1803,7 @@ function serveFile(req, res) {
     .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
     .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
   </style>
+  <link rel="stylesheet" href="/admin.css?v=71">
 </head>
 <body>
   <!-- Header Bar -->
@@ -1670,7 +1815,7 @@ function serveFile(req, res) {
           SHARELI <span class="dev-badge">DEV ADMIN</span>
         </div>
       </div>
-      <span class="live-status"><span class="live-dot"></span> LIVE</span>
+      <span class="live-status"><span class="live-dot"></span> SERVER ONLINE</span>
     </div>
     <div class="nav-actions">
       <a href="/" target="_blank" class="btn-nav" title="Open Public App">🌐 Public App</a>
@@ -1679,6 +1824,17 @@ function serveFile(req, res) {
     </div>
   </header>
 
+  <section class="overview-heading">
+    <div><p class="eyebrow">OPERATIONS / OVERVIEW</p><h1>Control center</h1><p>Monitor delivery, review reports and manage your service.</p></div>
+    <div class="account-label">Signed in as ${escHtml(isAuthenticated.name)}<span>${escHtml(isAuthenticated.role)} access · Build ${BUILD_ID}</span></div>
+  </section>
+  <section class="deployment-strip" aria-label="Deployment status">
+    <div><strong>Backend v${BUILD_ID}</strong><span>Protocol 3 · /ws</span></div>
+    <div><strong>${moderationReports.filter(r => r.status === 'open').length} open reports</strong><span>Metadata only · review required</span></div>
+    <div><strong>${adminAudit.status().error ? 'Audit needs attention' : adminAudit.status().configured ? 'Audit file configured' : 'Audit in memory'}</strong><span>${adminAudit.status().configured ? 'Check persistent disk retention' : 'History resets on restart'}</span></div>
+    <a class="btn-nav" href="/api/status" target="_blank" rel="noopener">Check backend status ↗</a>
+  </section>
+  <nav class="section-nav" aria-label="Dashboard sections"><a href="#traffic">Traffic</a><a href="#reports">Reports</a><a href="#rooms">Rooms</a><a href="#operations">Operations</a></nav>
   ${successBanner}
 
   <!-- 6 Metrics Cards -->
@@ -1748,11 +1904,32 @@ function serveFile(req, res) {
   </section>
 
   <!-- Two Column Layout -->
+  <section class="rooms-card" style="padding:20px;margin-bottom:20px">
+    <h2 id="traffic" class="rooms-title">Traffic and moderation</h2>
+    <p style="color:#9ba1a6;margin:10px 0">WebSocket bytes since restart; excludes HTTP and provider overhead. Compare with hosting-provider billing. Pausing sharing does not stop history downloads.</p>
+    <div class="table-container"><table><thead><tr><th>Event</th><th>Outbound MiB</th><th>Share</th></tr></thead><tbody>
+      ${Object.entries(traffic.byType).sort((a,b) => b[1]-a[1]).map(([type, bytes]) => `<tr><td>${escHtml(type)}</td><td>${(bytes / 1048576).toFixed(2)}</td><td>${traffic.outboundBytes ? (100 * bytes / traffic.outboundBytes).toFixed(1) : '0'}%</td></tr>`).join('') || '<tr><td colspan="3">No traffic recorded yet.</td></tr>'}
+    </tbody></table></div>
+    <p style="color:#9ba1a6;margin:12px 0">${traffic.throttled} throttled events · ${traffic.slowClients} slow connections closed. Private message content is not available to this dashboard.</p>
+    <details><summary style="cursor:pointer">Recent admin actions (${adminActions.length})</summary>
+      <p style="color:#9ba1a6;margin:10px 0">Last 100 actions. ${adminAudit.status().configured ? 'Persistence configured; stored on the operator-provided disk.' : 'In memory only; cleared on restart.'} ${adminAudit.status().error ? 'WARNING: audit file could not be read or written.' : ''} This is not a tamper-proof audit log.</p>
+      <div class="table-container"><table><thead><tr><th>Time (UTC)</th><th>Account</th><th>Action</th><th>Room</th><th>Outcome</th></tr></thead><tbody>
+      ${adminActions.map(entry => `<tr><td>${escHtml(entry.at)}</td><td>${escHtml(entry.actor)}</td><td>${escHtml(entry.action)}</td><td>${escHtml(entry.room || 'All rooms')}</td><td>${escHtml(entry.outcome)}</td></tr>`).join('') || '<tr><td colspan="5">No admin actions recorded.</td></tr>'}
+      </tbody></table></div>
+    </details>
+  </section>
+  <section class="rooms-card" style="padding:20px;margin-bottom:20px">
+    <h2 id="reports" class="rooms-title">User reports</h2>
+    <p style="color:#9ba1a6;margin:10px 0">Up to 200 reports in memory, cleared on restart. Reports contain metadata only, not evidence of message content. Review patterns before restricting a user.</p>
+    <div class="table-container"><table><thead><tr><th>Time</th><th>Room / message</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+    ${moderationReports.map(r => `<tr><td>${escHtml(r.at)}</td><td>${escHtml(r.room)}<br>${escHtml(r.messageId)}</td><td>${escHtml(r.reason)}</td><td>${escHtml(r.status)}</td><td>${r.status === 'open' && adminAuth.can(isAuthenticated, 'resolveReport') ? ['resolveReport', 'muteReportedUser'].map(action => `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="report" value="${escHtml(r.id)}"><button class="btn-table-action btn-clear" data-confirm="${action === 'muteReportedUser' ? 'Restrict this sender in this room for 10 minutes? Reports are unverified.' : 'Mark this report resolved?'}">${action === 'muteReportedUser' ? 'Mute 10 min' : 'Resolve'}</button></form>`).join(' ') : escHtml(r.status === 'open' ? 'Read-only access' : 'Reviewed')}</td></tr>`).join('') || '<tr><td colspan="5">No reports received.</td></tr>'}
+    </tbody></table></div>
+  </section>
   <main class="dashboard-layout">
     <!-- Active Rooms Table -->
     <section class="rooms-card">
       <div class="rooms-header">
-        <h2 class="rooms-title">Active Rooms (${totalRooms})</h2>
+        <h2 id="rooms" class="rooms-title">Active Rooms (${totalRooms})</h2>
         <div class="filter-tabs">
           <button type="button" class="filter-tab active" data-filter="all">All (${totalRooms})</button>
           <button type="button" class="filter-tab" data-filter="public">Public (${publicRoomsCount})</button>
@@ -1785,9 +1962,9 @@ function serveFile(req, res) {
     </section>
 
     <!-- Side Tools & Telemetry -->
-    <aside class="side-stack">
+    <aside id="operations" class="side-stack">
       <!-- Broadcast Tool -->
-      <div class="tool-card">
+      <div class="tool-card" ${adminAuth.can(isAuthenticated, 'broadcast') ? '' : 'hidden'}>
         <div class="tool-title">📢 Global Announcement</div>
         <p class="tool-desc">Broadcast an instant popup toast notification to every user currently online in all rooms.</p>
         <form method="POST" action="/admin/action">
@@ -1802,7 +1979,7 @@ function serveFile(req, res) {
       </div>
 
       <!-- Quick Maintenance Actions -->
-      <div class="tool-card">
+      <div class="tool-card" ${adminAuth.can(isAuthenticated, 'pruneRooms') ? '' : 'hidden'}>
         <div class="tool-title">⚡ Quick Server Actions</div>
         <p class="tool-desc">Execute immediate room cleanup or maintenance routines.</p>
         <div class="quick-actions">
@@ -1837,7 +2014,7 @@ function serveFile(req, res) {
             <span class="telemetry-val">15MB (Anti-OOM)</span>
           </div>
           <div class="telemetry-item">
-            <span class="telemetry-label">Active Spammer Mutes</span>
+            <span class="telemetry-label">Active muted identities</span>
             <span class="telemetry-val" style="color:${activeMutes > 0 ? '#f59e0b' : '#34d399'}">${activeMutes}</span>
           </div>
           <div class="telemetry-item">
@@ -1855,7 +2032,7 @@ function serveFile(req, res) {
 
   <!-- Footer / Auto-Refresh Indicator -->
   <footer class="admin-footer">
-    <div>Shareli Server Control Center • E2E Zero-Knowledge Architecture</div>
+    <div>Shareli Control Center · Private message contents are not accessible</div>
     <div class="refresh-ctrl">
       Auto-refreshing in <strong id="refresh-timer">30s</strong>
       <button type="button" id="pause-refresh-btn" class="btn-ghost-sm">⏸ Pause</button>
@@ -1863,7 +2040,7 @@ function serveFile(req, res) {
     </div>
   </footer>
 
-  <script src="/admin.js" defer></script>
+  <script src="/admin.js?v=71" defer></script>
 </body>
 </html>`;
 
@@ -2041,6 +2218,10 @@ server.on("upgrade", (req, socket) => {
     }
   }
 
+  const protocolVersion = requestUrl.searchParams.get('protocol') === '3' ? 3 : requestUrl.searchParams.get('protocol') === '2' ? 2 : 1;
+  const verifiedIdentity = signedSessionId(req);
+  if (protocolVersion >= 3 && !verifiedIdentity) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
+
   const acceptKey = crypto
     .createHash("sha1")
     .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
@@ -2064,7 +2245,7 @@ server.on("upgrade", (req, socket) => {
   const sessionId = requestUrl.searchParams.get("sessionId");
   const rawTabId = requestUrl.searchParams.get("tabId");
   const tabId = rawTabId ? String(rawTabId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
-  const id = sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID();
+  const id = verifiedIdentity || (sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID());
 
   // Authentication check for private room:
   // If private room has an authHash, client MUST provide matching auth token (with brute-force protection).
@@ -2108,21 +2289,8 @@ server.on("upgrade", (req, socket) => {
   }
 
   // Developer admin: verified via shareli_dev_mode cookie (set by /admin/enter)
-  let isDevAdmin = false;
-  if (DEVELOPER_ADMIN_SECRET) {
-    const reqCookies = parseCookies(req);
-    const devToken = reqCookies.shareli_dev_mode;
-    if (devToken) {
-      const parts = devToken.split(':');
-      if (parts.length === 3 && parts[0] === 'dev') {
-        const expires = parseInt(parts[1], 10);
-        if (!isNaN(expires) && Date.now() <= expires) {
-          const expectedSig = crypto.createHmac('sha256', DEVELOPER_ADMIN_SECRET).update(`dev:${parts[1]}`).digest('hex');
-          isDevAdmin = safeCompare(parts[2], expectedSig);
-        }
-      }
-    }
-  }
+  const devToken = parseCookies(req).shareli_dev_mode;
+  const isDevAdmin = adminAuth.verify(devToken, 'dev2')?.role === 'owner';
   // Room admin: only valid if client is ALSO authenticated (knows the room password/key)
   const isRoomAdmin = Boolean(room.id !== 'public' && isAuthenticated && room.adminToken && providedAdminToken && safeCompare(room.adminToken, providedAdminToken));
   const isAdmin = Boolean((isDevAdmin || isRoomAdmin) && isAuthenticated);
@@ -2132,7 +2300,7 @@ server.on("upgrade", (req, socket) => {
     id,
     tabId,
     socket,
-    protocolVersion: requestUrl.searchParams.get('protocol') === '2' ? 2 : 1,
+    protocolVersion,
     ip: clientIp,
     roomId: room.id,
     isAuthenticated,
@@ -2147,6 +2315,8 @@ server.on("upgrade", (req, socket) => {
     muteCount: 0,             // How many times muted (for escalation: 1st=60s, 2nd+=120s)
     mutedUntil: 0,            // Timestamp when mute expires
     isAdmin,
+    isRoomAdmin,
+    devToken,
     isDevAdmin
   };
 
@@ -2283,7 +2453,7 @@ server.on("upgrade", (req, socket) => {
             client.messageBuffer = [];
             client.messageBufferBytes = 0;
             try {
-              const data = JSON.parse(fullMessage.toString("utf8"));
+              const data = (client.protocolVersion >= 3 && unpackAttachment(fullMessage)) || JSON.parse(fullMessage.toString("utf8"));
               handleClientAction(client, data);
             } catch {
               // Invalid JSON, drop it

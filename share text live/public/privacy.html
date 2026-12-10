@@ -89,12 +89,14 @@
         <li><strong>Display name</strong> — your chosen nickname for chat rooms</li>
         <li><strong>Theme preference</strong> — dark or light mode selection</li>
         <li><strong>Notification settings</strong> — sound, browser notification, and mute preferences</li>
+        <li><strong>Hidden senders</strong> — up to 100 room-specific entries, applied locally for seven days; use Room Options to unhide senders</li>
         <li><strong>Room admin tokens</strong> — credentials saved locally and sent to the server to authorize room administration</li>
         <li><strong>Message drafts</strong> — unsent text is saved locally without an automatic expiry so it can survive refresh; sending or clearing it removes the draft</li>
       </ul>
       <p>Display names, session identifiers and admin credentials are transmitted when needed. Theme and notification preferences stay local. Live draft preview is off by default; enabling it shares a short preview with others in the room before you press Send. Shared files imported through the operating system are staged in browser storage until the app imports them for review. Clear browser site data to remove local preferences, drafts and cached app resources. Administrator login uses a session cookie.</p>
 
       <h2>4. Server Logs</h2>
+      <p>New clients use a server-signed, HttpOnly anonymous session cookie lasting up to 30 days for identity continuity and abuse controls. It is not an advertising cookie. Clearing it can change your anonymous identity. Reports are optional and send room/message/participant identifiers and a selected reason, never message content or private keys. Up to 200 reports are kept in server memory until replaced or the server restarts. Administrators can temporarily restrict sharing and resolve reports. Up to 100 administrative actions are recorded without message content; the operator may configure a private audit file on persistent storage. Its contents are replaced as newer actions arrive.</p>
       <p>The application keeps IP addresses in memory for daily unique-visitor counts, connection limits and abuse prevention; the daily count resets on the next day. Rate-limit records expire after inactivity. Our hosting provider (Render) may collect basic server access logs (IP address, request timestamps, HTTP status codes) as part of normal infrastructure operation. These logs are managed by Render under their own privacy policy and are not used by Shareli for any purpose.</p>
 
       <h2>5. Third-Party Services</h2>

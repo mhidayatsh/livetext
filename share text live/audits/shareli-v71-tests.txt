@@ -1,0 +1,51 @@
+
+> share-text-live@1.0.0 test
+> node --test test/app.test.js
+
+✔ HTTP security headers, static routing, gzip, and traversal protection (97.163ms)
+✔ Deployment status identifies backend and explicit WebSocket path cannot serve HTML (5.288541ms)
+✔ Malformed Cookie and malformed Host header do not crash server (2.966083ms)
+✔ Admin login, CSRF protection, and GET action blocking (3.291917ms)
+✔ Admin pause preserves history, survives reconnect, resumes and records content-free actions (6.466ms)
+✔ WebSocket upgrade rejects bad Origin and handles fragmented/split/ping frames (34.959875ms)
+✔ Public room cannot be hijacked and private room rejects wrong auth cleanly (3.057041ms)
+✔ Fragmented WebSocket OOM attack and memory ceiling bypass are blocked (275.962583ms)
+✔ PBKDF2 512-bit key derivation splits cleanly and matches AES-256 decrypt (51.822917ms)
+✔ Message lifecycle: create, edit, pin, unpin, seen, delete, clear, and anti-spam notice (87.4025ms)
+✔ Frontend app.js and sw.js safety checks (3.326958ms)
+✔ Python comments inside mixed or unwrapped code snippets are fenced as Python instead of bold headings (6.916167ms)
+✔ Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly (25.066917ms)
+✔ Multi-tab sessionId with distinct tabIds preserves both connections while same tabId replaces stale socket (2.22125ms)
+✔ Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId error instead of text mute (2.465917ms)
+✔ v71 cache validation and admin-only bandwidth metrics (3.426625ms)
+✔ Mute persists across reconnection and another tab in the same session (1.905125ms)
+✔ Typing payload and update rate limits reject broadcast amplification (43.346583ms)
+✔ Create retries are idempotent, scoped to sender, and cannot resurrect deleted messages (2.2975ms)
+✔ Protocol 2 file acknowledgements omit body; reconnect sync sends only changes (13.264167ms)
+Expiry update: 120 JSON bytes with a retained 1 MiB file.
+✔ Expiry emits a small deletion instead of resending retained files (10365.378417ms)
+✔ Growing a large message evicts a different eligible message and persists the edit (1158.196083ms)
+✔ Other authors and unrelated errors never consume an optimistic message (4.016291ms)
+✔ Metadata-only acknowledgement reconciles exactly once with local plaintext (0.66225ms)
+✔ Decryption preserves wire order and ignores an old room after an async pause (0.569625ms)
+✔ Private encryption failures never return plaintext (0.958958ms)
+✔ An obsolete crypto setup cannot overwrite keys after switching rooms (0.819916ms)
+✔ A retry interrupted by room switching never sends the previous room content (0.523334ms)
+✔ Service worker bypasses privileged endpoints and reuses immutable app assets (27.261792ms)
+✔ Slow viewers are disconnected before outgoing queue exceeds the cap (1.647292ms)
+✔ Rejected capacity reservation leaves unpinned messages intact (0.70325ms)
+✔ Signed identities reject tampering and cannot be rotated by a query parameter (5.918208ms)
+✔ Protocol 3 attachment fan-out and history are metadata-only; body fetch is room and version scoped (43.287542ms)
+✔ Reports disclose no body, deduplicate, and targeted admin mute survives signed-session reconnect (4.758875ms)
+✔ Named admin accounts enforce roles and revoke tokens when account credentials change (2.798292ms)
+✔ Optional admin audit persists a bounded history with restrictive file permissions (33.723792ms)
+✔ Binary encrypted attachments round-trip exactly and reduce base64 wire overhead (34.055542ms)
+✔ Named viewer cannot mutate via HTTP and moderator cannot obtain developer-mode cookie (93.609209ms)
+ℹ tests 38
+ℹ suites 0
+ℹ pass 38
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 12520.62925

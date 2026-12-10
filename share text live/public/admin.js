@@ -103,6 +103,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  document.querySelectorAll('input, textarea, select, details').forEach(element => {
+    element.addEventListener('focusin', () => setPausedState(true));
+    if (element.tagName === 'DETAILS') element.addEventListener('toggle', () => { if (element.open) setPausedState(true); });
+  });
+
   // Auto-pause when admin is actively typing an announcement
   if (broadcastInput) {
     broadcastInput.addEventListener('focus', () => {
@@ -112,7 +117,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (countdownEl) {
     const timer = setInterval(() => {
-      if (isPaused) return;
+      if (isPaused || document.hidden) return;
       secondsLeft--;
       if (secondsLeft <= 0) {
         clearInterval(timer);

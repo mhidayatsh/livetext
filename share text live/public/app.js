@@ -267,7 +267,7 @@ function highlightAndBuildCodeLines(codeStr, langToUse, startLineIndex = 0) {
     highlighted = String(codeStr).replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
   const lines = splitHighlighted(highlighted);
-  return lines.map((lineHtml, i) => 
+  return lines.map((lineHtml, i) =>
     `<div class="code-line"><span class="line-num" aria-hidden="true">${startLineIndex + i + 1}</span><span class="line-code">${lineHtml}</span></div>`
   ).join('');
 }
@@ -644,8 +644,8 @@ function parseMarkdown(text) {
         codeLinesHtml = highlightAndBuildCodeLines(cleanCode, langToUse, 0);
       }
 
-      const expandBtnHtml = isCollapsible 
-        ? `<button type="button" class="code-expand-btn" aria-label="Expand code block" title="Expand full code"><span class="code-expand-icon">▾</span> <span class="code-expand-text">Expand full code (${lineCount} lines)</span></button>` 
+      const expandBtnHtml = isCollapsible
+        ? `<button type="button" class="code-expand-btn" aria-label="Expand code block" title="Expand full code"><span class="code-expand-icon">▾</span> <span class="code-expand-text">Expand full code (${lineCount} lines)</span></button>`
         : '';
 
       const attrCode = (!isTruncated || cleanCode.length < 3000) ? ` data-code="${escapeAttr(cleanCode)}"` : '';
@@ -1179,6 +1179,40 @@ function forceReconnect(reason = "auto") {
   connect();
 }
 
+// Local, reversible room-scoped blocks. No block list is sent to the server.
+let blockedSenders = [];
+try { blockedSenders = JSON.parse(localStorage.getItem('shareli_blocks') || '[]'); } catch {}
+if (!Array.isArray(blockedSenders)) blockedSenders = [];
+blockedSenders = blockedSenders.filter(b => b && typeof b.room === 'string' && typeof b.author === 'string' && b.until > Date.now()).slice(-100);
+function isSenderBlocked(author) {
+  return blockedSenders.some(b => b.room === currentRoomId && b.author === author && b.until > Date.now());
+}
+function setSenderBlocked(author, blocked) {
+  blockedSenders = blockedSenders.filter(b => b.until > Date.now() && !(b.room === currentRoomId && b.author === author));
+  if (blocked) blockedSenders.push({ room: currentRoomId, author, until: Date.now() + 7 * 86400000 });
+  blockedSenders = blockedSenders.slice(-100);
+  try { localStorage.setItem('shareli_blocks', JSON.stringify(blockedSenders)); } catch {}
+  messagesEl.querySelectorAll('.message-card').forEach(card => { if (card.dataset.authorId === author) card.remove(); });
+  stopAudioPlayer(); renderMessages(); renderTypingDrafts(); renderPinnedMessage();
+  showToast(blocked ? 'Sender hidden in this room on this browser for 7 days. You can undo this on their message card.' : 'Sender unblocked.');
+}
+function reportMessage(message) {
+  const room = currentRoomId;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'report-dialog';
+  dialog.setAttribute('aria-labelledby', 'report-title');
+  dialog.innerHTML = '<form method="dialog"><h2 id="report-title">Report this message</h2><p>Only room, message and participant identifiers plus your selected reason are sent to the administrator. Message content, files and private keys are not shared. Reports are not monitored continuously.</p><label for="report-reason">Reason</label><select id="report-reason"><option value="spam">Spam</option><option value="harassment">Harassment</option><option value="unsafe">Unsafe content</option><option value="other">Other</option></select><div class="report-dialog-actions"><button value="cancel" class="secondary-action">Cancel</button><button value="submit" class="primary-action">Submit report</button></div></form>';
+  const previousFocus = document.activeElement;
+  dialog.addEventListener('close', () => {
+    if (dialog.returnValue === 'submit') {
+      if (room === currentRoomId && socket?.readyState === WebSocket.OPEN) send({ type: 'report', id: message.id, reason: dialog.querySelector('select').value });
+      else showToast('Connection or room changed. Please retry the report.');
+    }
+    dialog.remove(); previousFocus?.focus();
+  }, { once: true });
+  document.body.append(dialog); dialog.showModal();
+}
+
 async function connect(options = {}) {
   const generation = ++connectGeneration;
   const requestedRoom = currentRoomId;
@@ -1230,7 +1264,21 @@ async function connect(options = {}) {
   }
   queryParams.set("sessionId", sessionId);
   queryParams.set("tabId", clientTabId);
-  queryParams.set("protocol", "2");
+  queryParams.set("protocol", "3");
+  try {
+    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+    if (response.status !== 204) {
+      const mismatch = response.status === 404 || response.status === 405 || response.status === 200;
+      throw new Error(mismatch ? 'Server update required. Restart the Node server or redeploy the complete app.' : 'Could not establish a secure session. Retrying shortly.');
+    }
+  } catch (error) {
+    if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
+    setConnection('Connection unavailable', 'offline');
+    showToast(error.message || 'Connection unavailable. Please retry.');
+    reconnectTimer = setTimeout(() => connect(), 30000);
+    return;
+  }
+  if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
 
   // Developer admin: handled via shareli_dev_mode cookie (set by /admin/enter)
   // Cookie is HttpOnly so JS can't read it, but browser sends it automatically
@@ -1238,7 +1286,8 @@ async function connect(options = {}) {
   // No client-side code needed — admin mode is fully server-verified via cookies.
 
   const queryString = queryParams.toString() ? `?${queryParams.toString()}` : "";
-  const curSocket = new WebSocket(`${protocol}://${location.host}/${queryString}`);
+  const curSocket = new WebSocket(`${protocol}://${location.host}/ws${queryString}`);
+  curSocket.binaryType = 'arraybuffer';
   socket = curSocket;
 
   isConnected = false;
@@ -1267,7 +1316,7 @@ async function connect(options = {}) {
   });
   async function applyServerEvent(event) {
     if (socket !== curSocket || requestedRoom !== currentRoomId) return;
-    const payload = JSON.parse(event.data);
+    const payload = typeof event.data === 'string' ? JSON.parse(event.data) : await decodeAttachmentWire(event.data);
     if (payload.type === "pong") {
       serverOffset = (payload.serverTime || Date.now()) - Date.now();
       return;
@@ -1275,15 +1324,31 @@ async function connect(options = {}) {
     const isAtBottom = boardScrollArea ? (boardScrollArea.scrollHeight - boardScrollArea.scrollTop - boardScrollArea.clientHeight < 100) : false;
 
     if (payload.messages) {
-      await Promise.all(payload.messages.map(async m => { m.text = await decryptText(m.text); }));
+      await Promise.all(payload.messages.map(async m => { if (!m.deferred) m.text = await decryptText(m.text); }));
     }
     if (payload.drafts) {
       await Promise.all(payload.drafts.map(async d => { d.text = await decryptText(d.text); }));
     }
-    if (payload.message && payload.type !== 'messageAck') {
+    if (payload.message && payload.type !== 'messageAck' && !payload.message.deferred) {
       payload.message.text = await decryptText(payload.message.text);
     }
     if (socket !== curSocket || requestedRoom !== currentRoomId) return;
+
+    if (payload.type === 'reportResult') { showToast(payload.message); return; }
+    if (payload.type === 'attachmentError') {
+      showToast(payload.message);
+      const card = Array.from(messagesEl.querySelectorAll('.message-card')).find(c => c.dataset.messageId === payload.id);
+      const button = card?.querySelector('.load-attachment');
+      if (button) { button.disabled = false; button.textContent = 'Retry loading attachment'; }
+      return;
+    }
+    if (payload.type === 'attachmentBody') {
+      const index = messages.findIndex(m => m.id === payload.message.id && m.updatedAt === payload.message.updatedAt);
+      if (index < 0 || (payload.message.expiresAt && payload.message.expiresAt <= nowFromServerClock())) return;
+      messages[index] = payload.message;
+      renderMessages(); renderPinnedMessage();
+      return;
+    }
 
     if (payload.type === "authRequired") {
       disconnect();
@@ -2044,9 +2109,35 @@ function showFileMode() {
   renderMessages();
 }
 
+function encodeAttachmentWire(payload) {
+  if (payload.type !== 'create' || !payload.isFile || !/^[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]+={0,2}$/.test(payload.text || '')) return null;
+  const metadata = { ...payload }; delete metadata.text;
+  const header = new TextEncoder().encode(JSON.stringify(metadata));
+  if (header.length > 8192) return null;
+  const [iv, cipher] = payload.text.split(':').map(part => atob(part));
+  const bytes = new Uint8Array(8 + header.length + iv.length + cipher.length);
+  bytes.set([83, 76, 66, 49]); new DataView(bytes.buffer).setUint32(4, header.length);
+  bytes.set(header, 8);
+  let offset = 8 + header.length;
+  for (let i = 0; i < iv.length; i++) bytes[offset++] = iv.charCodeAt(i);
+  for (let i = 0; i < cipher.length; i++) bytes[offset++] = cipher.charCodeAt(i);
+  return bytes;
+}
+async function decodeAttachmentWire(data) {
+  const bytes = new Uint8Array(data);
+  if (bytes.length < 8 || bytes[0] !== 83 || bytes[1] !== 76 || bytes[2] !== 66 || bytes[3] !== 49) throw new Error('Invalid attachment frame');
+  const length = new DataView(bytes.buffer).getUint32(4);
+  const start = 8 + length;
+  if (length > 8192 || bytes.length < start + 28) throw new Error('Invalid attachment header');
+  const payload = JSON.parse(new TextDecoder().decode(bytes.subarray(8, start)));
+  if (payload.type !== 'attachmentBody' || !payload.message) throw new Error('Unexpected binary message');
+  payload.message.text = `${await bufferToBase64(bytes.subarray(start, start + 12))}:${await bufferToBase64(bytes.subarray(start + 12))}`;
+  return payload;
+}
+
 function send(payload) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-  socket.send(JSON.stringify(payload));
+  socket.send(encodeAttachmentWire(payload) || JSON.stringify(payload));
   return true;
 }
 
@@ -2124,6 +2215,8 @@ function formatTime(value) {
 
 function getMessageSnippet(msg, maxLen = 80) {
   if (!msg) return "";
+  if (isSenderBlocked(msg.authorId)) return "Hidden sender";
+  if (msg.deferred) return "Attachment — load to preview";
   let raw = msg.text || "";
   if (raw.startsWith('{"__v":1')) {
     try {
@@ -2921,7 +3014,7 @@ function renderMessages() {
       }
 
       const msgUpdatedAt = String(message.updatedAt || message.createdAt || "");
-      if (existingNode.dataset.updatedAt === msgUpdatedAt) {
+      if (existingNode.dataset.updatedAt === msgUpdatedAt && existingNode.dataset.deferred === String(!!message.deferred) && existingNode.dataset.blocked === String(isSenderBlocked(message.authorId))) {
         existingNode.classList.toggle("is-pending", !!message.isPending);
         existingNode.classList.toggle("is-failed", !!message.isFailed);
 
@@ -2998,6 +3091,8 @@ function renderMessages() {
     node.dataset.authorId = message.authorId || "";
     node.dataset.expiresAt = message.expiresAt || "";
     node.dataset.updatedAt = message.updatedAt || message.createdAt || "";
+    node.dataset.deferred = String(!!message.deferred);
+    node.dataset.blocked = String(isSenderBlocked(message.authorId));
 
     const seenBadge = node.querySelector(".message-seen-badge");
     const seenCountEl = node.querySelector(".seen-count");
@@ -3019,6 +3114,23 @@ function renderMessages() {
       pinButton.textContent = isPinned ? "Unpin" : "Pin";
       pinButton.title = isPinned ? "Unpin this note" : "Pin note to top";
       pinButton.setAttribute("aria-label", isPinned ? "Unpin this note" : "Pin note to top");
+    }
+
+    if (isSenderBlocked(message.authorId)) {
+      node.replaceChildren();
+      const label = document.createElement('p'); label.textContent = 'Messages from this sender are hidden on this browser.';
+      const undo = document.createElement('button'); undo.className = 'secondary-action'; undo.textContent = 'Unblock sender';
+      undo.addEventListener('click', () => setSenderBlocked(message.authorId, false));
+      node.append(label, undo);
+      if (existingNode) existingNode.replaceWith(node); else messagesEl.append(node);
+      continue;
+    }
+    if (dropdown && message.authorId !== clientId && !message.id.startsWith('temp-')) {
+      const block = document.createElement('button'); block.type = 'button'; block.textContent = 'Hide sender';
+      block.addEventListener('click', () => setSenderBlocked(message.authorId, true));
+      const report = document.createElement('button'); report.type = 'button'; report.textContent = 'Report message';
+      report.addEventListener('click', () => { dropdown.classList.add('hidden'); reportMessage(message); });
+      dropdown.append(block, report);
     }
 
     const isOwnMessage = message.authorId === clientId;
@@ -3486,6 +3598,24 @@ function renderMessages() {
       if (quickShareBtn) quickShareBtn.classList.add("hidden");
     }
 
+    if (message.deferred) {
+      text.replaceChildren();
+      const description = document.createElement('p');
+      const size = (Number(message.transferBytes || 0) / 1048576).toFixed(2);
+      description.textContent = `Attachment available · ${size} MiB transfer. Load only when needed to save data.`;
+      const loadButton = document.createElement('button');
+      loadButton.type = 'button'; loadButton.className = 'secondary-action load-attachment';
+      loadButton.textContent = 'Load attachment';
+      loadButton.addEventListener('click', () => {
+        if (socket?.readyState !== WebSocket.OPEN) { showToast('Reconnect before loading this attachment.'); return; }
+        loadButton.disabled = true; loadButton.textContent = 'Loading…';
+        send({ type: 'fetchAttachment', id: message.id, updatedAt: message.updatedAt });
+        setTimeout(() => { if (loadButton.isConnected && loadButton.disabled) { loadButton.disabled = false; loadButton.textContent = 'Retry loading attachment'; } }, 15000);
+      });
+      text.append(description, loadButton);
+      if (editButton) editButton.style.display = 'none';
+    }
+
     if (menuBtn && dropdown) {
       menuBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -3701,7 +3831,7 @@ function renderMessages() {
 function renderTypingDrafts() {
   typingPreviews.innerHTML = "";
 
-  const visibleDrafts = typingDrafts.filter((draft) => draft.id !== clientId && draft.text);
+  const visibleDrafts = typingDrafts.filter((draft) => draft.id !== clientId && !isSenderBlocked(draft.id) && draft.text);
   if (visibleDrafts.length === 0) return;
 
   for (const draft of visibleDrafts) {
@@ -4301,7 +4431,7 @@ function renderPinnedMessage() {
 
   const validPinned = pinnedMessageIds
     .map(id => messages.find(m => m.id === id))
-    .filter(Boolean);
+    .filter(m => m && !isSenderBlocked(m.authorId));
 
   if (validPinned.length === 0) {
     pinnedBanner.classList.add('hidden');
@@ -5811,7 +5941,7 @@ function playNotificationSound() {
 // Uses ServiceWorker notification API which works on both desktop AND mobile.
 async function showBrowserNotification(message) {
   if (!notifPrefs.enabled) return;
-  if (message.authorId === clientId) return;
+  if (message.authorId === clientId || isSenderBlocked(message.authorId)) return;
 
   // Per-room mute check
   if (notifPrefs.mutedRooms.includes(currentRoomId)) return;
@@ -6194,3 +6324,13 @@ document.getElementById('live-preview-toggle').addEventListener('change', (event
   });
   syncFocus();
 })();
+
+// A room-level recovery control remains available even after hidden messages expire.
+document.getElementById('unhide-senders')?.addEventListener('click', () => {
+  blockedSenders = blockedSenders.filter(b => b.room !== currentRoomId && b.until > Date.now());
+  try { localStorage.setItem('shareli_blocks', JSON.stringify(blockedSenders)); } catch {}
+  messagesEl.querySelectorAll('.message-card[data-blocked="true"]').forEach(card => card.remove());
+  renderMessages(); renderTypingDrafts(); renderPinnedMessage();
+  document.getElementById('board-menu')?.classList.add('hidden');
+  showToast('All senders in this room are visible again.');
+});

@@ -290,8 +290,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=69/);
-  assert.match(html, /\/styles\.css\?v=69/);
+  assert.match(html, /\/app\.js\?v=71/);
+  assert.match(html, /\/styles\.css\?v=71/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -300,6 +300,22 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   const traversal = await httpRequest({ path: '/%2e%2e/server.js' });
   assert.ok(traversal.status === 403 || traversal.status === 404);
   assert.doesNotMatch(traversal.body.toString(), /DEVELOPER_ADMIN_SECRET/);
+});
+
+test('Deployment status identifies backend and explicit WebSocket path cannot serve HTML', async t => {
+  const status = await httpRequest({ path: '/api/status' });
+  assert.equal(status.status, 200);
+  assert.equal(status.headers['cache-control'], 'no-store');
+  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '71', protocol: 3, websocketPath: '/ws' });
+  const normal = await httpRequest({ path: '/ws' });
+  assert.equal(normal.status, 426);
+  assert.equal(normal.headers['cache-control'], 'no-store');
+  assert.doesNotMatch(normal.body.toString(), /<!DOCTYPE html>/i);
+  const session = await httpRequest({ method: 'POST', path: '/api/session' });
+  const Cookie = session.headers['set-cookie'][0].split(';')[0];
+  const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
+  t.after(() => client.close());
+  assert.equal((await client.waitForMessage(m => m.type === 'hello')).buildId, '71');
 });
 
 test('Malformed Cookie and malformed Host header do not crash server', async () => {
@@ -372,6 +388,43 @@ test('Admin login, CSRF protection, and GET action blocking', async () => {
   });
   assert.equal(validAction.status, 302);
   assert.match(validAction.headers.location, /success=pruned_/);
+});
+
+test('Admin pause preserves history, survives reconnect, resumes and records content-free actions', async () => {
+  const room = 'admin-pause-test';
+  const client = await connectWs(`/?room=${room}`);
+  let reconnected;
+  try {
+    await client.waitForMessage(m => m.type === 'hello');
+    client.sendJson({ type: 'create', text: 'retained-sensitive-fixture', clientMsgId: 'before-pause', expiresInMs: 120000 });
+    const original = await client.waitForMessage(m => m.type === 'newMessage' && m.clientMsgId === 'before-pause');
+    const login = await httpRequest({ method: 'POST', path: '/admin/login', body: `key=${encodeURIComponent(ADMIN_SECRET)}` });
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+    const headers = { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' };
+    const dash = await httpRequest({ path: '/admin', headers });
+    const csrf = dash.body.toString().match(/name="csrf" value="([a-f0-9]+)"/)[1];
+    const action = (name, token = csrf) => httpRequest({ method: 'POST', path: '/admin/action', headers, body: new URLSearchParams({ csrf: token, action: name, room }).toString() });
+    assert.equal((await action('pauseSharing', 'invalid')).status, 403);
+    assert.equal((await action('unknownAction')).status, 400);
+    assert.equal((await action('pauseSharing')).status, 302);
+    client.sendJson({ type: 'create', text: 'blocked', clientMsgId: 'during-pause' });
+    await client.waitForMessage(m => m.type === 'error' && m.clientMsgId === 'during-pause' && /paused/.test(m.message));
+    client.sendJson({ type: 'update', id: original.message.id, text: 'blocked-edit', clientMsgId: 'edit-pause' });
+    await client.waitForMessage(m => m.type === 'error' && m.clientMsgId === 'edit-pause');
+    reconnected = await connectWs(`/?room=${room}`);
+    const history = await reconnected.waitForMessage(m => m.type === 'history' && m.message.id === original.message.id);
+    assert.equal(history.message.text, 'retained-sensitive-fixture');
+    reconnected.sendJson({ type: 'create', text: 'blocked', clientMsgId: 'reconnect-pause' });
+    await reconnected.waitForMessage(m => m.type === 'error' && m.clientMsgId === 'reconnect-pause');
+    assert.equal((await action('resumeSharing')).status, 302);
+    reconnected.sendJson({ type: 'create', text: 'resumed', clientMsgId: 'after-pause', expiresInMs: 120000 });
+    await reconnected.waitForMessage(m => m.type === 'newMessage' && m.clientMsgId === 'after-pause');
+    const metrics = JSON.parse((await httpRequest({ path: '/admin/metrics', headers })).body);
+    assert.deepEqual(metrics.adminActions.slice(0, 2).map(a => a.action), ['resumeSharing', 'pauseSharing']);
+    assert.doesNotMatch(JSON.stringify(metrics.adminActions), /retained-sensitive-fixture|blocked-edit/);
+    const maliciousBanner = await httpRequest({ path: '/admin?success=pruned_%3Cscript%3Ealert(1)%3C%2Fscript%3E', headers });
+    assert.doesNotMatch(maliciousBanner.body.toString(), /<script>alert\(1\)<\/script>/);
+  } finally { client.close(); if (reconnected) reconnected.close(); }
 });
 
 test('WebSocket upgrade rejects bad Origin and handles fragmented/split/ping frames', async () => {
@@ -766,10 +819,10 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-test('v69 cache validation and admin-only bandwidth metrics', async () => {
-  const asset = await httpRequest({ path: '/app.js?v=69' });
+test('v71 cache validation and admin-only bandwidth metrics', async () => {
+  const asset = await httpRequest({ path: '/app.js?v=71' });
   assert.match(asset.headers['cache-control'], /immutable/);
-  const unchanged = await httpRequest({ path: '/app.js?v=69', headers: { 'If-None-Match': asset.headers.etag } });
+  const unchanged = await httpRequest({ path: '/app.js?v=71', headers: { 'If-None-Match': asset.headers.etag } });
   assert.equal(unchanged.status, 304);
   assert.equal(unchanged.body.length, 0);
   const unversioned = await httpRequest({ path: '/app.js' });
@@ -780,7 +833,7 @@ test('v69 cache validation and admin-only bandwidth metrics', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.headers['cache-control'], 'no-store');
   const data = JSON.parse(metrics.body);
-  assert.equal(data.buildId, '69');
+  assert.equal(data.buildId, '71');
   assert.ok(data.traffic.outboundBytes > 0);
   assert.ok(data.memory.rss > 0);
 });
@@ -1014,7 +1067,7 @@ test('Service worker bypasses privileged endpoints and reuses immutable app asse
   for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
     const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
   }
-  const core = event('/app.js?v=69'); handler(core);
+  const core = event('/app.js?v=71'); handler(core);
   assert.equal(await (await core.result).text(), 'cached bundle');
   assert.equal(fetches, 0);
   const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
@@ -1052,4 +1105,192 @@ test('Rejected capacity reservation leaves unpinned messages intact', () => {
   assert.equal(reserve(room, 30, true), false);
   assert.deepEqual(room.messages.map(m => m.id), ['pinned', 'keep']);
   assert.deepEqual(deleted, []);
+});
+
+async function newSignedSession() {
+  const response = await httpRequest({ method: 'POST', path: '/api/session' });
+  assert.equal(response.status, 204);
+  assert.match(response.headers['set-cookie'][0], /HttpOnly; SameSite=Strict/);
+  return response.headers['set-cookie'][0].split(';')[0];
+}
+
+test('Signed identities reject tampering and cannot be rotated by a query parameter', async t => {
+  assert.equal((await httpRequest({ path: '/api/session' })).status, 405);
+  assert.equal((await httpRequest({ method: 'POST', path: '/api/session', headers: { Origin: 'https://evil.test' } })).status, 403);
+  await assert.rejects(() => connectWs('/?protocol=3'), /401/);
+  const Cookie = await newSignedSession();
+  await assert.rejects(() => connectWs('/?protocol=3', { Cookie: Cookie + 'bad' }), /401/);
+  const first = await connectWs('/?room=signed-test&protocol=3&sessionId=chosen&tabId=a', { Cookie }); t.after(() => first.close());
+  const hello = await first.waitForMessage(m => m.type === 'hello');
+  assert.match(hello.clientId, /^signed-/);
+  const second = await connectWs('/?room=signed-test&protocol=3&sessionId=rotated&tabId=b', { Cookie }); t.after(() => second.close());
+  assert.equal((await second.waitForMessage(m => m.type === 'hello')).clientId, hello.clientId);
+  const refreshed = await httpRequest({ method: 'POST', path: '/api/session', headers: { Cookie } });
+  assert.equal(refreshed.status, 204);
+  assert.equal(refreshed.headers['set-cookie'], undefined);
+});
+
+test('Protocol 3 attachment fan-out and history are metadata-only; body fetch is room and version scoped', async t => {
+  const Cookie = await newSignedSession();
+  const sender = await connectWs('/?room=lazy-files&protocol=2'); t.after(() => sender.close());
+  const receiver = await connectWs('/?room=lazy-files&protocol=3&tabId=a', { Cookie }); t.after(() => receiver.close());
+  await receiver.waitForMessage(m => m.type === 'hello');
+  const body = 'encrypted-fixture-'.repeat(60000);
+  sender.sendJson({ type: 'create', text: body, isFile: true, clientMsgId: 'lazy-file', expiresInMs: 120000 });
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck');
+  const event = await receiver.waitForMessage(m => m.type === 'newMessage');
+  assert.equal(event.message.deferred, true);
+  assert.equal(event.message.text, undefined);
+  assert.equal(event.message.transferBytes, Buffer.byteLength(body));
+  assert.ok(JSON.stringify(event).length < 1500);
+  receiver.sendJson({ type: 'sync', known: [] });
+  const history = await receiver.waitForMessage(m => m.type === 'history');
+  assert.equal(history.message.text, undefined);
+  receiver.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  assert.equal((await receiver.waitForMessage(m => m.type === 'attachmentBody')).message.text, body);
+  const other = await connectWs('/?room=other-lazy-room&protocol=3&tabId=b', { Cookie }); t.after(() => other.close());
+  await other.waitForMessage(m => m.type === 'hello');
+  other.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  await other.waitForMessage(m => m.type === 'attachmentError');
+  sender.sendJson({ type: 'update', id: ack.message.id, text: body + 'changed' });
+  const update = await receiver.waitForMessage(m => m.type === 'updateMessage');
+  assert.equal(update.message.text, undefined);
+  receiver.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  await receiver.waitForMessage(m => m.type === 'attachmentError');
+  sender.sendJson({ type: 'delete', id: ack.message.id });
+  await receiver.waitForMessage(m => m.type === 'deleteMessage');
+  receiver.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: update.message.updatedAt });
+  // Verify via a fresh socket so an earlier error cannot satisfy the assertion.
+  const fresh = await connectWs('/?room=lazy-files&protocol=3&tabId=c', { Cookie }); t.after(() => fresh.close());
+  await fresh.waitForMessage(m => m.type === 'hello');
+  fresh.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: update.message.updatedAt });
+  await fresh.waitForMessage(m => m.type === 'attachmentError');
+});
+
+test('Reports disclose no body, deduplicate, and targeted admin mute survives signed-session reconnect', async t => {
+  const Cookie = await newSignedSession();
+  const room = 'report-review';
+  const author = await connectWs(`/?room=${room}&protocol=3&tabId=a`, { Cookie }); t.after(() => author.close());
+  await author.waitForMessage(m => m.type === 'hello');
+  author.sendJson({ type: 'create', text: 'PRIVATE-REPORT-CONTENT', clientMsgId: 'report-target', expiresInMs: 120000 });
+  const target = await author.waitForMessage(m => m.type === 'messageAck');
+  const reporter = await connectWs(`/?room=${room}`); t.after(() => reporter.close());
+  await reporter.waitForMessage(m => m.type === 'hello');
+  reporter.sendJson({ type: 'report', id: target.message.id, reason: 'spam', text: 'DO-NOT-STORE' });
+  await reporter.waitForMessage(m => m.type === 'reportResult' && m.ok);
+  const login = await httpRequest({ method: 'POST', path: '/admin/login', body: `key=${ADMIN_SECRET}` });
+  const headers = { Cookie: login.headers['set-cookie'][0].split(';')[0] };
+  const dash = (await httpRequest({ path: '/admin', headers })).body.toString();
+  assert.doesNotMatch(dash, /PRIVATE-REPORT-CONTENT|DO-NOT-STORE/);
+  const csrf = dash.match(/name="csrf" value="([a-f0-9]+)"/)[1];
+  const report = dash.match(/name="report" value="([a-f0-9-]+)"/)[1];
+  const mute = await httpRequest({ method: 'POST', path: '/admin/action', headers, body: new URLSearchParams({ action: 'muteReportedUser', csrf, report }).toString() });
+  assert.equal(mute.status, 302);
+  await author.waitForMessage(m => m.type === 'muted');
+  const reconnect = await connectWs(`/?room=${room}&protocol=3&tabId=b&sessionId=new-query-id`, { Cookie }); t.after(() => reconnect.close());
+  assert.ok((await reconnect.waitForMessage(m => m.type === 'hello')).mutedUntil > Date.now());
+  reconnect.sendJson({ type: 'create', text: 'must-not-send', clientMsgId: 'muted-create' });
+  await reconnect.waitForMessage(m => m.type === 'muted' && m.clientMsgId === 'muted-create');
+  reporter.sendJson({ type: 'create', text: 'other-users-continue', clientMsgId: 'not-muted', expiresInMs: 120000 });
+  await reporter.waitForMessage(m => m.type === 'newMessage' && m.clientMsgId === 'not-muted');
+});
+
+test('Named admin accounts enforce roles and revoke tokens when account credentials change', () => {
+  const { createAdminAuth } = require('../lib/admin-auth');
+  const config = {
+    alice: { secret: 'owner-fixture-secret-123456789', role: 'owner' },
+    mod: { secret: 'moderator-fixture-secret-123456789', role: 'moderator' },
+    reader: { secret: 'viewer-fixture-secret-123456789', role: 'viewer' }
+  };
+  const auth = createAdminAuth('signing-fixture', JSON.stringify(config));
+  assert.equal(auth.authenticate('alice', 'wrong'), null);
+  const owner = auth.authenticate('alice', config.alice.secret);
+  assert.equal(auth.can(owner, 'deleteRoom'), true);
+  const moderator = auth.verify(auth.issue(auth.authenticate('mod', config.mod.secret)));
+  assert.equal(auth.can(moderator, 'muteReportedUser'), true);
+  assert.equal(auth.can(moderator, 'broadcast'), false);
+  assert.equal(auth.can(moderator, 'enterRoom'), false);
+  const viewer = auth.verify(auth.issue(auth.authenticate('reader', config.reader.secret)));
+  assert.equal(auth.can(viewer, 'pauseSharing'), false);
+  const token = auth.issue(owner);
+  const dev = auth.issue(owner, 'dev2');
+  assert.equal(auth.verify(dev), null);
+  assert.equal(auth.verify(dev, 'dev2').role, 'owner');
+  assert.equal(auth.verify(token, 'dev2'), null);
+  assert.equal(auth.verify(token + 'x'), null);
+  config.alice.secret += '-rotated';
+  assert.equal(createAdminAuth('signing-fixture', JSON.stringify(config)).verify(token), null);
+  assert.throws(() => createAdminAuth('fixture', '{broken'));
+});
+
+test('Optional admin audit persists a bounded history with restrictive file permissions', () => {
+  const { createAdminAudit } = require('../lib/admin-audit');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shareli-audit-'));
+  try {
+    const file = path.join(dir, 'audit.json');
+    const audit = createAdminAudit(file);
+    for (let i = 0; i < 103; i++) audit.record({ at: new Date().toISOString(), actor: 'alice', action: 'pauseSharing', room: String(i), outcome: 'paused' });
+    assert.equal(audit.entries.length, 100);
+    assert.equal(audit.status().error, false);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    const loaded = createAdminAudit(file);
+    assert.equal(loaded.entries.length, 100);
+    assert.equal(loaded.entries[0].room, '102');
+    assert.equal(loaded.entries[0].actor, 'alice');
+    const bad = createAdminAudit(path.join(dir, 'missing', 'audit.json'));
+    bad.record({ at: '', actor: '', action: '', room: '', outcome: '' });
+    assert.equal(bad.status().error, true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Binary encrypted attachments round-trip exactly and reduce base64 wire overhead', async t => {
+  const { packAttachment, unpackAttachment } = require('../lib/attachment-wire');
+  const key = crypto.randomBytes(32), iv = crypto.randomBytes(12);
+  const plaintext = Buffer.from('dummy-file-payload-'.repeat(50000));
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  const text = `${iv.toString('base64')}:${ciphertext.toString('base64')}`;
+  const action = { type: 'create', isFile: true, text, clientMsgId: 'binary-create', expiresInMs: 120000 };
+  const packed = packAttachment(action);
+  assert.equal(unpackAttachment(packed).text, text);
+  assert.ok(packed.length < Buffer.byteLength(JSON.stringify(action)) * 0.76);
+  const invalid = Buffer.from(packed); invalid.writeUInt32BE(999999, 4);
+  assert.throws(() => unpackAttachment(invalid));
+  const Cookie = await newSignedSession();
+  const sender = await connectWs('/?room=binary-attachment&protocol=3&tabId=a', { Cookie }); t.after(() => sender.close());
+  await sender.waitForMessage(m => m.type === 'hello');
+  sender.sendRaw(encodeWsFrame(packed, { opcode: 2 }));
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck');
+  sender.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  const response = await sender.waitForFrame(f => f.opcode === 2);
+  const bytes = response.payload;
+  const headerLength = bytes.readUInt32BE(4), start = 8 + headerLength;
+  assert.equal(JSON.parse(bytes.subarray(8, start)).type, 'attachmentBody');
+  const receivedIv = bytes.subarray(start, start + 12), receivedCipher = bytes.subarray(start + 12);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, receivedIv);
+  decipher.setAuthTag(receivedCipher.subarray(-16));
+  const decrypted = Buffer.concat([decipher.update(receivedCipher.subarray(0, -16)), decipher.final()]);
+  assert.deepEqual(decrypted, plaintext);
+  const legacy = await connectWs('/?room=binary-attachment'); t.after(() => legacy.close());
+  assert.equal((await legacy.waitForMessage(m => m.type === 'history')).message.text, text);
+});
+
+test('Named viewer cannot mutate via HTTP and moderator cannot obtain developer-mode cookie', async () => {
+  const alternatePort = PORT + 2;
+  const accounts = { owner: { secret: 'owner-integration-secret-123456', role: 'owner' }, viewer: { secret: 'viewer-integration-secret-123456', role: 'viewer' }, mod: { secret: 'moderator-integration-secret-123456', role: 'moderator' } };
+  const child = spawn(process.execPath, ['server.js'], { cwd: ROOT_DIR, env: { ...process.env, HOST: '127.0.0.1', PORT: String(alternatePort), ADMIN_SECRET, ADMIN_USERS: JSON.stringify(accounts), ADMIN_AUDIT_PATH: '', NODE_ENV: 'test' }, stdio: 'ignore' });
+  try {
+    await waitForServerReady(alternatePort);
+    for (const username of ['viewer', 'mod']) {
+      const login = await httpRequest({ port: alternatePort, method: 'POST', path: '/admin/login', body: new URLSearchParams({ username, key: accounts[username].secret }).toString() });
+      const headers = { Cookie: login.headers['set-cookie'][0].split(';')[0] };
+      const dashboard = (await httpRequest({ port: alternatePort, path: '/admin', headers })).body.toString();
+      assert.match(dashboard, new RegExp('Signed in as ' + username));
+      const csrf = dashboard.match(/name="csrf" value="([a-f0-9]+)"/)[1];
+      assert.equal((await httpRequest({ port: alternatePort, method: 'POST', path: '/admin/action', headers, body: `csrf=${csrf}&action=broadcast&message=test` })).status, 403);
+      assert.equal((await httpRequest({ port: alternatePort, path: '/admin/enter', headers })).status, 403);
+      if (username === 'viewer') assert.equal((await httpRequest({ port: alternatePort, method: 'POST', path: '/admin/action', headers, body: `csrf=${csrf}&action=pauseSharing&room=public` })).status, 403);
+    }
+  } finally { child.kill('SIGTERM'); }
 });

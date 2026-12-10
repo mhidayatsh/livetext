@@ -1,6 +1,6 @@
-const CACHE_NAME = 'shareli-cache-v69';
+const CACHE_NAME = 'shareli-cache-v71';
 const OFFLINE_PAGES = ['/faq.html', '/privacy.html', '/terms.html', '/about.html', '/contact.html', '/blog.html'];
-const ASSETS_TO_CACHE = ['/', '/styles.css?v=69', '/app.js?v=69', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
+const ASSETS_TO_CACHE = ['/', '/styles.css?v=71', '/app.js?v=71', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
 
 // Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {
@@ -87,12 +87,12 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Admin responses, metrics and connection probes must never enter offline storage.
-  if (/^\/(admin(?:\/|$)|api(?:\/|$)|health$|ping$)/.test(parsedUrl.pathname)) return;
+  if (/^\/(admin(?:\/|$)|api(?:\/|$)|health$|ping$|ws$)/.test(parsedUrl.pathname)) return;
 
   const shell = parsedUrl.pathname === '/' || parsedUrl.pathname === '/index.html';
   const offlinePage = OFFLINE_PAGES.includes(parsedUrl.pathname);
   const key = shell ? '/' : offlinePage ? parsedUrl.pathname : event.request;
-  const versionedCore = ['/app.js', '/styles.css'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '69';
+  const versionedCore = ['/app.js', '/styles.css'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '71';
   const immutableAsset = versionedCore || ['/logo.jpg', '/badge-mono.png'].includes(parsedUrl.pathname);
   const isDev = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 

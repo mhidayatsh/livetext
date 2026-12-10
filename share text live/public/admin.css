@@ -1,0 +1,22 @@
+/* Operational dashboard: clear hierarchy, compact metrics, accessible controls. */
+body{max-width:1560px;margin:0 auto;padding:28px 40px;background:#0d1118;color:#e8edf5}
+.admin-navbar{margin-bottom:28px}.logo-badge{background:#6878ee;box-shadow:none}.dev-badge{font-weight:600}
+.overview-heading{display:flex;justify-content:space-between;align-items:center;gap:24px;margin:28px 0}
+.eyebrow{font-size:11px;letter-spacing:.12em;color:#8b9abc;margin-bottom:9px}
+h1{font-size:32px;letter-spacing:-.035em;font-weight:650;margin-bottom:8px}
+.overview-heading p:not(.eyebrow){color:#9aa8ba;font-size:14px;line-height:1.6}
+.account-label{font-size:14px;text-align:right;font-weight:650}.account-label span{display:block;color:#9aa8ba;font-size:12px;font-weight:400;margin-top:7px}
+.deployment-strip{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap;background:#141c28;border:1px solid #29364b;border-radius:12px;padding:20px 24px;margin-bottom:20px}
+.deployment-strip strong{font-size:13px;font-weight:600}.deployment-strip span{display:block;font-size:12px;color:#9aa8ba;margin-top:6px}
+.section-nav{display:flex;gap:24px;margin:24px 0}.section-nav a{color:#aebbd0;font-size:13px;text-decoration:none;padding:8px 0;border-bottom:2px solid transparent}.section-nav a:hover{color:#fff;border-color:#8390ff}
+.metrics-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.metric-card,.rooms-card,.tool-card{background:#131a25;border-color:#253043;box-shadow:none;border-radius:12px}
+.metric-card{padding:20px}.metric-value{font-size:30px;font-variant-numeric:tabular-nums}.metric-sub{color:#9eacc2;line-height:1.5}.metric-icon{display:none}
+.metric-card:last-child{grid-column:span 2}.progress-bar-fill{background:#8190f5}.progress-bar-bg{height:3px}
+.rooms-title{font-size:17px;letter-spacing:-.015em;scroll-margin-top:20px}.rooms-card p{font-size:13px;line-height:1.65}.table-container{max-width:100%}table{font-variant-numeric:tabular-nums}th{background:#101721;color:#93a3ba;font-size:10px;letter-spacing:.08em}td{font-size:12px;line-height:1.6}td:nth-child(2){overflow-wrap:anywhere}
+.dashboard-layout{grid-template-columns:minmax(0,1fr) 300px}.dashboard-layout>*,.side-stack{min-width:0}
+.btn-nav,.btn-table-action,.btn-quick,.btn-broadcast,.filter-tab,.btn-ghost-sm{min-height:36px;display:inline-flex;align-items:center;justify-content:center}.btn-table-action{margin:3px 2px;padding:7px 10px}.btn-broadcast{background:#6878ee}.live-dot{animation:none;box-shadow:none}.live-status{font-size:10px;letter-spacing:.06em}
+button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #a5b4fc;outline-offset:3px}
+.admin-footer{line-height:1.6}.telemetry-item{gap:12px}.telemetry-val{text-align:right}
+@media(max-width:1100px){body{padding:24px}.dashboard-layout{grid-template-columns:1fr}.metrics-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.metric-card:last-child{grid-column:auto}}
+@media(max-width:600px){body{padding:16px}.brand-title{font-size:17px}.admin-navbar{gap:18px}.brand-group{gap:8px}.nav-actions{flex-wrap:wrap;gap:8px}.overview-heading{align-items:flex-start;flex-direction:column;gap:16px}h1{font-size:28px}.account-label{text-align:left}.deployment-strip{padding:16px;gap:18px}.deployment-strip>div{flex:1 1 130px}.metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric-card{padding:14px}.metric-value{font-size:26px}.metric-label{font-size:10px}.metric-sub{font-size:11px}.section-nav{gap:20px}.rooms-card{min-width:0}.table-container table{min-width:560px}.btn-nav,.btn-table-action,.filter-tab,.btn-quick,.btn-broadcast,.btn-ghost-sm{min-height:44px}.brand-group .live-status{font-size:8px;padding:5px 7px}.rooms-header{padding:16px}.filter-tabs{max-width:100%;flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

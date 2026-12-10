@@ -8,6 +8,8 @@
   },
   "scripts": {
     "start": "node server.js",
+    "dev": "node --watch server.js",
+    "check:deployment": "node scripts/check-deployment.js",
     "start:lan": "HOST=0.0.0.0 node server.js",
     "test": "node --test test/app.test.js",
     "indexnow": "node scripts/submit-indexnow.js"
