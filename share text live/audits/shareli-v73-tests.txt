@@ -1,0 +1,55 @@
+
+> share-text-live@1.0.0 test
+> node --test test/app.test.js
+
+✔ HTTP security headers, static routing, gzip, and traversal protection (98.402459ms)
+✔ Deployment status identifies backend and explicit WebSocket path cannot serve HTML (4.606666ms)
+✔ Malformed Cookie and malformed Host header do not crash server (3.579584ms)
+✔ Admin login, CSRF protection, and GET action blocking (3.468667ms)
+✔ Admin pause preserves history, survives reconnect, resumes and records content-free actions (6.473083ms)
+✔ WebSocket upgrade rejects bad Origin and handles fragmented/split/ping frames (35.349708ms)
+✔ Public room cannot be hijacked and private room rejects wrong auth cleanly (4.373625ms)
+✔ Fragmented WebSocket OOM attack and memory ceiling bypass are blocked (276.729542ms)
+✔ PBKDF2 512-bit key derivation splits cleanly and matches AES-256 decrypt (52.95725ms)
+✔ Message lifecycle: create, edit, pin, unpin, seen, delete, clear, and anti-spam notice (86.402917ms)
+✔ Frontend app.js and sw.js safety checks (4.028083ms)
+✔ Python comments inside mixed or unwrapped code snippets are fenced as Python instead of bold headings (7.293916ms)
+✔ Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly (22.098708ms)
+✔ Multi-tab sessionId with distinct tabIds preserves both connections while same tabId replaces stale socket (3.900875ms)
+✔ Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId error instead of text mute (2.400167ms)
+✔ v73 cache validation and admin-only bandwidth metrics (4.117084ms)
+✔ Mute persists across reconnection and another tab in the same session (2.32625ms)
+✔ Typing payload and update rate limits reject broadcast amplification (44.081291ms)
+✔ Create retries are idempotent, scoped to sender, and cannot resurrect deleted messages (2.747083ms)
+✔ Protocol 2 file acknowledgements omit body; reconnect sync sends only changes (20.031416ms)
+✔ Rapid page reloads defer history explicitly and restore retained messages after cooldown (10154.527542ms)
+Expiry update: 120 JSON bytes with a retained 1 MiB file.
+✔ Expiry emits a small deletion instead of resending retained files (10214.536625ms)
+✔ Growing a large message evicts a different eligible message and persists the edit (881.562417ms)
+✔ Other authors and unrelated errors never consume an optimistic message (2.223916ms)
+✔ Metadata-only acknowledgement reconciles exactly once with local plaintext (0.552458ms)
+✔ Encrypted attachment descriptions and cached bodies hydrate before history rendering (0.486959ms)
+✔ Attachment descriptions classify safely and auto-load only bounded raster images (1.827458ms)
+✔ Attachment cache never persists plaintext, expired content or oversized ciphertext (15.801083ms)
+✔ Decryption preserves wire order and ignores an old room after an async pause (0.762791ms)
+✔ Private encryption failures never return plaintext (0.977792ms)
+✔ An obsolete crypto setup cannot overwrite keys after switching rooms (0.560083ms)
+✔ A retry interrupted by room switching never sends the previous room content (0.523042ms)
+✔ Service worker bypasses privileged endpoints and reuses immutable app assets (19.559875ms)
+✔ Slow viewers are disconnected before outgoing queue exceeds the cap (2.149125ms)
+✔ Rejected capacity reservation leaves unpinned messages intact (0.892958ms)
+✔ Signed identities reject tampering and cannot be rotated by a query parameter (5.798208ms)
+✔ Protocol 3 attachment fan-out and history are metadata-only; body fetch is room and version scoped (28.067125ms)
+✔ Reports disclose no body, deduplicate, and targeted admin mute survives signed-session reconnect (5.462334ms)
+✔ Named admin accounts enforce roles and revoke tokens when account credentials change (3.744ms)
+✔ Optional admin audit persists a bounded history with restrictive file permissions (29.178875ms)
+✔ Binary encrypted attachments round-trip exactly and reduce base64 wire overhead (37.528416ms)
+✔ Named viewer cannot mutate via HTTP and moderator cannot obtain developer-mode cookie (94.822708ms)
+ℹ tests 42
+ℹ suites 0
+ℹ pass 42
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 23054.208042

@@ -1,6 +1,6 @@
-const CACHE_NAME = 'shareli-cache-v71';
+const CACHE_NAME = 'shareli-cache-v75';
 const OFFLINE_PAGES = ['/faq.html', '/privacy.html', '/terms.html', '/about.html', '/contact.html', '/blog.html'];
-const ASSETS_TO_CACHE = ['/', '/styles.css?v=71', '/app.js?v=71', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
+const ASSETS_TO_CACHE = ['/', '/styles.css?v=75', '/app.js?v=75', '/attachment-tools.js?v=75', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
 
 // Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {
@@ -92,7 +92,7 @@ self.addEventListener('fetch', (event) => {
   const shell = parsedUrl.pathname === '/' || parsedUrl.pathname === '/index.html';
   const offlinePage = OFFLINE_PAGES.includes(parsedUrl.pathname);
   const key = shell ? '/' : offlinePage ? parsedUrl.pathname : event.request;
-  const versionedCore = ['/app.js', '/styles.css'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '71';
+  const versionedCore = ['/app.js', '/styles.css', '/attachment-tools.js'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '75';
   const immutableAsset = versionedCore || ['/logo.jpg', '/badge-mono.png'].includes(parsedUrl.pathname);
   const isDev = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 
@@ -101,7 +101,7 @@ self.addEventListener('fetch', (event) => {
     const cached = await cache.match(key);
     if (cached && immutableAsset && !isDev) return cached;
     try {
-      const response = await fetch(event.request);
+      const response = await fetch(event.request, isDev ? { cache: 'no-store' } : undefined);
       const noStore = /no-store/i.test(response.headers.get('cache-control') || '');
       // The offline app shell is shared across rooms; room URLs are never cache keys.
       if (response.ok && response.type === 'basic' && (shell || offlinePage || (!noStore && immutableAsset))) {

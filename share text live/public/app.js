@@ -91,7 +91,10 @@ const attachPhotoBtn = document.getElementById("attach-photo-btn");
 const fileInput = document.getElementById("file-input");
 const imageInput = document.getElementById("image-input");
 const attachmentPreview = document.getElementById("attachment-preview");
+const attachmentThumb = document.getElementById("attachment-thumb");
 const attachmentName = document.getElementById("attachment-name");
+const attachmentBadge = document.getElementById("attachment-badge");
+const attachmentDetails = document.getElementById("attachment-details");
 const removeAttachmentBtn = document.getElementById("remove-attachment");
 let voiceRecMode = "idle"; // idle | recording
 
@@ -110,6 +113,37 @@ if (lightbox) {
       lightbox.classList.add('hidden');
     }
   });
+}
+
+function openImageLightbox(attachmentData) {
+  if (!attachmentData?.data) return;
+  const lightboxEl = document.getElementById("lightbox");
+  const lightboxImg = document.getElementById("lightbox-img");
+  const lightboxDownload = document.getElementById("lightbox-download");
+  const lightboxCopy = document.getElementById("lightbox-copy");
+  const lightboxShare = document.getElementById("lightbox-share");
+  if (!lightboxEl || !lightboxImg) return;
+
+  lightboxImg.src = attachmentData.data;
+  lightboxImg.alt = attachmentData.name || "Image preview";
+
+  if (lightboxCopy) {
+    lightboxCopy.onclick = async () => {
+      await copyImageToClipboard(attachmentData.data, lightboxCopy);
+    };
+  }
+  if (lightboxShare) {
+    lightboxShare.onclick = async () => {
+      await shareFileAttachment(attachmentData, lightboxShare);
+    };
+  }
+  if (lightboxDownload) {
+    lightboxDownload.onclick = async () => {
+      await triggerAttachmentDownload(attachmentData);
+    };
+  }
+
+  lightboxEl.classList.remove("hidden");
 }
 
 
@@ -670,6 +704,120 @@ let clientId = "";
 let clientTabId = "";
 let isAdmin = false;
 let messages = [];
+let historySyncPending = false;
+let attachmentObserver = null;
+const observedAttachments = new WeakMap();
+const attachmentRequests = new Map();
+function dataSaverEnabled() {
+  try { return localStorage.getItem('shareli-data-saver') === 'on'; } catch { return false; }
+}
+const attachmentKey = (room, message) => JSON.stringify([room, message.id, message.updatedAt]);
+const attachmentLoader = window.ShareliAttachments.createLoader({
+  canRun: () => !document.hidden && socket?.readyState === WebSocket.OPEN,
+  changed: refreshAttachmentStatuses
+});
+function refreshAttachmentStatuses() {
+  for (const card of messagesEl.querySelectorAll('.attachment-preview[data-transfer-key]')) {
+    const state = attachmentLoader.state(card.dataset.transferKey);
+    const button = card.querySelector('.load-attachment');
+    const status = card.querySelector('.attachment-hint');
+    const failed = state?.state === 'failed';
+    const manual = dataSaverEnabled() && !state;
+    button.hidden = !failed && !manual;
+    button.disabled = !failed && !manual;
+    button.textContent = failed ? 'Retry receiving' : 'Receive file';
+    status.textContent = failed ? state.error : manual ? 'Data saver is on. Receive this file when ready.' : state?.state === 'loading' ? 'Receiving automatically…' : 'Waiting to receive automatically…';
+    card.setAttribute('aria-busy', String(!failed && !manual));
+  }
+}
+function resetAttachmentLoading() {
+  attachmentLoader.reset();
+  attachmentObserver?.disconnect();
+  for (const request of attachmentRequests.values()) { clearTimeout(request.timer); request.reject(new Error('Connection interrupted.')); }
+  attachmentRequests.clear();
+}
+function requestAttachment(message, manual = false) {
+  const room = currentRoomId;
+  const key = attachmentKey(room, message);
+  const valid = () => currentRoomId === room && !isSenderBlocked(message.authorId) &&
+    (!message.expiresAt || message.expiresAt > nowFromServerClock()) &&
+    messages.some(m => m.id === message.id && m.updatedAt === message.updatedAt && m.deferred) &&
+    (manual || !dataSaverEnabled());
+  attachmentLoader.enqueue(key, { valid, run: async () => {
+    const cached = await window.ShareliAttachments.get(room, message);
+    if (!valid()) return;
+    if (cached) {
+      const plainText = await decryptText(cached);
+      if (!valid()) return;
+      const index = messages.findIndex(m => m.id === message.id && m.updatedAt === message.updatedAt);
+      messages[index] = { ...messages[index], text: plainText, deferred: false };
+      renderMessages(); renderPinnedMessage();
+      return;
+    }
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { attachmentRequests.delete(key); reject(new Error('Receiving took too long. Please retry.')); }, 60000);
+      attachmentRequests.set(key, { id: message.id, version: message.updatedAt, resolve, reject, timer });
+      if (socket?.readyState !== WebSocket.OPEN) {
+        clearTimeout(timer); attachmentRequests.delete(key); reject(new Error('Reconnect to receive this file.')); return;
+      }
+      send({ type: 'fetchAttachment', id: message.id, updatedAt: message.updatedAt });
+    });
+  } }, manual);
+}
+function settleAttachmentTransfer(payload) {
+  const message = payload.message;
+  const key = message && typeof message === 'object' ? attachmentKey(currentRoomId, message) :
+    [...attachmentRequests.keys()].find(k => attachmentRequests.get(k).id === payload.id &&
+      (payload.updatedAt === undefined || attachmentRequests.get(k).version === payload.updatedAt));
+  const request = attachmentRequests.get(key);
+  if (!request) return;
+  clearTimeout(request.timer); attachmentRequests.delete(key);
+  if (payload.type === 'attachmentError') request.reject(Object.assign(new Error(payload.message), { retryAfterMs: payload.retryAfterMs }));
+  else request.resolve();
+}
+function observeAttachment(message, card) {
+  if (!card || dataSaverEnabled() || document.hidden) return;
+  if (!('IntersectionObserver' in window)) { requestAttachment(message); return; }
+  if (!attachmentObserver) attachmentObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      attachmentObserver.unobserve(entry.target);
+      const pending = observedAttachments.get(entry.target);
+      if (!pending || pending.room !== currentRoomId || !entry.target.isConnected || dataSaverEnabled() || document.hidden) continue;
+      requestAttachment(pending.message);
+    }
+  }, { root: boardScrollArea, rootMargin: '400px' });
+  observedAttachments.set(card, { room: currentRoomId, message });
+  attachmentObserver.observe(card);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { attachmentLoader.resume(); renderMessages(); }
+});
+async function encryptAttachmentSummary(text) {
+  const summary = window.ShareliAttachments.summary(text);
+  if (!summary) return null;
+  let encrypted = await encryptText(JSON.stringify(summary));
+  if (encrypted.length > 6144) {
+    summary.preview = ''; summary.previewTruncated = true;
+    encrypted = await encryptText(JSON.stringify(summary));
+  }
+  return encrypted;
+}
+function createAttachmentTextPreview(info) {
+  if (!info?.preview || !['Code', 'Text'].includes(window.ShareliAttachments.kind(info))) return null;
+  const container = document.createElement('section'); container.className = 'attachment-text-preview';
+  const header = document.createElement('div'); header.className = 'attachment-preview-heading';
+  const label = document.createElement('span');
+  label.textContent = `${window.ShareliAttachments.kind(info)} preview · ${info.previewTruncated ? 'partial file' : 'full file'}`;
+  const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'file-action-btn';
+  copy.textContent = info.previewTruncated ? 'Copy preview' : window.ShareliAttachments.kind(info) === 'Code' ? 'Copy code' : 'Copy text';
+  copy.addEventListener('click', () => copyText(info.preview, copy));
+  header.append(label, copy);
+  const pre = document.createElement('pre'); pre.tabIndex = 0; pre.setAttribute('aria-label', `${info.name} preview`);
+  const code = document.createElement('code'); code.textContent = info.preview; pre.append(code);
+  container.append(header, pre);
+  return container;
+}
 let typingDrafts = [];
 let reconnectTimer;
 let typingTimer;
@@ -1127,6 +1275,7 @@ async function decryptText(encryptedPayload) {
 }
 
 function disconnect(options = {}) {
+  resetAttachmentLoading();
   clearTimeout(reconnectTimer);
   stopHeartbeat();
   if (socket) {
@@ -1151,6 +1300,7 @@ function disconnect(options = {}) {
 }
 
 function forceReconnect(reason = "auto") {
+  resetAttachmentLoading();
   clearTimeout(reconnectTimer);
   reconnectAttempts = 0;
   intentionalDisconnect = false;
@@ -1289,6 +1439,12 @@ async function connect(options = {}) {
   const curSocket = new WebSocket(`${protocol}://${location.host}/ws${queryString}`);
   curSocket.binaryType = 'arraybuffer';
   socket = curSocket;
+  let historyRetryTimer = null;
+  function requestHistory() {
+    if (socket !== curSocket || requestedRoom !== currentRoomId || curSocket.readyState !== WebSocket.OPEN) return;
+    send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
+  }
+  curSocket.addEventListener('close', () => clearTimeout(historyRetryTimer));
 
   isConnected = false;
   updateSendState();
@@ -1323,6 +1479,21 @@ async function connect(options = {}) {
     }
     const isAtBottom = boardScrollArea ? (boardScrollArea.scrollHeight - boardScrollArea.scrollTop - boardScrollArea.clientHeight < 100) : false;
 
+    if (payload.message) {
+      const incoming = payload.message;
+      if (incoming.attachmentMeta) {
+        try { incoming.fileInfo = window.ShareliAttachments.describe(JSON.parse(await decryptText(incoming.attachmentMeta))); } catch {}
+      }
+      if (payload.type === 'messageAck') {
+        const uploaded = window.ShareliAttachments.take(payload.clientMsgId || incoming.clientMsgId);
+        if (uploaded) void window.ShareliAttachments.put(requestedRoom, incoming, uploaded);
+      } else if (incoming.deferred) {
+        const cached = await window.ShareliAttachments.get(requestedRoom, incoming);
+        if (cached) { incoming.text = cached; incoming.deferred = false; }
+      } else if (incoming.isFile && incoming.text) {
+        void window.ShareliAttachments.put(requestedRoom, incoming, incoming.text);
+      }
+    }
     if (payload.messages) {
       await Promise.all(payload.messages.map(async m => { if (!m.deferred) m.text = await decryptText(m.text); }));
     }
@@ -1335,18 +1506,24 @@ async function connect(options = {}) {
     if (socket !== curSocket || requestedRoom !== currentRoomId) return;
 
     if (payload.type === 'reportResult') { showToast(payload.message); return; }
+    if (payload.type === 'syncDeferred') {
+      clearTimeout(historyRetryTimer);
+      setConnection('Loading chat history…', 'waiting');
+      const delay = Math.min(30000, Math.max(250, Number(payload.retryAfterMs) || 10000));
+      historyRetryTimer = setTimeout(requestHistory, delay);
+      return;
+    }
     if (payload.type === 'attachmentError') {
-      showToast(payload.message);
-      const card = Array.from(messagesEl.querySelectorAll('.message-card')).find(c => c.dataset.messageId === payload.id);
-      const button = card?.querySelector('.load-attachment');
-      if (button) { button.disabled = false; button.textContent = 'Retry loading attachment'; }
+      settleAttachmentTransfer(payload);
       return;
     }
     if (payload.type === 'attachmentBody') {
       const index = messages.findIndex(m => m.id === payload.message.id && m.updatedAt === payload.message.updatedAt);
-      if (index < 0 || (payload.message.expiresAt && payload.message.expiresAt <= nowFromServerClock())) return;
-      messages[index] = payload.message;
-      renderMessages(); renderPinnedMessage();
+      if (index >= 0 && (!payload.message.expiresAt || payload.message.expiresAt > nowFromServerClock())) {
+        messages[index] = payload.message;
+        renderMessages(); renderPinnedMessage();
+      }
+      settleAttachmentTransfer(payload);
       return;
     }
 
@@ -1364,7 +1541,8 @@ async function connect(options = {}) {
     }
 
     if (payload.type === "hello") {
-      setConnection("Connected live", "online");
+      historySyncPending = payload.protocolVersion >= 2;
+      setConnection(payload.protocolVersion >= 2 ? 'Loading chat history…' : 'Connected live', payload.protocolVersion >= 2 ? 'waiting' : 'online');
       clientId = payload.clientId;
       isAdmin = !!payload.isAdmin;
       const isDevAdmin = !!payload.isDevAdmin;
@@ -1396,7 +1574,7 @@ async function connect(options = {}) {
         resetSendButtonState();
       }
       if (payload.protocolVersion >= 2) {
-        send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
+        requestHistory();
       }
       
       // Do NOT wipe messages if reconnecting to the same room — keeps chat stable without flashing
@@ -1444,6 +1622,9 @@ async function connect(options = {}) {
     }
 
     if (payload.type === 'syncComplete') {
+      historySyncPending = false;
+      clearTimeout(historyRetryTimer);
+      setConnection('Connected live', 'online');
       const activeIds = new Set(payload.ids || []);
       for (const message of messages) {
         if (!activeIds.has(message.id) && !message.id.startsWith('temp-')) stopAudioPlayer(message.id);
@@ -1591,6 +1772,7 @@ async function connect(options = {}) {
 
   curSocket.addEventListener("close", () => {
     if (socket !== curSocket) return;
+    resetAttachmentLoading();
     stopHeartbeat();
     failPendingMessagesForSocket(curSocket);
     scheduleReconnect();
@@ -1864,7 +2046,7 @@ function handleMuted(payload) {
   // Clear any pending attachment
   if (currentAttachment) {
     currentAttachment = null;
-    if (attachmentPreview) attachmentPreview.classList.add("hidden");
+    resetAttachmentPreviewDom();
   }
 
   // Show initial toast
@@ -2137,6 +2319,7 @@ async function decodeAttachmentWire(data) {
 
 function send(payload) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+  if (payload.type === 'create') window.ShareliAttachments.remember(payload);
   socket.send(encodeAttachmentWire(payload) || JSON.stringify(payload));
   return true;
 }
@@ -2697,6 +2880,7 @@ async function retryPendingMessage(messageId) {
     const payload = {
       type: "create",
       text: encryptedText,
+      attachmentMeta: msg.isFile ? await encryptAttachmentSummary(msg.text) : null,
       isFile: Boolean(msg.isFile),
       clientMsgId: messageId,
       expiresInMs: typeof msg.expiresInMs === "number" ? msg.expiresInMs : Number(expirySelect ? expirySelect.value : 0)
@@ -2903,6 +3087,7 @@ async function checkWebShareTarget() {
 }
 
 function renderMessages() {
+  attachmentObserver?.disconnect();
   const now = nowFromServerClock();
   messages = messages.filter(m => !m.expiresAt || m.expiresAt > now);
   if (messageCount) messageCount.textContent = `${messages.length} ${messages.length === 1 ? "note" : "notes"}`;
@@ -2931,8 +3116,8 @@ function renderMessages() {
     empty.innerHTML = `
       ${emptyNoticeHtml}
       <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 16px; opacity: 0.5;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
-      <h3 style="margin: 0 0 8px; color: var(--text);">Ready to share</h3>
-      <p style="margin: 0; font-size: 0.9rem;">Drag and drop a file anywhere, or paste text to begin.</p>
+      <h3 style="margin: 0 0 8px; color: var(--text);">${historySyncPending ? 'Loading chat history…' : 'Ready to share'}</h3>
+      <p style="margin: 0; font-size: 0.9rem;">${historySyncPending ? 'Your messages will appear automatically. No refresh needed.' : 'Drag and drop a file anywhere, or paste text to begin.'}</p>
     `;
 
     if (currentRoomId === "public") {
@@ -3015,6 +3200,7 @@ function renderMessages() {
 
       const msgUpdatedAt = String(message.updatedAt || message.createdAt || "");
       if (existingNode.dataset.updatedAt === msgUpdatedAt && existingNode.dataset.deferred === String(!!message.deferred) && existingNode.dataset.blocked === String(isSenderBlocked(message.authorId))) {
+        if (message.deferred && !isSenderBlocked(message.authorId)) observeAttachment(message, existingNode.querySelector('.attachment-preview'));
         existingNode.classList.toggle("is-pending", !!message.isPending);
         existingNode.classList.toggle("is-failed", !!message.isFailed);
 
@@ -3343,37 +3529,7 @@ function renderMessages() {
         img.loading = "lazy";
         
         // Modal for full image
-        img.onclick = () => {
-          const lightbox = document.getElementById("lightbox");
-          const lightboxImg = document.getElementById("lightbox-img");
-          const lightboxDownload = document.getElementById("lightbox-download");
-          const lightboxCopy = document.getElementById("lightbox-copy");
-          const lightboxShare = document.getElementById("lightbox-share");
-          
-          lightboxImg.src = attachmentData.data;
-          lightboxImg.alt = attachmentData.name;
-
-          if (lightboxCopy) {
-            lightboxCopy.onclick = async () => {
-              await copyImageToClipboard(attachmentData.data, lightboxCopy);
-            };
-          }
-
-          if (lightboxShare) {
-            lightboxShare.onclick = async () => {
-              await shareFileAttachment(attachmentData, lightboxShare);
-            };
-          }
-          
-          // Setup lightbox download button
-          if (lightboxDownload) {
-            lightboxDownload.onclick = async () => {
-              await triggerAttachmentDownload(attachmentData);
-            };
-          }
-          
-          lightbox.classList.remove("hidden");
-        };
+        img.onclick = () => openImageLightbox(attachmentData);
         
         // Inline Action buttons overlay (Copy + Share + Download)
         const overlayActions = document.createElement("div");
@@ -3589,7 +3745,13 @@ function renderMessages() {
         };
         
         fileActions.append(copyFileBtn, shareFileBtn, downloadBtn);
-        fileBox.append(fileHeader, fileActions);
+        const fileDetail = document.createElement('p');
+        fileDetail.className = 'attachment-detail';
+        const fileSummary = window.ShareliAttachments.summary(message.text);
+        fileDetail.textContent = `${window.ShareliAttachments.kind(fileSummary)}${fileSummary?.size !== null && fileSummary?.size !== undefined ? ' · ' + (formatFileSize(fileSummary.size) || '0 B') : ''}`;
+        fileBox.append(fileHeader, fileDetail, fileActions);
+        const inlinePreview = createAttachmentTextPreview(fileSummary);
+        if (inlinePreview) fileBox.append(inlinePreview);
         attachmentContainer.appendChild(fileBox);
       }
     } else {
@@ -3600,19 +3762,28 @@ function renderMessages() {
 
     if (message.deferred) {
       text.replaceChildren();
-      const description = document.createElement('p');
-      const size = (Number(message.transferBytes || 0) / 1048576).toFixed(2);
-      description.textContent = `Attachment available · ${size} MiB transfer. Load only when needed to save data.`;
+      const info = message.fileInfo;
+      const category = window.ShareliAttachments.kind(info);
+      const card = document.createElement('div'); card.className = 'attachment-preview';
+      const badge = document.createElement('span'); badge.className = 'attachment-kind'; badge.textContent = category.toUpperCase();
+      const title = document.createElement('strong'); title.className = 'attachment-name';
+      title.textContent = info?.name || 'Receiving shared content'; title.title = title.textContent;
+      const description = document.createElement('p'); description.className = 'attachment-detail';
+      description.textContent = info ? `${category}${info.size !== null ? ' · ' + (formatFileSize(info.size) || '0 B') : ''}` : 'Preparing your message or file…';
+      const hint = document.createElement('p'); hint.className = 'attachment-hint';
+      hint.setAttribute('role', 'status');
+      hint.textContent = dataSaverEnabled() ? 'Data saver is on.' : 'Receiving automatically…';
+      card.dataset.transferKey = attachmentKey(currentRoomId, message);
       const loadButton = document.createElement('button');
       loadButton.type = 'button'; loadButton.className = 'secondary-action load-attachment';
-      loadButton.textContent = 'Load attachment';
-      loadButton.addEventListener('click', () => {
-        if (socket?.readyState !== WebSocket.OPEN) { showToast('Reconnect before loading this attachment.'); return; }
-        loadButton.disabled = true; loadButton.textContent = 'Loading…';
-        send({ type: 'fetchAttachment', id: message.id, updatedAt: message.updatedAt });
-        setTimeout(() => { if (loadButton.isConnected && loadButton.disabled) { loadButton.disabled = false; loadButton.textContent = 'Retry loading attachment'; } }, 15000);
-      });
-      text.append(description, loadButton);
+      loadButton.hidden = !dataSaverEnabled();
+      loadButton.textContent = 'Receive file';
+      loadButton.addEventListener('click', () => requestAttachment(message, true));
+      card.append(badge, title, description);
+      const inlinePreview = createAttachmentTextPreview(info);
+      if (inlinePreview) card.append(inlinePreview);
+      card.append(loadButton, hint); text.append(card);
+      observeAttachment(message, card);
       if (editButton) editButton.style.display = 'none';
     }
 
@@ -3825,6 +3996,7 @@ function renderMessages() {
   const usedCodeIds = new Set(Array.from(document.querySelectorAll('[data-code-id]'), node => node.dataset.codeId));
   for (const id of codeSnippetStore.keys()) if (!usedCodeIds.has(id)) codeSnippetStore.delete(id);
   for (const id of reportedSeenIds) if (!messageIdSet.has(id)) reportedSeenIds.delete(id);
+  refreshAttachmentStatuses();
   updateCountdowns();
 }
 
@@ -4007,6 +4179,144 @@ const uploadProgress = {
 };
 
 // Attachment Logic
+const DRAFT_EXTENSION_KINDS = {
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", avif: "image", svg: "image", bmp: "image", ico: "image", heic: "image", heif: "image",
+  mp4: "video", webm: "video", mov: "video", mkv: "video", avi: "video", m4v: "video",
+  mp3: "audio", wav: "audio", ogg: "audio", flac: "audio", aac: "audio", m4a: "audio", opus: "audio",
+  pdf: "pdf",
+  zip: "archive", rar: "archive", "7z": "archive", tar: "archive", gz: "archive", tgz: "archive", bz2: "archive", xz: "archive",
+  xls: "sheet", xlsx: "sheet", csv: "sheet", tsv: "sheet", ods: "sheet",
+  doc: "doc", docx: "doc", odt: "doc", rtf: "doc", txt: "doc", md: "doc", log: "doc", ppt: "doc", pptx: "doc", key: "doc",
+  js: "code", mjs: "code", cjs: "code", ts: "code", tsx: "code", jsx: "code", py: "code", java: "code", c: "code", cpp: "code", h: "code", hpp: "code",
+  css: "code", scss: "code", html: "code", json: "code", yaml: "code", yml: "code", xml: "code", sh: "code", bash: "code", sql: "code", rs: "code", go: "code", php: "code", rb: "code", swift: "code", kt: "code"
+};
+
+const DRAFT_FILE_ICONS = {
+  image: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
+  video: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="2"/><polygon points="22 7 16 12 22 17 22 7"/></svg>',
+  audio: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+  pdf: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15h6"/><path d="M9 11h3"/></svg>',
+  code: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+  archive: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>',
+  sheet: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>',
+  doc: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
+  file: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+};
+
+const DRAFT_ZOOM_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+
+let draftAttachmentToken = 0;
+
+function describeDraftAttachment(attachment) {
+  const name = attachment?.name || "File";
+  const mime = (attachment?.type || "").toLowerCase();
+  const dotIdx = name.lastIndexOf(".");
+  const rawExt = dotIdx > 0 && dotIdx < name.length - 1 ? name.slice(dotIdx + 1) : "";
+  const cleanExt = /^[a-z0-9]{1,8}$/i.test(rawExt) ? rawExt.toLowerCase() : "";
+
+  let kind = DRAFT_EXTENSION_KINDS[cleanExt] || "file";
+  if (mime.startsWith("image/")) kind = "image";
+  else if (mime.startsWith("video/")) kind = "video";
+  else if (mime.startsWith("audio/")) kind = "audio";
+  else if (mime === "application/pdf") kind = "pdf";
+  else if (kind === "file" && mime.startsWith("text/")) kind = "doc";
+
+  const mimeSubtype = (mime.split("/")[1] || "").split(";")[0].replace(/^x-/, "");
+  const badge = cleanExt
+    ? cleanExt.slice(0, 6).toUpperCase()
+    : (mimeSubtype && mimeSubtype !== "octet-stream" ? mimeSubtype.slice(0, 6).toUpperCase() : kind.toUpperCase());
+
+  const sizeBytes = Number(attachment?.size);
+  const sizeLabel = Number.isFinite(sizeBytes) && sizeBytes >= 0
+    ? (sizeBytes === 0 ? "0 B" : formatFileSize(sizeBytes))
+    : "";
+
+  return { kind, badge, sizeLabel };
+}
+
+function resetAttachmentPreviewDom() {
+  draftAttachmentToken++;
+  if (attachmentPreview) attachmentPreview.classList.add("hidden");
+  if (attachmentThumb) {
+    attachmentThumb.classList.remove("is-image");
+    delete attachmentThumb.dataset.kind;
+    attachmentThumb.replaceChildren();
+  }
+  if (attachmentName) {
+    attachmentName.textContent = "";
+    attachmentName.removeAttribute("title");
+  }
+  if (attachmentBadge) {
+    attachmentBadge.textContent = "";
+    delete attachmentBadge.dataset.kind;
+  }
+  if (attachmentDetails) attachmentDetails.textContent = "";
+}
+
+function renderDraftAttachment(attachment, opToken) {
+  if (!attachmentPreview || !attachment) return;
+  const meta = describeDraftAttachment(attachment);
+  const fallbackIcon = DRAFT_FILE_ICONS[meta.kind] || DRAFT_FILE_ICONS.file;
+
+  if (attachmentName) {
+    attachmentName.textContent = attachment.name;
+    attachmentName.title = attachment.name;
+  }
+  if (attachmentBadge) {
+    attachmentBadge.textContent = meta.badge;
+    attachmentBadge.dataset.kind = meta.kind;
+  }
+  if (attachmentDetails) {
+    attachmentDetails.textContent = meta.sizeLabel || "Ready to send";
+  }
+
+  if (attachmentThumb) {
+    attachmentThumb.dataset.kind = meta.kind;
+    attachmentThumb.replaceChildren();
+
+    if (meta.kind === "image" && typeof attachment.data === "string" && attachment.data.startsWith("data:")) {
+      attachmentThumb.classList.add("is-image");
+      const thumbBtn = document.createElement("button");
+      thumbBtn.type = "button";
+      thumbBtn.className = "draft-thumb-preview-btn";
+      thumbBtn.setAttribute("aria-label", `Preview ${attachment.name}`);
+      thumbBtn.title = "Click to preview full image";
+
+      const img = document.createElement("img");
+      img.className = "draft-attachment-img";
+      img.src = attachment.data;
+      img.alt = attachment.name;
+      img.decoding = "async";
+
+      img.onload = () => {
+        if (opToken !== draftAttachmentToken || !attachmentDetails) return;
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          const dims = `${img.naturalWidth}×${img.naturalHeight}`;
+          attachmentDetails.textContent = meta.sizeLabel ? `${meta.sizeLabel} · ${dims}` : dims;
+        }
+      };
+      img.onerror = () => {
+        if (opToken !== draftAttachmentToken || !attachmentThumb) return;
+        attachmentThumb.classList.remove("is-image");
+        attachmentThumb.innerHTML = DRAFT_FILE_ICONS.image;
+      };
+
+      const zoomOverlay = document.createElement("span");
+      zoomOverlay.className = "draft-thumb-zoom";
+      zoomOverlay.innerHTML = DRAFT_ZOOM_ICON;
+
+      thumbBtn.addEventListener("click", () => openImageLightbox(attachment));
+      thumbBtn.append(img, zoomOverlay);
+      attachmentThumb.appendChild(thumbBtn);
+    } else {
+      attachmentThumb.classList.remove("is-image");
+      attachmentThumb.innerHTML = fallbackIcon;
+    }
+  }
+
+  attachmentPreview.classList.remove("hidden");
+}
+
 async function processFile(file) {
   if (isUserMuted()) {
     const remaining = Math.ceil((window._mutedUntil - Date.now()) / 1000);
@@ -4018,18 +4328,22 @@ async function processFile(file) {
     showToast("File is too large! Maximum is 5MB.");
     return;
   }
-  
+
+  const opToken = ++draftAttachmentToken;
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = (e) => {
+      if (opToken !== draftAttachmentToken) {
+        resolve();
+        return;
+      }
       currentAttachment = {
         name: file.name || "Pasted Image",
         type: file.type || "application/octet-stream",
         size: file.size,
         data: e.target.result // base64 data url
       };
-      if (attachmentPreview) attachmentPreview.classList.remove("hidden");
-      if (attachmentName) attachmentName.textContent = `${currentAttachment.name} (${formatFileSize(file.size)})`;
+      renderDraftAttachment(currentAttachment, opToken);
       updateSendState();
       resolve();
     };
@@ -4040,7 +4354,7 @@ async function processFile(file) {
 
 function clearAttachment() {
   currentAttachment = null;
-  if (attachmentPreview) attachmentPreview.classList.add("hidden");
+  resetAttachmentPreviewDom();
   updateSendState();
 }
 
@@ -4114,6 +4428,7 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
   const payload = {
     type: "create",
     text: encryptedText,
+    attachmentMeta: await encryptAttachmentSummary(payloadData),
     isFile: true,
     clientMsgId: pendingId,
     expiresInMs
@@ -5291,6 +5606,7 @@ messageForm.addEventListener("submit", async (event) => {
   const payload = {
     type: "create",
     text: encryptedText,
+    attachmentMeta: snapshotAttachment ? await encryptAttachmentSummary(payloadData) : null,
     isFile: Boolean(snapshotAttachment),
     clientMsgId: pendingId,
     expiresInMs
@@ -5570,6 +5886,7 @@ async function startVoiceRecording() {
     const payload = {
       type: "create",
       text: encryptedText,
+      attachmentMeta: await encryptAttachmentSummary(payloadData),
       isFile: true,
       clientMsgId: pendingId,
       expiresInMs
@@ -6333,4 +6650,20 @@ document.getElementById('unhide-senders')?.addEventListener('click', () => {
   renderMessages(); renderTypingDrafts(); renderPinnedMessage();
   document.getElementById('board-menu')?.classList.add('hidden');
   showToast('All senders in this room are visible again.');
+});
+
+const dataSaverControl = document.getElementById('attachment-autoload');
+function updateDataSaverControl() {
+  if (dataSaverControl) dataSaverControl.textContent = `Data saver: ${dataSaverEnabled() ? 'On' : 'Off'}`;
+}
+dataSaverControl?.addEventListener('click', () => {
+  const enabled = !dataSaverEnabled();
+  try { localStorage.setItem('shareli-data-saver', enabled ? 'on' : 'off'); } catch {}
+  updateDataSaverControl(); renderMessages(); refreshAttachmentStatuses();
+  showToast(enabled ? 'Data saver on: choose when to receive files.' : 'Files appear automatically as you view the chat.');
+});
+updateDataSaverControl();
+document.getElementById('clear-attachment-cache')?.addEventListener('click', async () => {
+  await window.ShareliAttachments.clear();
+  showToast('Saved attachment cache cleared. Files already open remain until you leave this page.');
 });

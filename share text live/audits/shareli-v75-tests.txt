@@ -1,0 +1,63 @@
+
+> share-text-live@1.0.0 test
+> node --test test/app.test.js
+
+✔ HTTP security headers, static routing, gzip, and traversal protection (98.783583ms)
+✔ Deployment status identifies backend and explicit WebSocket path cannot serve HTML (6.733625ms)
+✔ Malformed Cookie and malformed Host header do not crash server (3.090459ms)
+✔ Admin login, CSRF protection, and GET action blocking (3.239ms)
+✔ Admin pause preserves history, survives reconnect, resumes and records content-free actions (6.285458ms)
+✔ WebSocket upgrade rejects bad Origin and handles fragmented/split/ping frames (35.764ms)
+✔ Public room cannot be hijacked and private room rejects wrong auth cleanly (2.670959ms)
+✔ Fragmented WebSocket OOM attack and memory ceiling bypass are blocked (277.557459ms)
+✔ PBKDF2 512-bit key derivation splits cleanly and matches AES-256 decrypt (55.239208ms)
+✔ Message lifecycle: create, edit, pin, unpin, seen, delete, clear, and anti-spam notice (86.315417ms)
+✔ Frontend app.js and sw.js safety checks (2.998416ms)
+✔ Python comments inside mixed or unwrapped code snippets are fenced as Python instead of bold headings (6.06525ms)
+✔ Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly (19.683042ms)
+✔ Multi-tab sessionId with distinct tabIds preserves both connections while same tabId replaces stale socket (5.10425ms)
+✔ Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId error instead of text mute (3.2825ms)
+✔ v75 cache validation and admin-only bandwidth metrics (3.585459ms)
+✔ Mute persists across reconnection and another tab in the same session (1.960708ms)
+✔ Typing payload and update rate limits reject broadcast amplification (42.741458ms)
+✔ Create retries are idempotent, scoped to sender, and cannot resurrect deleted messages (1.887291ms)
+✔ Protocol 2 file acknowledgements omit body; reconnect sync sends only changes (12.07ms)
+✔ Rapid page reloads defer history explicitly and restore retained messages after cooldown (10161.20575ms)
+Expiry update: 120 JSON bytes with a retained 1 MiB file.
+✔ Expiry emits a small deletion instead of resending retained files (10248.703917ms)
+✔ Growing a large message evicts a different eligible message and persists the edit (1063.662459ms)
+✔ Other authors and unrelated errors never consume an optimistic message (32.256708ms)
+✔ Metadata-only acknowledgement reconciles exactly once with local plaintext (1.516375ms)
+✔ Encrypted attachment descriptions and cached bodies hydrate before history rendering (3.146958ms)
+✔ Attachment descriptions classify safely (22.32725ms)
+✔ Attachment cache never persists plaintext, expired content or oversized ciphertext (29.767792ms)
+✔ Decryption preserves wire order and ignores an old room after an async pause (0.653125ms)
+✔ Private encryption failures never return plaintext (2.819084ms)
+✔ An obsolete crypto setup cannot overwrite keys after switching rooms (1.204417ms)
+✔ A retry interrupted by room switching never sends the previous room content (0.7265ms)
+✔ Service worker bypasses privileged endpoints and reuses immutable app assets (81.784459ms)
+✔ Slow viewers are disconnected before outgoing queue exceeds the cap (4.985375ms)
+✔ Rejected capacity reservation leaves unpinned messages intact (2.470166ms)
+✔ Signed identities reject tampering and cannot be rotated by a query parameter (14.752458ms)
+✔ Protocol 3 attachment fan-out and history are metadata-only; body fetch is room and version scoped (90.742417ms)
+✔ Reports disclose no body, deduplicate, and targeted admin mute survives signed-session reconnect (11.716541ms)
+✔ Named admin accounts enforce roles and revoke tokens when account credentials change (13.359667ms)
+✔ Optional admin audit persists a bounded history with restrictive file permissions (46.862834ms)
+✔ Binary encrypted attachments round-trip exactly and reduce base64 wire overhead (49.249125ms)
+✔ Named viewer cannot mutate via HTTP and moderator cannot obtain developer-mode cookie (181.132792ms)
+✔ Long encrypted pasted code stays inline on receipt, edit, history and reconnect (9.946875ms)
+✔ UTF-8 file previews are bounded, readable and exclude binary payloads (2.06025ms)
+✔ Automatic attachment receiving deduplicates jobs and limits concurrent transfers (4.55275ms)
+✔ Receiving queue pauses in the background and discards invalid room/version jobs (4.838583ms)
+✔ Failed receiving does not loop; explicit retry works and reset isolates old transfers (8.182959ms)
+✔ Download cooldown pauses automatic queue and retries without a manual click (1103.468708ms)
+✔ Stale or expired attachment bodies release their transfer without replacing current content (3.409917ms)
+✔ Attachment read limits include a version-scoped automatic retry hint (13.284292ms)
+ℹ tests 50
+ℹ suites 0
+ℹ pass 50
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 23982.627292

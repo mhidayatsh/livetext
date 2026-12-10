@@ -148,6 +148,8 @@ Run `npm test` for acceptance tests. `audits/shareli-reproduction-checks.cjs` is
 
 ## v70 attachment delivery and moderation
 
+The [v73 attachment experience](audits/shareli-v73-attachment-experience.md) adds encrypted filename/type/size descriptions, bounded visible-image auto-loading and an encrypted browser cache that avoids repeat file transfers after refresh. Include `public/attachment-tools.js` when deploying.
+
 For connection errors and the current admin dashboard, see the [v71 deployment troubleshooting guide](audits/shareli-v71-deployment-fix.md). Run `npm run check:deployment -- https://your-host` after deploying; use `npm run dev` for local backend auto-restarts.
 
 See [v70 release and setup guide](audits/shareli-v70-release.md) for verification, deployment steps and remaining work. Protocol 3 adds on-demand encrypted binary attachment delivery and signed anonymous sessions. Users can report a message or hide its sender; admins can review metadata-only reports and temporarily mute the reported identity. Optional named admin roles and bounded file-backed audit history are available. Existing protocol 1/2 clients remain compatible but do not receive all bandwidth savings.
@@ -159,3 +161,5 @@ Configure secrets through the hosting provider's environment settings, never in 
 ```
 
 Without `ADMIN_USERS`, the existing `ADMIN_SECRET` owner login continues to work. Named users sign in at `/admin`; role permissions are enforced by the server. To revoke an account, remove it or rotate its secret and restart the service. Keep at least one owner. Durable audit storage is optional and is not available merely by setting a path on an ephemeral filesystem. The report queue and room history remain in memory.
+
+The [v74 code and file preview fix](audits/shareli-v74-code-preview.md) keeps pasted code readable on receipt and refresh, adds encrypted UTF-8 file previews, and retains the v73 image/cache bandwidth protections. Deploy the full source and restart the Node service; core assets and the service worker are versioned together as v74.

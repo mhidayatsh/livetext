@@ -1,0 +1,57 @@
+
+> share-text-live@1.0.0 test
+> node --test test/app.test.js
+
+✔ HTTP security headers, static routing, gzip, and traversal protection (105.316292ms)
+✔ Deployment status identifies backend and explicit WebSocket path cannot serve HTML (9.01225ms)
+✔ Malformed Cookie and malformed Host header do not crash server (6.039208ms)
+✔ Admin login, CSRF protection, and GET action blocking (7.98875ms)
+✔ Admin pause preserves history, survives reconnect, resumes and records content-free actions (7.657667ms)
+✔ WebSocket upgrade rejects bad Origin and handles fragmented/split/ping frames (35.28875ms)
+✔ Public room cannot be hijacked and private room rejects wrong auth cleanly (4.39125ms)
+✔ Fragmented WebSocket OOM attack and memory ceiling bypass are blocked (290.383125ms)
+✔ PBKDF2 512-bit key derivation splits cleanly and matches AES-256 decrypt (80.482791ms)
+✔ Message lifecycle: create, edit, pin, unpin, seen, delete, clear, and anti-spam notice (89.314417ms)
+✔ Frontend app.js and sw.js safety checks (2.952209ms)
+✔ Python comments inside mixed or unwrapped code snippets are fenced as Python instead of bold headings (9.140167ms)
+✔ Large >1MB masked WebSocket frames with unaligned tail bytes round-trip cleanly (21.646334ms)
+✔ Multi-tab sessionId with distinct tabIds preserves both connections while same tabId replaces stale socket (14.2ms)
+✔ Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId error instead of text mute (9.750209ms)
+✔ v74 cache validation and admin-only bandwidth metrics (10.943875ms)
+✔ Mute persists across reconnection and another tab in the same session (6.633125ms)
+✔ Typing payload and update rate limits reject broadcast amplification (49.247375ms)
+✔ Create retries are idempotent, scoped to sender, and cannot resurrect deleted messages (9.864041ms)
+✔ Protocol 2 file acknowledgements omit body; reconnect sync sends only changes (34.691458ms)
+✔ Rapid page reloads defer history explicitly and restore retained messages after cooldown (10157.440916ms)
+Expiry update: 120 JSON bytes with a retained 1 MiB file.
+✔ Expiry emits a small deletion instead of resending retained files (10103.305917ms)
+✔ Growing a large message evicts a different eligible message and persists the edit (1066.232875ms)
+✔ Other authors and unrelated errors never consume an optimistic message (6.8385ms)
+✔ Metadata-only acknowledgement reconciles exactly once with local plaintext (0.676625ms)
+✔ Encrypted attachment descriptions and cached bodies hydrate before history rendering (0.602125ms)
+✔ Attachment descriptions classify safely and auto-load only bounded raster images (5.768ms)
+✔ Attachment cache never persists plaintext, expired content or oversized ciphertext (14.492542ms)
+✔ Decryption preserves wire order and ignores an old room after an async pause (0.756583ms)
+✔ Private encryption failures never return plaintext (4.50175ms)
+✔ An obsolete crypto setup cannot overwrite keys after switching rooms (0.864041ms)
+✔ A retry interrupted by room switching never sends the previous room content (0.542292ms)
+✔ Service worker bypasses privileged endpoints and reuses immutable app assets (29.334209ms)
+✔ Slow viewers are disconnected before outgoing queue exceeds the cap (1.206125ms)
+✔ Rejected capacity reservation leaves unpinned messages intact (0.637417ms)
+✔ Signed identities reject tampering and cannot be rotated by a query parameter (7.0985ms)
+✔ Protocol 3 attachment fan-out and history are metadata-only; body fetch is room and version scoped (30.464541ms)
+✔ Reports disclose no body, deduplicate, and targeted admin mute survives signed-session reconnect (8.514458ms)
+✔ Named admin accounts enforce roles and revoke tokens when account credentials change (3.331584ms)
+✔ Optional admin audit persists a bounded history with restrictive file permissions (33.713625ms)
+✔ Binary encrypted attachments round-trip exactly and reduce base64 wire overhead (36.455625ms)
+✔ Named viewer cannot mutate via HTTP and moderator cannot obtain developer-mode cookie (178.727833ms)
+✔ Long encrypted pasted code stays inline on receipt, edit, history and reconnect (6.98525ms)
+✔ UTF-8 file previews are bounded, readable and exclude binary payloads (2.379667ms)
+ℹ tests 44
+ℹ suites 0
+ℹ pass 44
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 23255.967042

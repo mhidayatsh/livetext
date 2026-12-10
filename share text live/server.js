@@ -18,7 +18,7 @@ const SECURITY_HEADERS = {
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "71";
+const BUILD_ID = "75";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
 const DEFAULT_EXPIRES_IN_MS = 2 * 60 * 1000;
@@ -213,7 +213,7 @@ function getCacheHeaders(filePath, version = null) {
   }
 
   // Core app bundles — always revalidate so UI updates are immediately visible
-  if (basename === 'styles.css' || basename === 'app.js' || basename === 'admin.js') {
+  if (['styles.css', 'app.js', 'admin.js', 'admin.css', 'attachment-tools.js'].includes(basename)) {
     return { 'Cache-Control': version === BUILD_ID ? 'public, max-age=31536000, immutable' : 'no-cache' };
   }
 
@@ -381,7 +381,9 @@ function formatMessageForClient(message) {
     id: message.id,
     text: message.text,
     clientMsgId: message.clientMsgId || null,
-    isFile: Boolean(message.isFile || (message.text && message.text.length > 40000)),
+    attachmentMeta: message.attachmentMeta || null,
+    // An explicit text flag survives encryption overhead and long code snippets.
+    isFile: typeof message.isFile === 'boolean' ? message.isFile : Boolean(message.text && message.text.length > 40000),
     authorId: message.authorId,
     authorName: message.authorName,
     authorColor: message.authorColor,
@@ -699,7 +701,7 @@ function calculateMessageBytes(msg) {
   if (!msg) return 0;
   const textBytes = msg.text ? Buffer.byteLength(String(msg.text), 'utf8') : 0;
   // Account for metadata overhead (UUID, author details, timestamps, seenBy Set)
-  return textBytes + 400;
+  return textBytes + Buffer.byteLength(msg.attachmentMeta || '') + 400;
 }
 
 // Calculate total active memory consumed by a room's messages
@@ -752,6 +754,17 @@ function handleClientAction(client, action) {
     client.isDevAdmin = false;
     client.isAdmin = Boolean(client.isRoomAdmin);
   }
+  // Refreshes share the anonymous identity's sync budget. Never silently drop
+  // history requests: a new page has no retained messages to fall back to.
+  if (action.type === 'sync') {
+    if (allowAction(client, 'syncs', 6, 10000)) {
+      syncRoom(client, Array.isArray(action.known) ? action.known : []);
+    } else {
+      const oldest = client.abuse.syncs[0] || Date.now();
+      sendJson(client.socket, { type: 'syncDeferred', retryAfterMs: Math.max(250, oldest + 10000 - Date.now() + 100) });
+    }
+    return;
+  }
   if (!allowAction(client, 'allActions', 180, 10000)) return;
   if (['create', 'update', 'typing'].includes(action.type) && typeof action.text !== 'string') return;
   if (action.type === 'typing' && Buffer.byteLength(action.text) > MAX_TYPING_BYTES) {
@@ -760,10 +773,6 @@ function handleClientAction(client, action) {
   }
   if (action.type === 'update' && !allowAction(client, 'updates', 12, 10000)) {
     sendJson(client.socket, { type: 'error', message: 'Too many edits. Please wait a moment.' });
-    return;
-  }
-  if (action.type === 'sync') {
-    if (allowAction(client, 'syncs', 6, 10000)) syncRoom(client, Array.isArray(action.known) ? action.known : []);
     return;
   }
   
@@ -785,10 +794,10 @@ function handleClientAction(client, action) {
     if (typeof action.id !== 'string' || action.id.length > 36 || !Number.isFinite(action.updatedAt)) return;
     removeExpiredMessages(currentRoom);
     const message = currentRoom.messages.find(m => m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000));
-    const reject = (message) => sendJson(client.socket, { type: 'attachmentError', id: action.id, message });
+    const reject = (message, retryAfterMs) => sendJson(client.socket, { type: 'attachmentError', id: action.id, updatedAt: action.updatedAt, message, ...(retryAfterMs ? { retryAfterMs } : {}) });
     if (!message) { reject('This attachment expired, changed or was removed.'); return; }
     if (!allowAction(client, 'attachmentReads', 20, 60000) || !consumeIngress(`download:${client.id}`, Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
-      reject('Download limit reached. Please wait a minute and retry.'); return;
+      reject('Receiving will resume after the download cooldown.', 61000); return;
     }
     const payload = { type: 'attachmentBody', message: formatMessageForClient(message) };
     const binary = client.protocolVersion >= 3 ? packAttachment(payload) : null;
@@ -977,7 +986,12 @@ function handleClientAction(client, action) {
 
     const expiresInMs = parseExpiresInMs(action.expiresInMs);
     const createdAt = Date.now();
-    // Enforce media pool classification for large payloads so clients cannot bypass media quotas
+    // The composer allows 50,000 UTF-16 characters. This accommodates its encrypted
+    // UTF-8/base64 envelope without allowing arbitrary files into inline text fan-out.
+    if (action.isFile === false && safeText.length > 350000) {
+      sendJson(client.socket, { type: 'error', message: 'Text is too large. Send it as a file instead.', ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {}) });
+      return;
+    }
     const isFile = safeText.length > 350000
       ? true
       : (typeof action.isFile === 'boolean' ? action.isFile : safeText.length > 40000);
@@ -985,6 +999,7 @@ function handleClientAction(client, action) {
     const message = {
       id: crypto.randomUUID(),
       clientMsgId,
+      attachmentMeta: typeof action.attachmentMeta === 'string' && action.attachmentMeta.length <= 6144 ? action.attachmentMeta : null,
       text,
       isFile,
       authorId: client.id,
@@ -1035,6 +1050,10 @@ function handleClientAction(client, action) {
     const message = room.messages.find((item) => item.id === action.id);
     if (!message || !text) return;
     if (message.authorId !== client.id) return; // Only author can edit
+    if (message.isFile === false && text.length > 350000) {
+      sendJson(client.socket, { type: 'error', message: 'Text is too large. Send it as a file instead.' });
+      return;
+    }
     
     const EDIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
     if (Date.now() - message.createdAt > EDIT_WINDOW_MS) return; // Edit window expired
@@ -1803,7 +1822,7 @@ function serveFile(req, res) {
     .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
     .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
   </style>
-  <link rel="stylesheet" href="/admin.css?v=71">
+  <link rel="stylesheet" href="/admin.css?v=75">
 </head>
 <body>
   <!-- Header Bar -->
@@ -2040,7 +2059,7 @@ function serveFile(req, res) {
     </div>
   </footer>
 
-  <script src="/admin.js?v=71" defer></script>
+  <script src="/admin.js?v=75" defer></script>
 </body>
 </html>`;
 
