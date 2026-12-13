@@ -4,14 +4,15 @@
   "description": "A live shared text wall where connected people can add, edit, and delete messages together.",
   "main": "server.js",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
     "check:deployment": "node scripts/check-deployment.js",
+    "check:config": "node scripts/check-config.js",
     "start:lan": "HOST=0.0.0.0 node server.js",
-    "test": "node --test test/app.test.js",
+    "test": "node --test test/app.test.js test/config.test.js",
     "indexnow": "node scripts/submit-indexnow.js"
   },
   "keywords": [
@@ -21,5 +22,8 @@
     "collaboration"
   ],
   "author": "",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "aws4fetch": "^1.0.20"
+  }
 }

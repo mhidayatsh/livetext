@@ -6,7 +6,7 @@ Email hida7149@gmail.com (the contact listed on the application's contact page).
 
 ## What the design protects
 
-Private-room messages and attachments are encrypted in the browser. The server holds encrypted message bodies temporarily in memory; decryption keys remain with participants. Public-room content is not confidential: its key is publicly known. Anyone with a private-room link/key can read that room's content. Use a strong password when choosing password protection.
+Private-room messages and attachments are encrypted in the browser. Text and room history are held temporarily in memory. File ciphertext uses memory by default or an optional private R2 bucket; decryption keys remain with participants. R2 download grants last at most 30 seconds and are capped by the message lifetime. Physical deletion is asynchronous; deployment requires a lifecycle fallback for orphaned uploads. See `deploy/README.md`. Public-room content is not confidential: its key is publicly known. Anyone with a private-room link/key can read that room's content. Use a strong password when choosing password protection.
 
 The server still handles connection metadata, room IDs, membership, sizes, timings and IP-based abuse checks. Browser drafts, downloaded files and screenshots are not deleted by server expiry. Restarting the process discards server-held room history.
 
@@ -28,6 +28,6 @@ A compromised device, extension, frontend dependency or server delivering modifi
 
 Protocol 3 uses a signed, HttpOnly anonymous session cookie valid for 30 days. Changing a query-string identifier no longer changes that identity. Clearing cookies or using another browser can still create a new identity; legacy clients retain weaker session handling. Rate limits are not proof against distributed abuse, and shared networks require careful IP-limit tuning.
 
-Protocol 3 sends attachment metadata until a participant requests the encrypted body. Binary transport removes the outer base64 encoding; the existing inner file data URL remains encoded. Attachments still consume process memory, and legacy clients still receive full bodies. Remaining work includes reviewed pinned client dependencies, independent security testing, MFA/SSO, shared abuse state for multiple instances, and external attachment storage with resumable transfers.
+Protocol 3 sends attachment metadata until a participant requests the encrypted body. Binary transport removes the outer base64 encoding; the existing inner file data URL remains encoded. Near-visible files load automatically unless Data Saver is selected. Optional R2 mode sends ciphertext directly between browsers and R2; legacy clients still receive full bodies through Node. Room state remains process-local. Remaining work includes reviewed pinned client dependencies, independent security testing, MFA/SSO, shared abuse state for multiple instances, and resumable transfers. Real R2 signing/CORS must pass staging checks before activation.
 
 Do not perform load tests or attacks against the public service. Reproduce issues locally or in an explicitly authorized staging environment.

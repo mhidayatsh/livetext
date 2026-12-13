@@ -1,0 +1,9 @@
+[
+  {
+    "AllowedOrigins": ["https://shareli.online", "https://www.shareli.online"],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["content-type", "if-none-match"],
+    "ExposeHeaders": ["Content-Length", "ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]

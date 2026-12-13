@@ -69,7 +69,7 @@
       <p><strong>Cipher:</strong> AES-GCM 256-bit encryption via the native browser WebCrypto API (<code>window.crypto.subtle</code>). Each message gets a unique random 12-byte Initialization Vector (IV), ensuring identical plaintext produces different ciphertext every time.</p>
       <p><strong>Key Derivation for Password Rooms:</strong> PBKDF2 with SHA-256 and 200,000 iterations. The salt is derived from the room ID, making brute-force attacks computationally expensive.</p>
       <p><strong>Key Distribution:</strong> The encryption key lives exclusively in the URL hash fragment (<code>#key=...</code>). Per HTTP standard RFC 3986, URL hash fragments are processed client-side only and are <strong>never transmitted to the server</strong> in HTTP requests, headers, or WebSocket handshakes. This means the server physically cannot access the decryption key.</p>
-      <p><strong>Zero-Knowledge Server:</strong> The server receives, stores (in RAM only), and broadcasts encrypted ciphertext. It has no mechanism to decrypt any message, file, voice note, or typing indicator. Even the server operator cannot read user content.</p>
+      <p><strong>Private-room encryption:</strong> The browser encrypts private-room content before sending it. The backend relays ciphertext without receiving the private-room key. The public room uses a publicly known key and is not confidential.</p>
       <p><strong>Public Room Transparency:</strong> The Public Room uses a shared static key for convenience. It is intentionally designed as an open, unencrypted space (similar to a public IRC channel). For private communication, users should always create a Private Room.</p>
 
       <h2>Open Source &amp; Verifiable Security</h2>
@@ -89,7 +89,7 @@
       <p>Need to copy a 2FA code, WiFi key, link, or terminal command from your smartphone to your laptop? Traditional methods force you to draft an email, send a self-DM in Slack, or open a clunky cloud note. Shareli provides an interactive, real-time shared clipboard wall. As you type, your text syncs instantaneously via low-latency WebSockets with live typing indicators. Format code with Markdown and syntax highlighting across 190+ languages, or assign a self-destruct timer so your text vanishes without a trace. <a href="/blog/share-text-online-instantly.html">Read our complete guide to sharing text online →</a></p>
 
       <h3>2. Zero-Login File &amp; Image Sharing</h3>
-      <p>Cloud storage platforms require accounts, email verification, permission toggles, and permanent disk quotas. Shareli lets you drag and drop images, PDFs, ZIP archives, and documents up to 5MB directly into your browser window. You can upload multiple files at once, preview images in an interactive lightbox, and pair devices in under two seconds via built-in QR code scanning. Files are encrypted client-side and held exclusively in volatile RAM until their timer expires. <a href="/blog/share-files-online-without-login.html">Read our complete guide to sharing files without login →</a></p>
+      <p>Cloud storage platforms require accounts, email verification, permission toggles, and permanent disk quotas. Shareli lets you drag and drop images, PDFs, ZIP archives, and documents up to 5MB directly into your browser window. You can upload multiple files at once, preview images in an interactive lightbox, and pair devices in under two seconds via built-in QR code scanning. Private-room files are encrypted client-side. Files use temporary RAM or optional private R2 storage; timers limit access, while physical cleanup is asynchronous. <a href="/blog/share-files-online-without-login.html">Read our complete guide to sharing files without login →</a></p>
 
       <h2>Every Feature, Built In</h2>
       <div class="feature-grid">
@@ -182,8 +182,8 @@
       <h2>Why No Database? By Design.</h2>
       <p>Most messaging platforms store your conversations in a database — sometimes indefinitely. Shareli takes a fundamentally different approach:</p>
       <ul style="line-height: 1.75; color: var(--muted); margin-bottom: 16px; padding-left: 20px;">
-        <li style="margin-bottom: 8px;"><strong>RAM-Only Storage:</strong> All messages exist only in the server's temporary memory (RAM). There is no SQL database, no MongoDB, no file-based storage.</li>
-        <li style="margin-bottom: 8px;"><strong>Automatic Cleanup:</strong> When a message's self-destruct timer expires, it is permanently removed from memory. When the server restarts, all data is irreversibly lost.</li>
+        <li style="margin-bottom: 8px;"><strong>Temporary storage:</strong> Room history lives in RAM. Optional private R2 storage holds encrypted file bodies with asynchronous cleanup.</li>
+        <li style="margin-bottom: 8px;"><strong>Automatic Cleanup:</strong> When a message's self-destruct timer expires, it is permanently removed from memory. Server restarts reset room history; external ciphertext follows separate cleanup rules. Recipients may retain copies.</li>
         <li style="margin-bottom: 8px;"><strong>No Backups, No Recovery:</strong> This is intentional. If there's nothing stored, there's nothing to breach, subpoena, or leak.</li>
         <li style="margin-bottom: 8px;"><strong>Ephemeral by Philosophy:</strong> Shareli is designed for the moment — share something now, and let it vanish. If you need permanent storage, use Google Drive or Dropbox.</li>
       </ul>

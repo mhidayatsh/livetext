@@ -105,10 +105,10 @@ function tryDecodeServerFrame(buf) {
   return { fin, opcode, payload, bytesConsumed: offset + len };
 }
 
-function connectWs(reqPath = '/', extraHeaders = {}) {
+function connectWs(reqPath = '/', extraHeaders = {}, port = PORT) {
   return new Promise((resolve, reject) => {
     const key = crypto.randomBytes(16).toString('base64');
-    const socket = net.createConnection({ host: '127.0.0.1', port: PORT }, () => {
+    const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
       const lines = [
         `GET ${reqPath} HTTP/1.1`,
         `Host: 127.0.0.1:${PORT}`,
@@ -155,6 +155,7 @@ function connectWs(reqPath = '/', extraHeaders = {}) {
           return;
         }
         handshakeDone = true;
+        client.upgradeHeaders = head;
         resolve(client);
       }
 
@@ -290,8 +291,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=75/);
-  assert.match(html, /\/styles\.css\?v=75/);
+  assert.match(html, /\/app\.js\?v=76/);
+  assert.match(html, /\/styles\.css\?v=76/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -306,7 +307,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const status = await httpRequest({ path: '/api/status' });
   assert.equal(status.status, 200);
   assert.equal(status.headers['cache-control'], 'no-store');
-  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '75', protocol: 3, websocketPath: '/ws' });
+  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '76', protocol: 3, websocketPath: '/ws' });
   const normal = await httpRequest({ path: '/ws' });
   assert.equal(normal.status, 426);
   assert.equal(normal.headers['cache-control'], 'no-store');
@@ -315,7 +316,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const Cookie = session.headers['set-cookie'][0].split(';')[0];
   const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
   t.after(() => client.close());
-  assert.equal((await client.waitForMessage(m => m.type === 'hello')).buildId, '75');
+  assert.equal((await client.waitForMessage(m => m.type === 'hello')).buildId, '76');
 });
 
 test('Malformed Cookie and malformed Host header do not crash server', async () => {
@@ -820,9 +821,9 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('v75 cache validation and admin-only bandwidth metrics', async () => {
-  const asset = await httpRequest({ path: '/app.js?v=75' });
+  const asset = await httpRequest({ path: '/app.js?v=76' });
   assert.match(asset.headers['cache-control'], /immutable/);
-  const unchanged = await httpRequest({ path: '/app.js?v=75', headers: { 'If-None-Match': asset.headers.etag } });
+  const unchanged = await httpRequest({ path: '/app.js?v=76', headers: { 'If-None-Match': asset.headers.etag } });
   assert.equal(unchanged.status, 304);
   assert.equal(unchanged.body.length, 0);
   const unversioned = await httpRequest({ path: '/app.js' });
@@ -833,7 +834,7 @@ test('v75 cache validation and admin-only bandwidth metrics', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.headers['cache-control'], 'no-store');
   const data = JSON.parse(metrics.body);
-  assert.equal(data.buildId, '75');
+  assert.equal(data.buildId, '76');
   assert.ok(data.traffic.outboundBytes > 0);
   assert.ok(data.memory.rss > 0);
 });
@@ -1132,13 +1133,13 @@ test('Service worker bypasses privileged endpoints and reuses immutable app asse
   for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
     const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
   }
-  const core = event('/app.js?v=75'); handler(core);
+  const core = event('/app.js?v=76'); handler(core);
   assert.equal(await (await core.result).text(), 'cached bundle');
   assert.equal(fetches, 0);
   const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
   assert.deepEqual(writes, ['/']);
   ctx.self.location.hostname = 'localhost';
-  const development = event('/app.js?v=75'); handler(development); await development.result;
+  const development = event('/app.js?v=76'); handler(development); await development.result;
   assert.equal(lastFetchOptions.cache, 'no-store');
 });
 
@@ -1500,4 +1501,186 @@ test('Attachment read limits include a version-scoped automatic retry hint', asy
   assert.equal(limited.id, message.id); assert.equal(limited.updatedAt, message.updatedAt);
   assert.equal(limited.retryAfterMs, 61000);
   assert.equal(client.messages.filter(m => m.type === 'attachmentBody').length, 20);
+});
+
+
+test('Fast handshake issues a signed HttpOnly identity without a session POST and reuses it', async t => {
+  const path = '/ws?protocol=3&bootstrap=1&room=fast-handshake&tabId=a';
+  const a = await connectWs(path, { Origin: `http://127.0.0.1:${PORT}` }); t.after(() => a.close());
+  const hello = await a.waitForMessage(m => m.type === 'hello');
+  assert.match(hello.clientId, /^signed-/);
+  assert.match(a.upgradeHeaders, /Set-Cookie: shareli_session=.*HttpOnly; SameSite=Strict/);
+  const Cookie = a.upgradeHeaders.match(/Set-Cookie: ([^;]+)/)[1];
+  a.sendJson({ type: 'create', text: 'retained', clientMsgId: 'fast-message', expiresInMs: 600000 });
+  await a.waitForMessage(m => m.type === 'messageAck');
+  const b = await connectWs(path.replace('tabId=a', 'tabId=b'), { Cookie }); t.after(() => b.close());
+  // Send sync as soon as upgrade completes, before consuming hello.
+  b.sendJson({ type: 'sync', known: [] });
+  assert.equal((await b.waitForMessage(m => m.type === 'hello')).clientId, hello.clientId);
+  assert.doesNotMatch(b.upgradeHeaders, /Set-Cookie:/);
+  assert.equal((await b.waitForMessage(m => m.type === 'history')).message.text, 'retained');
+  await b.waitForMessage(m => m.type === 'syncComplete');
+  await assert.rejects(() => connectWs(path, { Origin: 'https://evil.test' }), /403/);
+  await assert.rejects(() => connectWs(path, { 'Sec-Fetch-Site': 'cross-site' }), /403/);
+});
+
+test('R2 direct uploads verify ownership and size; files stay automatic, room scoped and legacy compatible', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shareli-r2-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const objects = new Map();
+  const fake = http.createServer((req, res) => {
+    const key = req.url.split('?')[0];
+    if (req.method === 'PUT') {
+      if (objects.has(key)) { res.writeHead(412); res.end(); return; }
+      const chunks = []; req.on('data', b => chunks.push(b)); req.on('end', () => { objects.set(key, Buffer.concat(chunks)); res.end(); }); return;
+    }
+    if (req.method === 'DELETE') { objects.delete(key); res.writeHead(204); res.end(); return; }
+    const bytes = objects.get(key);
+    if (!bytes) { res.writeHead(404); res.end(); return; }
+    res.setHeader('Content-Length', bytes.length); res.end(req.method === 'HEAD' ? undefined : bytes);
+  });
+  await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
+  t.after(() => { fake.closeAllConnections(); fake.close(); });
+  const endpoint = `http://127.0.0.1:${fake.address().port}`;
+  const preload = path.join(dir, 'transport.cjs');
+  // Only this disposable child redirects its dummy R2 account to the local fixture.
+  fs.writeFileSync(preload, `const real = global.fetch; global.fetch = (url, init) => { const u = new URL(url); if (u.hostname === '${'a'.repeat(32)}.r2.cloudflarestorage.com') url = '${endpoint}' + u.pathname + u.search; return real(url, init); };`);
+  const port = 3467;
+  const child = spawn(process.execPath, ['--require', preload, 'server.js'], { cwd: ROOT_DIR, env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ATTACHMENT_STORAGE: 'r2', R2_ACCOUNT_ID: 'a'.repeat(32), R2_BUCKET: 'shareli-test', R2_ACCESS_KEY_ID: 'dummy', R2_SECRET_ACCESS_KEY: 'dummy-secret', ADMIN_SECRET: 'r2-test-admin' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => child.kill('SIGTERM'));
+  await waitForServerReady(port);
+  const open = async (room, tab) => {
+    const client = await connectWs(`/ws?protocol=3&bootstrap=1&files=r2-v1&room=${room}&tabId=${tab}`, {}, port);
+    t.after(() => client.close()); await client.waitForMessage(m => m.type === 'hello'); return client;
+  };
+  const sender = await open('r2-room', 'sender');
+  const receiver = await open('r2-room', 'receiver');
+  const other = await open('r2-other', 'other');
+  const bytes = crypto.randomBytes(2048);
+  sender.sendJson({ type: 'prepareUpload', requestId: 'upload-one', bytes: bytes.length });
+  const ticket = await sender.waitForMessage(m => m.type === 'uploadTicket');
+  assert.ok(ticket.token);
+  const signed = new URL(ticket.url);
+  assert.match(signed.searchParams.get('X-Amz-SignedHeaders'), /content-length/);
+  assert.match(signed.searchParams.get('X-Amz-SignedHeaders'), /if-none-match/);
+  const upload = await fetch(endpoint + signed.pathname, { method: 'PUT', body: bytes }); assert.equal(upload.status, 200);
+  other.sendJson({ type: 'create', uploadToken: ticket.token, clientMsgId: 'stolen', text: '', isFile: true });
+  await other.waitForMessage(m => m.type === 'error' && m.clientMsgId === 'stolen');
+  sender.sendJson({ type: 'create', uploadToken: ticket.token, clientMsgId: 'owned', text: '', isFile: true, expiresInMs: 600000 });
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck');
+  const received = await receiver.waitForMessage(m => m.type === 'newMessage');
+  assert.equal(received.message.deferred, true);
+  assert.equal(received.message.transferBytes, bytes.length);
+  assert.equal(received.message.text, undefined);
+  receiver.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  const location = await receiver.waitForMessage(m => m.type === 'attachmentLocation');
+  assert.equal(location.bytes, bytes.length);
+  assert.equal(new URL(location.url).searchParams.get('X-Amz-Expires'), '30');
+  other.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  await other.waitForMessage(m => m.type === 'attachmentError');
+  const legacy = await connectWs('/?room=r2-room', {}, port); t.after(() => legacy.close());
+  const history = await legacy.waitForMessage(m => m.type === 'history');
+  assert.equal(history.message.text, `${bytes.subarray(0, 12).toString('base64')}:${bytes.subarray(12).toString('base64')}`);
+  sender.sendJson({ type: 'delete', id: ack.message.id }); await receiver.waitForMessage(m => m.type === 'deleteMessage');
+  receiver.sendJson({ type: 'fetchAttachment', id: ack.message.id, updatedAt: ack.message.updatedAt });
+  await receiver.waitForMessage(m => m.type === 'attachmentError');
+  assert.equal(objects.size, 1, 'Tombstone retained until the upload URL expires; no resurrection window');
+});
+
+test('R2 tickets reject wrong sizes, expired/reused ownership, and clean abandoned objects after PUT expiry', async () => {
+  const { createR2Store, MAX_BYTES } = require('../lib/r2-store');
+  const env = { ATTACHMENT_STORAGE: 'r2', R2_ACCOUNT_ID: 'b'.repeat(32), R2_BUCKET: 'test-bucket', R2_ACCESS_KEY_ID: 'test', R2_SECRET_ACCESS_KEY: 'test' };
+  assert.equal(createR2Store({}), null);
+  assert.throws(() => createR2Store({ ATTACHMENT_STORAGE: 'r2' }), /requires/);
+  let now = Date.now(), headSize = 50, deletes = 0;
+  const store = createR2Store(env, { now: () => now, fetch: async (url, init) => {
+    if (init.method === 'DELETE') { deletes++; return new Response(null, { status: 204 }); }
+    return new Response(null, { headers: { 'content-length': String(headSize) } });
+  } });
+  await assert.rejects(store.prepare('owner', 'room', MAX_BYTES + 1), /limit/);
+  const ticket = await store.prepare('owner', 'room', 50);
+  await assert.rejects(store.verify(ticket.token, 'other', 'room'), /expired/);
+  await assert.rejects(store.verify(ticket.token, 'owner', 'another'), /expired/);
+  headSize = 51; await assert.rejects(store.verify(ticket.token, 'owner', 'room'), /verified/);
+  headSize = 50;
+  const record = await store.verify(ticket.token, 'owner', 'room');
+  store.commit(record, now + 10000);
+  await assert.rejects(store.verify(ticket.token, 'owner', 'room'), /processed/);
+  const link = await store.download(record, now + 10000);
+  assert.equal(new URL(link.url).searchParams.get('X-Amz-Expires'), '10');
+  await store.sweep(new Set()); assert.equal(deletes, 0);
+  now += 120001;
+  await assert.rejects(store.download(record, now - 1), /expired/);
+  await store.sweep(new Set()); assert.equal(deletes, 1);
+  const abandoned = await store.prepare('owner', 'room', 50);
+  now += 120001;
+  await assert.rejects(store.verify(abandoned.token, 'owner', 'room'), /expired/);
+  await store.sweep(new Set()); assert.equal(deletes, 2);
+});
+
+test('Browser R2 sending transfers ciphertext directly and never commits into a changed room', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'public/app.js'), 'utf8');
+  const helper = source.slice(source.indexOf('let directFileOrigin = null;'), source.indexOf('function requestAttachment('));
+  const sent = [], cached = [], uploads = [];
+  let duringFetch = () => {};
+  const socket = { readyState: 1, send: value => sent.push(JSON.parse(value)) };
+  const context = vm.createContext({ URL, Uint8Array, AbortController, setTimeout, clearTimeout, atob,
+    WebSocket: { OPEN: 1 }, socket, currentRoomId: 'private-a',
+    generateSecureToken: () => 'request-test',
+    window: { ShareliAttachments: { remember: payload => cached.push(payload) } },
+    send: payload => { if (payload.type === 'prepareUpload') queueMicrotask(() => vm.runInContext("{ const t = uploadTickets.get('request-test'); clearTimeout(t.timer); uploadTickets.delete('request-test'); t.resolve({ token: 'ticket', url: 'https://test.r2.cloudflarestorage.com/bucket/file' }); }", context)); else sent.push(payload); return true; },
+    fetch: async (url, options) => { uploads.push(options.body); duringFetch(); return { ok: true }; }
+  });
+  vm.runInContext(helper + "\ndirectFileOrigin = 'https://test.r2.cloudflarestorage.com';", context);
+  const bytes = crypto.randomBytes(80);
+  const payload = { type: 'create', text: `${bytes.subarray(0, 12).toString('base64')}:${bytes.subarray(12).toString('base64')}`, clientMsgId: 'temp-r2', isFile: true };
+  const sendCreate = vm.runInContext('sendCreate', context);
+  assert.equal(await sendCreate(payload, 'private-a'), true);
+  assert.deepEqual(Buffer.from(uploads[0]), bytes);
+  assert.equal(sent[0].text, ''); assert.equal(sent[0].uploadToken, 'ticket');
+  assert.equal(cached[0].text, payload.text);
+  duringFetch = () => { context.currentRoomId = 'private-b'; };
+  await assert.rejects(sendCreate(payload, 'private-a'), /room changed/);
+  assert.equal(sent.length, 1);
+  vm.runInContext('for (const t of uploadTickets.values()) clearTimeout(t.timer);', context);
+});
+
+test('R2 receiving decrypts and caches automatically, but discards late results after room switches or edits', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'public/app.js'), 'utf8');
+  const helper = source.slice(source.indexOf('async function receiveRemoteAttachment('), source.indexOf('function requestAttachment('));
+  for (const scenario of ['current', 'room-switch', 'edited']) {
+    const bytes = crypto.randomBytes(60), events = [], cache = [];
+    const original = { id: 'file-a', updatedAt: 123, expiresAt: Date.now() + 60000, deferred: true };
+    const socket = {};
+    const context = vm.createContext({ Uint8Array, AbortController, setTimeout, clearTimeout,
+      socket, currentRoomId: 'room-a', messages: [original], fileTransfers: new Set(),
+      attachmentRequests: new Map([['request', {}]]), attachmentKey: () => 'request',
+      nowFromServerClock: Date.now, validateFileUrl: value => value,
+      bufferToBase64: async value => Buffer.from(value).toString('base64'),
+      decryptText: async encrypted => { assert.equal(encrypted, `${bytes.subarray(0, 12).toString('base64')}:${bytes.subarray(12).toString('base64')}`); return 'received code'; },
+      window: { ShareliAttachments: { put: (...args) => cache.push(args) } },
+      renderMessages: () => events.push('render'), renderPinnedMessage: () => {},
+      settleAttachmentTransfer: event => events.push(event.type),
+      fetch: async () => {
+        if (scenario === 'room-switch') context.currentRoomId = 'room-b';
+        if (scenario === 'edited') context.messages = [{ ...original, updatedAt: 124 }];
+        return { ok: true, arrayBuffer: async () => bytes };
+      }
+    });
+    vm.runInContext(helper, context);
+    await vm.runInContext('receiveRemoteAttachment', context)({ id: 'file-a', updatedAt: 123, bytes: bytes.length, url: 'https://test.invalid/file' }, socket, 'room-a');
+    if (scenario === 'current') {
+      assert.equal(context.messages[0].text, 'received code');
+      assert.equal(context.messages[0].deferred, false);
+      assert.equal(cache.length, 1);
+      assert.deepEqual(events, ['render', 'attachmentBody']);
+    } else { assert.equal(cache.length, 0); assert.deepEqual(events, []); }
+    assert.equal(context.fileTransfers.size, 0);
+  }
 });

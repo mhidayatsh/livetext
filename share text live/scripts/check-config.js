@@ -1,0 +1,47 @@
+// Offline check only: never prints credentials, contacts providers or creates resources.
+const { createAdminAuth } = require('../lib/admin-auth');
+
+function checkConfig(env, { nodeMajor = Number(process.versions.node.split('.')[0]), production = false } = {}) {
+  const errors = [], warnings = [];
+  const mode = env.ATTACHMENT_STORAGE || 'memory';
+  if (nodeMajor < 22) errors.push('Use Node.js 22 or newer.');
+  if (!['memory', 'r2'].includes(mode)) errors.push('ATTACHMENT_STORAGE must be memory or r2.');
+  if (env.PORT && (!/^\d+$/.test(env.PORT) || Number(env.PORT) < 1 || Number(env.PORT) > 65535)) errors.push('PORT must be an integer from 1 to 65535; normally use the provider-assigned value.');
+  if (production) {
+    if (!env.ADMIN_SECRET) errors.push('Set ADMIN_SECRET in the hosting dashboard to enable developer admin.');
+    else if (env.ADMIN_SECRET.length < 32) warnings.push('Use a randomly generated ADMIN_SECRET of at least 32 characters; coordinate rotation of an existing secret.');
+    if (!env.SESSION_SECRET) warnings.push('SESSION_SECRET is unset: identity signing falls back to ADMIN_SECRET. Preserve that secret across restarts, or configure a stable SESSION_SECRET.');
+    else if (env.SESSION_SECRET.length < 32) warnings.push('Use a randomly generated SESSION_SECRET of at least 32 characters; coordinate rotation of an existing secret.');
+    if (env.NODE_ENV !== 'production') warnings.push('Set NODE_ENV=production on the hosted service.');
+    if (env.HOST && env.HOST !== '0.0.0.0' && env.HOST !== '::') warnings.push('HOST is not a wildcard listen address; the hosting proxy may be unable to reach it.');
+  }
+  try { createAdminAuth(env.ADMIN_SECRET || null, env.ADMIN_USERS); }
+  catch { errors.push('ADMIN_USERS configuration is invalid; check account names, owner role and secrets without sharing their values.'); }
+  if (mode === 'r2') {
+    for (const key of ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY']) {
+      if (!env[key]?.trim()) errors.push(`Set ${key} in the hosting dashboard.`);
+    }
+    if (env.R2_ACCOUNT_ID && !/^[a-f0-9]{32}$/.test(env.R2_ACCOUNT_ID)) errors.push('R2_ACCOUNT_ID must be the 32-character lowercase account ID, not an endpoint or API token.');
+    if (env.R2_BUCKET && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(env.R2_BUCKET)) errors.push('R2_BUCKET must contain the bucket name only.');
+    warnings.push('Verify private bucket access, exact-origin CORS and a one-day shareli/ lifecycle rule in Cloudflare. This offline check cannot verify credentials, permissions, CORS or deletion.');
+  } else if (Object.keys(env).some(key => key.startsWith('R2_') && env[key])) {
+    warnings.push('R2 values are present but file storage remains in memory until ATTACHMENT_STORAGE=r2.');
+  }
+  return { mode, errors, warnings };
+}
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  if (args.some(arg => arg !== '--production')) {
+    console.error('Usage: npm run check:config -- [--production]. Supply secrets through environment variables, not arguments.');
+    process.exitCode = 1;
+  } else {
+    const result = checkConfig(process.env, { production: args.includes('--production') });
+    console.log(`File storage: ${['memory', 'r2'].includes(result.mode) ? result.mode : 'invalid'}`);
+    for (const warning of result.warnings) console.log(`CHECK: ${warning}`);
+    for (const error of result.errors) console.error(`FAIL: ${error}`);
+    console.log(result.errors.length ? 'Configuration needs correction. No settings were changed.' : 'PASS: local configuration shape. Hosted behaviour still requires deployment checks.');
+    process.exitCode = result.errors.length ? 1 : 0;
+  }
+}
+module.exports = { checkConfig };

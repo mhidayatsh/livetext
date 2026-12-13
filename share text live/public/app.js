@@ -731,10 +731,80 @@ function refreshAttachmentStatuses() {
   }
 }
 function resetAttachmentLoading() {
+  for (const controller of fileTransfers) controller.abort();
+  fileTransfers.clear();
+  for (const ticket of uploadTickets.values()) { clearTimeout(ticket.timer); ticket.reject(new Error('Connection interrupted. Please retry sending.')); }
+  uploadTickets.clear();
+  directFileOrigin = null;
   attachmentLoader.reset();
   attachmentObserver?.disconnect();
   for (const request of attachmentRequests.values()) { clearTimeout(request.timer); request.reject(new Error('Connection interrupted.')); }
   attachmentRequests.clear();
+}
+let directFileOrigin = null;
+const uploadTickets = new Map();
+const fileTransfers = new Set();
+function validateFileUrl(value) {
+  const url = new URL(value);
+  if (!directFileOrigin || url.origin !== directFileOrigin || url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid file storage address.');
+  return url.href;
+}
+async function sendCreate(payload, expectedRoom) {
+  const currentSocket = socket;
+  const valid = () => currentRoomId === expectedRoom && socket === currentSocket && currentSocket?.readyState === WebSocket.OPEN;
+  if (!valid()) return false;
+  if (!payload.isFile || !directFileOrigin) return send(payload);
+  const [iv, cipher] = payload.text.split(':').map(part => atob(part));
+  const bytes = new Uint8Array(iv.length + cipher.length);
+  for (let i = 0; i < iv.length; i++) bytes[i] = iv.charCodeAt(i);
+  for (let i = 0; i < cipher.length; i++) bytes[iv.length + i] = cipher.charCodeAt(i);
+  const requestId = generateSecureToken();
+  const ticket = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { uploadTickets.delete(requestId); reject(new Error('Upload could not start. Please retry.')); }, 20000);
+    uploadTickets.set(requestId, { resolve, reject, timer });
+    send({ type: 'prepareUpload', requestId, bytes: bytes.length });
+  });
+  if (!valid()) throw new Error('Connection or room changed. Please retry sending.');
+  const controller = new AbortController();
+  fileTransfers.add(controller);
+  const timeout = setTimeout(() => controller.abort(), 110000);
+  try {
+    const response = await fetch(validateFileUrl(ticket.url), { method: 'PUT', body: bytes,
+      headers: { 'Content-Type': 'application/octet-stream', 'If-None-Match': '*' },
+      credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal });
+    if (!response.ok) throw new Error('File upload failed. Please retry sending.');
+    if (!valid()) throw new Error('Connection or room changed. Please retry sending.');
+    window.ShareliAttachments.remember(payload);
+    currentSocket.send(JSON.stringify({ ...payload, text: '', uploadToken: ticket.token }));
+    return true;
+  } finally { clearTimeout(timeout); fileTransfers.delete(controller); }
+}
+async function receiveRemoteAttachment(payload, expectedSocket, room) {
+  const key = attachmentKey(room, { id: payload.id, updatedAt: payload.updatedAt });
+  const original = messages.find(m => m.id === payload.id && m.updatedAt === payload.updatedAt);
+  if (!original || !attachmentRequests.has(key)) return;
+  const valid = () => socket === expectedSocket && currentRoomId === room && attachmentRequests.has(key) &&
+    messages.includes(original) && original.expiresAt > nowFromServerClock();
+  const controller = new AbortController();
+  fileTransfers.add(controller);
+  const timeout = setTimeout(() => controller.abort(), 55000);
+  try {
+    if (!Number.isSafeInteger(payload.bytes) || payload.bytes < 28 || payload.bytes > 8 * 1024 * 1024) throw new Error('Invalid file size.');
+    const response = await fetch(validateFileUrl(payload.url), { credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal });
+    if (!response.ok) throw new Error('File could not be received. Please retry.');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length !== payload.bytes) throw new Error('Incomplete file. Please retry.');
+    const encrypted = `${await bufferToBase64(bytes.subarray(0, 12))}:${await bufferToBase64(bytes.subarray(12))}`;
+    const text = await decryptText(encrypted);
+    if (!valid()) return;
+    void window.ShareliAttachments.put(room, original, encrypted);
+    const message = { ...original, text, deferred: false };
+    messages[messages.indexOf(original)] = message;
+    renderMessages(); renderPinnedMessage();
+    settleAttachmentTransfer({ type: 'attachmentBody', message });
+  } catch (error) {
+    if (socket === expectedSocket && currentRoomId === room) settleAttachmentTransfer({ type: 'attachmentError', id: payload.id, updatedAt: payload.updatedAt, message: error.message || 'Receiving interrupted. Please retry.' });
+  } finally { clearTimeout(timeout); fileTransfers.delete(controller); }
 }
 function requestAttachment(message, manual = false) {
   const room = currentRoomId;
@@ -1363,8 +1433,15 @@ function reportMessage(message) {
   document.body.append(dialog); dialog.showModal();
 }
 
+// Timings contain durations only, never room IDs, content, URLs or keys.
+const connectionTimings = [];
+window.getShareliConnectionTimings = () => connectionTimings.map(sample => ({ ...sample }));
+let legacySessionBootstrap = false;
 async function connect(options = {}) {
   const generation = ++connectGeneration;
+  const startedAt = performance.now();
+  const timing = { cryptoMs: 0, sessionMs: 0, handshakeMs: 0, syncMs: 0, totalMs: 0 };
+
   const requestedRoom = currentRoomId;
   try {
     if (!options.skipCrypto && (!roomCryptoKey || cryptoRoomId !== requestedRoom)) await setupCryptoKey(requestedRoom, generation);
@@ -1376,6 +1453,7 @@ async function connect(options = {}) {
     showToast(error.message || 'Could not prepare room encryption.');
     return;
   }
+  timing.cryptoMs = Math.round(performance.now() - startedAt);
   updateRoomUi();
 
   if (location.protocol === "file:") {
@@ -1415,8 +1493,10 @@ async function connect(options = {}) {
   queryParams.set("sessionId", sessionId);
   queryParams.set("tabId", clientTabId);
   queryParams.set("protocol", "3");
-  try {
-    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+  queryParams.set("files", "r2-v1");
+  const sessionStartedAt = performance.now();
+  if (legacySessionBootstrap || options.forceSession) try {
+    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(15000) });
     if (response.status !== 204) {
       const mismatch = response.status === 404 || response.status === 405 || response.status === 200;
       throw new Error(mismatch ? 'Server update required. Restart the Node server or redeploy the complete app.' : 'Could not establish a secure session. Retrying shortly.');
@@ -1430,18 +1510,26 @@ async function connect(options = {}) {
   }
   if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
 
+  timing.sessionMs = Math.round(performance.now() - sessionStartedAt);
+  queryParams.set('bootstrap', '1');
+
   // Developer admin: handled via shareli_dev_mode cookie (set by /admin/enter)
   // Cookie is HttpOnly so JS can't read it, but browser sends it automatically
   // with WebSocket upgrade request. Server verifies the HMAC-signed cookie.
   // No client-side code needed — admin mode is fully server-verified via cookies.
 
   const queryString = queryParams.toString() ? `?${queryParams.toString()}` : "";
+  const handshakeStartedAt = performance.now();
+  let openedAt = 0;
+  let historyRequested = false;
+  let timingRecorded = false;
   const curSocket = new WebSocket(`${protocol}://${location.host}/ws${queryString}`);
   curSocket.binaryType = 'arraybuffer';
   socket = curSocket;
   let historyRetryTimer = null;
   function requestHistory() {
     if (socket !== curSocket || requestedRoom !== currentRoomId || curSocket.readyState !== WebSocket.OPEN) return;
+    historyRequested = true;
     send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
   }
   curSocket.addEventListener('close', () => clearTimeout(historyRetryTimer));
@@ -1452,6 +1540,9 @@ async function connect(options = {}) {
 
   curSocket.addEventListener("open", () => {
     if (socket !== curSocket) return;
+    openedAt = performance.now();
+    timing.handshakeMs = Math.round(openedAt - handshakeStartedAt);
+    requestHistory(); // Pipeline sync with the handshake instead of waiting for hello.
     isConnected = true;
     reconnectAttempts = 0;
     lastPongTime = Date.now();
@@ -1473,13 +1564,25 @@ async function connect(options = {}) {
   async function applyServerEvent(event) {
     if (socket !== curSocket || requestedRoom !== currentRoomId) return;
     const payload = typeof event.data === 'string' ? JSON.parse(event.data) : await decodeAttachmentWire(event.data);
+    if (payload.type === 'uploadTicket') {
+      const ticket = uploadTickets.get(payload.requestId);
+      if (ticket) {
+        clearTimeout(ticket.timer); uploadTickets.delete(payload.requestId);
+        if (payload.error) ticket.reject(new Error(payload.error)); else ticket.resolve(payload);
+      }
+      return;
+    }
+    if (payload.type === 'attachmentLocation') {
+      void receiveRemoteAttachment(payload, curSocket, requestedRoom);
+      return;
+    }
     if (payload.type === "pong") {
       serverOffset = (payload.serverTime || Date.now()) - Date.now();
       return;
     }
     const isAtBottom = boardScrollArea ? (boardScrollArea.scrollHeight - boardScrollArea.scrollTop - boardScrollArea.clientHeight < 100) : false;
 
-    if (payload.message) {
+    if (payload.message && typeof payload.message === 'object') {
       const incoming = payload.message;
       if (incoming.attachmentMeta) {
         try { incoming.fileInfo = window.ShareliAttachments.describe(JSON.parse(await decryptText(incoming.attachmentMeta))); } catch {}
@@ -1500,7 +1603,7 @@ async function connect(options = {}) {
     if (payload.drafts) {
       await Promise.all(payload.drafts.map(async d => { d.text = await decryptText(d.text); }));
     }
-    if (payload.message && payload.type !== 'messageAck' && !payload.message.deferred) {
+    if (payload.message && typeof payload.message === 'object' && payload.type !== 'messageAck' && !payload.message.deferred) {
       payload.message.text = await decryptText(payload.message.text);
     }
     if (socket !== curSocket || requestedRoom !== currentRoomId) return;
@@ -1541,6 +1644,7 @@ async function connect(options = {}) {
     }
 
     if (payload.type === "hello") {
+      directFileOrigin = payload.directFiles?.origin || null;
       historySyncPending = payload.protocolVersion >= 2;
       setConnection(payload.protocolVersion >= 2 ? 'Loading chat history…' : 'Connected live', payload.protocolVersion >= 2 ? 'waiting' : 'online');
       clientId = payload.clientId;
@@ -1573,7 +1677,7 @@ async function connect(options = {}) {
         _muteCountdownTimer = null;
         resetSendButtonState();
       }
-      if (payload.protocolVersion >= 2) {
+      if (payload.protocolVersion >= 2 && !historyRequested) {
         requestHistory();
       }
       
@@ -1622,6 +1726,13 @@ async function connect(options = {}) {
     }
 
     if (payload.type === 'syncComplete') {
+      if (!timingRecorded) {
+        timingRecorded = true;
+        timing.syncMs = Math.round(performance.now() - openedAt);
+        timing.totalMs = Math.round(performance.now() - startedAt);
+        connectionTimings.push(timing);
+        if (connectionTimings.length > 20) connectionTimings.shift();
+      }
       historySyncPending = false;
       clearTimeout(historyRetryTimer);
       setConnection('Connected live', 'online');
@@ -1775,6 +1886,13 @@ async function connect(options = {}) {
     resetAttachmentLoading();
     stopHeartbeat();
     failPendingMessagesForSocket(curSocket);
+    // A cached new client can encounter an older backend during a rolling deploy.
+    // Attempt the previous secure session endpoint once, then use normal backoff.
+    if (!openedAt && !legacySessionBootstrap && !options.forceSession && !intentionalDisconnect) {
+      legacySessionBootstrap = true;
+      void connect({ forceSession: true });
+      return;
+    }
     scheduleReconnect();
   });
 
@@ -2889,7 +3007,7 @@ async function retryPendingMessage(messageId) {
       payload.replyTo = msg.replyTo;
     }
 
-    if (retryRoom !== currentRoomId || !messages.includes(msg) || !send(payload)) {
+    if (retryRoom !== currentRoomId || !messages.includes(msg) || !await sendCreate(payload, retryRoom)) {
       msg.isFailed = true;
       msg.isPending = false;
       renderMessages();
@@ -4439,7 +4557,7 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
 
   // 4. Send via WebSocket & register optimistic message BEFORE awaiting buffer drainage
   if (sendRoom !== currentRoomId) throw new Error('Room changed during file preparation. Please select the file again.');
-  if (!send(payload)) {
+  if (!await sendCreate(payload, sendRoom)) {
     uploadProgress.hide();
     return false;
   }
@@ -5618,7 +5736,7 @@ messageForm.addEventListener("submit", async (event) => {
   // Wait for connection if recovering from sleep/background
   const connected = await waitForConnection(6000);
   if (sendRoom !== currentRoomId) throw new Error('Room changed before sending.');
-  if (!connected || !send(payload)) {
+  if (!connected || !await sendCreate(payload, sendRoom)) {
     if (snapshotAttachment) uploadProgress.hide();
     showToast("⚠️ Waiting for the live connection before sharing.");
     resetSendButtonState();
@@ -5893,7 +6011,7 @@ async function startVoiceRecording() {
     };
 
     const connected = await waitForConnection(6000);
-    if (!connected || recordingRoom !== currentRoomId || !send(payload)) {
+    if (!connected || recordingRoom !== currentRoomId || !await sendCreate(payload, recordingRoom).catch(error => { showToast(error.message); return false; })) {
       showToast("Voice note was not sent. Check your room and connection.");
       resetSendButtonState();
       return;

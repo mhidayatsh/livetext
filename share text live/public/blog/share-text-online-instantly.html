@@ -124,7 +124,7 @@
         "name": "Does Shareli keep a permanent copy of my shared text?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "No. Shareli is built on a zero-database, RAM-only architecture. Messages are assigned self-destruct timers (10 seconds, 30 seconds, 2 minutes, 10 minutes, or 6 hours) and are spliced from memory once expired. When server processes restart, all data is permanently erased."
+          "text": "Text and room history are temporary and kept in RAM, with timers up to six hours. Files can use optional private R2 storage with asynchronous cleanup. Recipients can retain copies; restarts reset room history."
         }
       }
     ]
@@ -222,7 +222,7 @@
 
     <h3>2. Securely Sharing Sensitive Text &amp; API Keys</h3>
     <p>
-      Developers frequently need to share <code>.env</code> variables, database connection strings, or staging credentials with colleagues. Sending them via Slack or email is dangerous because those messages remain indefinitely in search logs and backups. With Shareli's self-destruct timers and zero-database RAM architecture, your secret text dissolves the second the timer hits zero.
+      For sensitive text, use a private room and share its link only with intended recipients. Never use the public room for credentials. Timers limit room access but cannot recall copies; use your organization's approved secret-sharing process for production credentials.
     </p>
 
     <h3>3. Code Snippet Sharing with Syntax Highlighting</h3>
@@ -308,7 +308,7 @@
       </div>
       <div class="faq-item">
         <div class="faq-question">Does Shareli keep a permanent copy of my shared text?</div>
-        <p class="faq-answer">No. Shareli is built on a zero-database, RAM-only architecture. Messages are assigned self-destruct timers (10 seconds, 30 seconds, 2 minutes, 10 minutes, or 6 hours) and are spliced from memory once expired. When server processes restart, all data is permanently erased.</p>
+        <p class="faq-answer">Text and room history are temporary and kept in RAM, with timers up to six hours. Files can use optional private R2 storage with asynchronous cleanup. Recipients can retain copies; restarts reset room history.</p>
       </div>
     </section>
 

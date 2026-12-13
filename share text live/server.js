@@ -5,6 +5,9 @@ const crypto = require("crypto");
 const zlib = require("zlib");
 const { packAttachment, unpackAttachment } = require("./lib/attachment-wire");
 const { createAdminAuth } = require("./lib/admin-auth");
+const { createR2Store } = require("./lib/r2-store");
+const r2Store = createR2Store();
+const REMOTE_ATTACHMENT = Symbol("verifiedR2Attachment");
 const { createAdminAudit } = require("./lib/admin-audit");
 
 const SECURITY_HEADERS = {
@@ -16,9 +19,11 @@ const SECURITY_HEADERS = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' wss: ws: data: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com; media-src 'self' data: blob:; form-action 'self';"
 };
 
+if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Content-Security-Policy'].replace("connect-src 'self'", `connect-src 'self' ${r2Store.origin}`);
+
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "75";
+const BUILD_ID = "76";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
 const DEFAULT_EXPIRES_IN_MS = 2 * 60 * 1000;
@@ -118,6 +123,17 @@ function signedSessionId(req) {
   if (!/^[a-f0-9]{32}$/.test(id || '') || !/^\d{13}$/.test(expires || '') || Number(expires) <= Date.now()) return null;
   const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`${id}.${expires}`).digest('hex');
   return safeCompare(signature, expected) ? `signed-${id}` : null;
+}
+// Anonymous identity only: private-room authorization is checked separately.
+function issueSession(req) {
+  if (!consumeIngress(`sessionIssue:${getRequestIp(req)}`, 1, 60)) return null;
+  const id = crypto.randomBytes(16).toString('hex');
+  const value = `${id}.${Date.now() + 30 * 86400000}`;
+  const signature = crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('hex');
+  return {
+    id: `signed-${id}`,
+    cookie: `shareli_session=${value}.${signature}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`
+  };
 }
 function recordAdminAction(action, room, outcome, actor = 'owner') {
   adminAudit.record({ at: new Date().toISOString(), actor, action, room: String(room || '').slice(0, 128), outcome });
@@ -403,10 +419,62 @@ function messageForRecipient(message, client) {
   if (client.protocolVersion >= 3 && result.isFile) {
     result.deferred = true;
     const encrypted = /^[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]+={0,2}$/.test(result.text || '');
-    result.transferBytes = encrypted ? 12 + Buffer.byteLength(result.text.split(':')[1], 'base64') : Buffer.byteLength(result.text || '');
+    result.transferBytes = message.object ? message.object.bytes : encrypted ? 12 + Buffer.byteLength(result.text.split(':')[1], 'base64') : Buffer.byteLength(result.text || '');
     delete result.text;
   }
   return result;
+}
+
+// Legacy browsers still receive complete encrypted payloads through the old wire format.
+function sendStoredMessage(client, type, message, extra = {}) {
+  if (!message.object || client.protocolVersion >= 3) {
+    sendJson(client.socket, { type, message: messageForRecipient(message, client), ...extra });
+    return Promise.resolve();
+  }
+  if (!allowAction(client, 'legacyFileReads', 20, 60000) || !consumeIngress(`download:${client.id}`, message.object.bytes, 64 * 1024 * 1024)) {
+    sendJson(client.socket, { type: 'error', message: 'File receiving paused briefly to protect your download allowance. Reconnect to retry.' });
+    return Promise.resolve();
+  }
+  client.fileDelivery = (client.fileDelivery || Promise.resolve()).then(async () => {
+    const stillActive = () => !client.socket.destroyed && rooms.get(client.roomId)?.messages.includes(message) && message.expiresAt > Date.now();
+    if (!stillActive()) return;
+    try {
+      const text = await r2Store.read(message.object, message.expiresAt);
+      if (stillActive()) sendJson(client.socket, { type, message: { ...formatMessageForClient(message), text }, ...extra });
+    } catch { if (stillActive()) sendJson(client.socket, { type: 'error', message: 'File could not be received. Reconnect to retry.' }); }
+  });
+  return client.fileDelivery;
+}
+
+// Remote uploads are authenticated through the existing room socket. Tokens are
+// owned by one signed identity + room, and only this function can attach a record.
+async function handleRemoteUpload(client, action) {
+  const reply = body => sendJson(client.socket, { type: 'uploadTicket', requestId: action.requestId, ...body });
+  const room = rooms.get(client.roomId);
+  const valid = () => !client.socket.destroyed && clients.get(client.connectionId) === client && rooms.get(client.roomId) === room && client.isAuthenticated !== false;
+  if (!r2Store || !room || !valid() || client.protocolVersion < 3) { reply({ error: 'File storage unavailable. Reconnect to retry.' }); return; }
+  if (client.mutedUntil > Date.now()) { reply({ error: 'You are muted. Wait before sending files.' }); return; }
+  try {
+    if (action.type === 'prepareUpload') {
+      if (typeof action.requestId !== 'string' || action.requestId.length > 64) return;
+      if (!allowAction(client, 'uploadTickets', 15, 30000) || !consumeIngress(`uploads:${client.id}`, Number.isSafeInteger(action.bytes) && action.bytes > 0 ? action.bytes : 0, 64 * 1024 * 1024)) throw new Error('Upload limit reached. Please wait a moment.');
+      const ticket = await r2Store.prepare(client.id, client.roomId, action.bytes);
+      if (valid()) reply(ticket);
+      return;
+    }
+    if (!allowAction(client, 'uploadCommits', 20, 30000)) throw new Error('Upload limit reached. Please wait a moment.');
+    const id = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
+    if (!id) throw new Error('Upload message ID required.');
+    if (room.processedCreates.has(`${client.id}:${id}`)) {
+      handleClientAction(client, { ...action, text: 'remote', isFile: true }); return;
+    }
+    const record = await r2Store.verify(action.uploadToken, client.id, client.roomId);
+    if (!valid()) return;
+    handleClientAction(client, { ...action, type: 'create', isFile: true, text: 'remote', [REMOTE_ATTACHMENT]: record });
+  } catch (error) {
+    if (action.type === 'prepareUpload') reply({ error: error.message });
+    else sendJson(client.socket, { type: 'error', clientMsgId: action.clientMsgId, message: error.message });
+  }
 }
 
 function acknowledgeMessage(client, message, clientMsgId) {
@@ -420,6 +488,8 @@ function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
   for (const recipient of clientsInRoom(room.id)) {
     if (recipient === sender && recipient.protocolVersion >= 2 && clientMsgId) {
       acknowledgeMessage(recipient, message, clientMsgId);
+    } else if (message.object && recipient.protocolVersion < 3) {
+      void sendStoredMessage(recipient, 'newMessage', message, { clientMsgId });
     } else {
       const mode = recipient.protocolVersion >= 3 ? 3 : 1;
       if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'newMessage', message: messageForRecipient(message, recipient), clientMsgId }));
@@ -428,22 +498,23 @@ function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
   }
 }
 
-function syncRoom(client, known = []) {
+async function syncRoom(client, known = []) {
   const room = rooms.get(client.roomId);
   if (!room) return;
   removeExpiredMessages(room);
   const versions = new Map(known.slice(0, 5000).filter(m => m && typeof m.id === 'string').map(m => [m.id, m.updatedAt]));
-  const active = activeMessages(room);
+  const active = room.messages.filter(m => !m.expiresAt || m.expiresAt > Date.now());
   for (const message of active) {
     if (versions.get(message.id) === message.updatedAt) { traffic.resumedMessages++; continue; }
-    sendJson(client.socket, { type: 'history', message: messageForRecipient(message, client) });
+    await sendStoredMessage(client, 'history', message);
   }
-  sendJson(client.socket, { type: 'syncComplete', ids: active.map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
+  sendJson(client.socket, { type: 'syncComplete', ids: activeMessages(room).map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
 }
 
 function broadcastUpdateMessage(room, message) {
   const frames = new Map();
   for (const client of clientsInRoom(room.id)) {
+    if (message.object && client.protocolVersion < 3) { void sendStoredMessage(client, 'updateMessage', message); continue; }
     const mode = client.protocolVersion >= 3 ? 3 : 1;
     if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'updateMessage', message: messageForRecipient(message, client) }));
     writeJsonFrame(client.socket, frames.get(mode), 'updateMessage');
@@ -699,7 +770,7 @@ function isMessagePinned(room, messageId) {
 // Memory Safety Helpers: Calculate accurate RAM footprint of message payload
 function calculateMessageBytes(msg) {
   if (!msg) return 0;
-  const textBytes = msg.text ? Buffer.byteLength(String(msg.text), 'utf8') : 0;
+  const textBytes = msg.object ? msg.object.bytes : msg.text ? Buffer.byteLength(String(msg.text), 'utf8') : 0;
   // Account for metadata overhead (UUID, author details, timestamps, seenBy Set)
   return textBytes + Buffer.byteLength(msg.attachmentMeta || '') + 400;
 }
@@ -796,8 +867,28 @@ function handleClientAction(client, action) {
     const message = currentRoom.messages.find(m => m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000));
     const reject = (message, retryAfterMs) => sendJson(client.socket, { type: 'attachmentError', id: action.id, updatedAt: action.updatedAt, message, ...(retryAfterMs ? { retryAfterMs } : {}) });
     if (!message) { reject('This attachment expired, changed or was removed.'); return; }
-    if (!allowAction(client, 'attachmentReads', 20, 60000) || !consumeIngress(`download:${client.id}`, Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
+    if (!allowAction(client, 'attachmentReads', 20, 60000) || !consumeIngress(`download:${client.id}`, message.object?.bytes || Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
       reject('Receiving will resume after the download cooldown.', 61000); return;
+    }
+    if (message.object) {
+      void (async () => {
+        try {
+          const active = () => !client.socket.destroyed && currentRoom.messages.includes(message) && message.expiresAt > Date.now();
+          if (client.directFiles) {
+            const location = await r2Store.download(message.object, message.expiresAt);
+            if (active()) sendJson(client.socket, { type: 'attachmentLocation', id: message.id, updatedAt: message.updatedAt, ...location });
+          } else {
+            const text = await r2Store.read(message.object, message.expiresAt);
+            if (active()) {
+              const payload = { type: 'attachmentBody', message: { ...formatMessageForClient(message), text } };
+              const binary = packAttachment(payload);
+              if (binary) writeJsonFrame(client.socket, encodeDataFrame(binary, 2), 'attachmentBody');
+              else sendJson(client.socket, payload);
+            }
+          }
+        } catch { reject('File could not be received. Please retry.'); }
+      })();
+      return;
     }
     const payload = { type: 'attachmentBody', message: formatMessageForClient(message) };
     const binary = client.protocolVersion >= 3 ? packAttachment(payload) : null;
@@ -863,7 +954,7 @@ function handleClientAction(client, action) {
     const previous = currentRoom.processedCreates.get(`${client.id}:${reqClientMsgId}`);
     if (previous) {
       const message = currentRoom.messages.find(m => m.id === previous.id);
-      if (message) sendJson(client.socket, { type: 'newMessage', message: messageForRecipient(message, client), clientMsgId: reqClientMsgId });
+      if (message) void sendStoredMessage(client, 'newMessage', message, { clientMsgId: reqClientMsgId });
       else sendJson(client.socket, { type: 'error', clientMsgId: reqClientMsgId, message: 'This message was already accepted and has since been removed.' });
       return;
     }
@@ -999,6 +1090,7 @@ function handleClientAction(client, action) {
     const message = {
       id: crypto.randomUUID(),
       clientMsgId,
+      object: action[REMOTE_ATTACHMENT] || null,
       attachmentMeta: typeof action.attachmentMeta === 'string' && action.attachmentMeta.length <= 6144 ? action.attachmentMeta : null,
       text,
       isFile,
@@ -1027,6 +1119,7 @@ function handleClientAction(client, action) {
       return;
     }
 
+    if (message.object) r2Store.commit(message.object, message.expiresAt);
     room.messages.push(message);
     if (clientMsgId) {
       room.processedCreates.set(`${client.id}:${clientMsgId}`, { id: message.id, at: Date.now() });
@@ -1074,6 +1167,7 @@ function handleClientAction(client, action) {
       }
     }
 
+    message.object = null;
     message.text = text;
     message.updatedAt = Math.max(Date.now(), (message.updatedAt || message.createdAt) + 1);
     message.editorId = client.id;
@@ -1307,10 +1401,9 @@ function serveFile(req, res) {
     if (!sameOrigin || req.headers['sec-fetch-site'] === 'cross-site') { res.writeHead(403, SECURITY_HEADERS); res.end(); return; }
     const headers = { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' };
     if (!signedSessionId(req)) {
-      if (!consumeIngress(`sessionIssue:${getRequestIp(req)}`, 1, 60)) { res.writeHead(429, headers); res.end(); return; }
-      const value = `${crypto.randomBytes(16).toString('hex')}.${Date.now() + 30 * 86400000}`;
-      const signature = crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('hex');
-      headers['Set-Cookie'] = `shareli_session=${value}.${signature}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`;
+      const issued = issueSession(req);
+      if (!issued) { res.writeHead(429, headers); res.end(); return; }
+      headers['Set-Cookie'] = issued.cookie;
     }
     res.writeHead(204, headers); res.end(); return;
   }
@@ -1321,7 +1414,7 @@ function serveFile(req, res) {
       res.writeHead(403, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' }); res.end('Forbidden'); return;
     }
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ buildId: BUILD_ID, uptimeSeconds: process.uptime(), connections: clients.size, rooms: rooms.size, memory: process.memoryUsage(), traffic, adminActions, auditPersistence: adminAudit.status() }));
+    res.end(JSON.stringify({ buildId: BUILD_ID, uptimeSeconds: process.uptime(), connections: clients.size, rooms: rooms.size, memory: process.memoryUsage(), traffic, adminActions, auditPersistence: adminAudit.status(), fileStorage: { mode: r2Store ? 'r2' : 'memory', ...(r2Store ? r2Store.stats : {}) } }));
     return;
   }
 
@@ -1822,7 +1915,7 @@ function serveFile(req, res) {
     .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
     .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
   </style>
-  <link rel="stylesheet" href="/admin.css?v=75">
+  <link rel="stylesheet" href="/admin.css?v=76">
 </head>
 <body>
   <!-- Header Bar -->
@@ -1848,7 +1941,7 @@ function serveFile(req, res) {
     <div class="account-label">Signed in as ${escHtml(isAuthenticated.name)}<span>${escHtml(isAuthenticated.role)} access · Build ${BUILD_ID}</span></div>
   </section>
   <section class="deployment-strip" aria-label="Deployment status">
-    <div><strong>Backend v${BUILD_ID}</strong><span>Protocol 3 · /ws</span></div>
+    <div><strong>Backend v${BUILD_ID}</strong><span>Protocol 3 · /ws · ${r2Store ? 'R2 files' : 'Memory files'}</span></div>
     <div><strong>${moderationReports.filter(r => r.status === 'open').length} open reports</strong><span>Metadata only · review required</span></div>
     <div><strong>${adminAudit.status().error ? 'Audit needs attention' : adminAudit.status().configured ? 'Audit file configured' : 'Audit in memory'}</strong><span>${adminAudit.status().configured ? 'Check persistent disk retention' : 'History resets on restart'}</span></div>
     <a class="btn-nav" href="/api/status" target="_blank" rel="noopener">Check backend status ↗</a>
@@ -2059,7 +2152,7 @@ function serveFile(req, res) {
     </div>
   </footer>
 
-  <script src="/admin.js?v=75" defer></script>
+  <script src="/admin.js?v=76" defer></script>
 </body>
 </html>`;
 
@@ -2238,7 +2331,17 @@ server.on("upgrade", (req, socket) => {
   }
 
   const protocolVersion = requestUrl.searchParams.get('protocol') === '3' ? 3 : requestUrl.searchParams.get('protocol') === '2' ? 2 : 1;
-  const verifiedIdentity = signedSessionId(req);
+  let verifiedIdentity = signedSessionId(req);
+  let sessionCookie = null;
+  // RFC 6455 permits Set-Cookie in the opening handshake. Opt-in keeps older
+  // protocol-3 clients compatible, without a separate HTTP bootstrap round trip.
+  if (protocolVersion >= 3 && !verifiedIdentity && requestUrl.searchParams.get('bootstrap') === '1') {
+    if (req.headers['sec-fetch-site'] === 'cross-site') { socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
+    const issued = issueSession(req);
+    if (!issued) { socket.end('HTTP/1.1 429 Too Many Requests\r\n\r\n'); return; }
+    verifiedIdentity = issued.id;
+    sessionCookie = issued.cookie;
+  }
   if (protocolVersion >= 3 && !verifiedIdentity) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
 
   const acceptKey = crypto
@@ -2252,6 +2355,7 @@ server.on("upgrade", (req, socket) => {
       "Upgrade: websocket",
       "Connection: Upgrade",
       `Sec-WebSocket-Accept: ${acceptKey}`,
+      ...(sessionCookie ? [`Set-Cookie: ${sessionCookie}`] : []),
       "",
       ""
     ].join("\r\n")
@@ -2373,6 +2477,7 @@ server.on("upgrade", (req, socket) => {
     type: "hello",
     protocolVersion: client.protocolVersion,
     buildId: BUILD_ID,
+    directFiles: r2Store ? { origin: r2Store.origin } : null,
     mutedUntil: client.mutedUntil,
     clientId: id,
     roomId: room.id,
@@ -2386,13 +2491,9 @@ server.on("upgrade", (req, socket) => {
     hasAdmin: !!room.adminToken
   });
 
-  const historyMsgs = client.protocolVersion >= 2 ? [] : activeMessages(room);
-  historyMsgs.forEach(msg => {
-    sendJson(socket, {
-      type: "history",
-      message: msg
-    });
-  });
+  client.directFiles = requestUrl.searchParams.get('files') === 'r2-v1';
+  const historyMsgs = client.protocolVersion >= 2 ? [] : room.messages.filter(m => !m.expiresAt || m.expiresAt > Date.now());
+  historyMsgs.forEach(msg => { void sendStoredMessage(client, 'history', msg); });
   room.lastActiveAt = Date.now();
   broadcastPresence(room.id);
 
@@ -2473,7 +2574,8 @@ server.on("upgrade", (req, socket) => {
             client.messageBufferBytes = 0;
             try {
               const data = (client.protocolVersion >= 3 && unpackAttachment(fullMessage)) || JSON.parse(fullMessage.toString("utf8"));
-              handleClientAction(client, data);
+              if (data?.type === 'prepareUpload' || (data?.type === 'create' && data.uploadToken)) void handleRemoteUpload(client, data);
+              else handleClientAction(client, data);
             } catch {
               // Invalid JSON, drop it
             }
@@ -2497,8 +2599,14 @@ server.on("upgrade", (req, socket) => {
   });
 });
 
+let lastR2Sweep = 0;
 const cleanupInterval = setInterval(() => {
   const now = Date.now();
+  if (r2Store && now - lastR2Sweep >= 5000) {
+    lastR2Sweep = now;
+    const liveKeys = new Set([...rooms.values()].flatMap(room => room.messages.filter(m => m.object && m.expiresAt > now).map(m => m.object.key)));
+    void r2Store.sweep(liveKeys);
+  }
   for (const [key, state] of abuseStates) {
     if (now - state.lastActiveAt > ABUSE_TTL_MS && state.mutedUntil <= now) abuseStates.delete(key);
   }

@@ -124,7 +124,7 @@
         "name": "What happens to my files after I share them?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Shareli does not store files permanently on disk or in a database. Files live only in volatile server RAM and automatically expire based on your chosen timer (10s, 30s, 2m, 10m, or up to 6 hours), ensuring zero leftover trace."
+          "text": "Files use temporary RAM or optional private R2 storage. Your timer limits access, while physical cleanup is asynchronous. Recipients can retain copies; see the privacy policy."
         }
       }
     ]
@@ -216,9 +216,9 @@
       In private rooms, every file you upload is encrypted right inside your browser using the native <strong>WebCrypto API</strong> before it is sent over the network. The encryption key is appended as a URL hash fragment (<code>#key=...</code>). By internet protocol standards (RFC 3986), URL hashes are strictly client-side and are never transmitted to web servers or proxies.
     </p>
 
-    <h3>2. Zero Disk Storage &amp; RAM-Only Architecture</h3>
+    <h3>2. Temporary Storage and Timed Access</h3>
     <p>
-      Unlike traditional file hosting services that write your files to hard drives, Shareli holds active room data purely in server RAM. There is no SQL database or persistent object bucket.
+      Active room history lives in server RAM. Deployments can use private R2 storage for encrypted file bodies, with asynchronous deletion and lifecycle cleanup.
     </p>
 
     <h3>3. Self-Destruct Timers</h3>
@@ -231,7 +231,7 @@
       <li><strong>Keep (Up to 6 hours):</strong> Keeps files accessible for the duration of a meeting or working block.</li>
     </ul>
     <p>
-      Once the timer reaches zero, the file is permanently purged from RAM memory. There are no backups, no recovery logs, and no traces left behind.
+      When the timer reaches zero, Shareli stops granting access. Physical cleanup can occur later; downloaded files, browser copies and screenshots cannot be recalled.
     </p>
 
     <h2>Feature Comparison: File Sharing Tools</h2>
@@ -307,7 +307,7 @@
       </div>
       <div class="faq-item">
         <div class="faq-question">What happens to my files after I share them?</div>
-        <p class="faq-answer">Shareli does not store files permanently on disk or in a database. Files live only in volatile server RAM and automatically expire based on your chosen timer (10s, 30s, 2m, 10m, or up to 6 hours), ensuring zero leftover trace.</p>
+        <p class="faq-answer">Files use temporary RAM or optional private R2 storage. Your timer limits access, while physical cleanup is asynchronous. Recipients can retain copies; see the privacy policy.</p>
       </div>
     </section>
 

@@ -1,0 +1,26 @@
+# Review the paid compute price before importing. This does not deploy itself.
+# If the remote repo nests this app, set rootDir to that directory first.
+services:
+  - type: web
+    name: shareli-singapore
+    runtime: node
+    region: singapore
+    plan: starter
+    numInstances: 1
+    autoDeployTrigger: off
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: SESSION_SECRET
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false
+      - key: ATTACHMENT_STORAGE
+        value: memory

@@ -1,0 +1,101 @@
+const crypto = require('node:crypto');
+const { AwsClient } = require('aws4fetch');
+const MAX_BYTES = 8 * 1024 * 1024; // Includes the encrypted JSON/data-URL envelope of a 5 MiB file.
+const TICKET_MS = 120000;
+
+function createR2Store(env = process.env, options = {}) {
+  if (env.ATTACHMENT_STORAGE !== 'r2') return null;
+  const required = ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'];
+  if (required.some(key => !env[key])) throw new Error('R2 mode requires all R2 configuration variables.');
+  if (!/^[a-f0-9]{32}$/.test(env.R2_ACCOUNT_ID) || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(env.R2_BUCKET)) throw new Error('Invalid R2 account or bucket.');
+  const origin = `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+  const signer = new AwsClient({ accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY, service: 's3', region: 'auto' });
+  const fetcher = options.fetch || fetch;
+  const now = options.now || Date.now;
+  const records = new Map();
+  const stats = { uploadedBytes: 0, issuedDownloadBytes: 0, deleted: 0, cleanupErrors: 0 };
+  let sweeping = false;
+  async function presign(method, key, seconds, headers = {}) {
+    const url = new URL(`/${env.R2_BUCKET}/${key}`, origin);
+    url.searchParams.set('X-Amz-Expires', String(seconds));
+    const request = await signer.sign(url, { method, headers, aws: { signQuery: true, allHeaders: true } });
+    return request.url;
+  }
+  async function request(method, key) {
+    const url = await presign(method, key, 60);
+    return fetcher(url, { method, redirect: 'error', signal: AbortSignal.timeout(15000) });
+  }
+  function owned(token, owner, room) {
+    const record = records.get(token);
+    if (!record || record.owner !== owner || record.room !== room || record.expiresAt <= now()) throw new Error('Upload expired. Please retry sending.');
+    return record;
+  }
+  return {
+    origin,
+    stats,
+    async prepare(owner, room, bytes) {
+      if (!Number.isSafeInteger(bytes) || bytes < 28 || bytes > MAX_BYTES) throw new Error('Encrypted file exceeds the upload limit.');
+      const entries = [...records.values()];
+      if (entries.length >= 1000 || entries.reduce((sum, r) => sum + r.bytes, 0) + bytes > 512 * 1024 * 1024 ||
+          entries.filter(r => r.owner === owner && !r.committed).length >= 4) throw new Error('Upload capacity reached. Please retry shortly.');
+      const token = crypto.randomUUID();
+      const key = `shareli/${crypto.randomUUID()}`; // Never a filename, room ID or user-supplied path.
+      const record = { token, key, owner, room, bytes, expiresAt: now() + TICKET_MS, uploadUntil: now() + TICKET_MS, committed: false };
+      records.set(token, record);
+      try {
+        const headers = { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes), 'If-None-Match': '*' };
+        const url = await presign('PUT', key, TICKET_MS / 1000, headers);
+        // Browsers set Content-Length from the byte array; scripts cannot set it.
+        return { token, url, headers: { 'Content-Type': headers['Content-Type'], 'If-None-Match': '*' } };
+      } catch (error) { records.delete(token); throw error; }
+    },
+    async verify(token, owner, room) {
+      const record = owned(token, owner, room);
+      if (record.committed || record.verifying) throw new Error('This upload is already being processed.');
+      record.verifying = true;
+      try {
+        const response = await request('HEAD', record.key);
+        if (!response.ok || Number(response.headers.get('content-length')) !== record.bytes) throw new Error('Upload could not be verified. Please retry.');
+        owned(token, owner, room); // Recheck after the network wait.
+        return record;
+      } finally { record.verifying = false; }
+    },
+    commit(record, expiresAt) {
+      if (record.committed) throw new Error('Upload already used.');
+      record.committed = true;
+      record.expiresAt = expiresAt;
+      stats.uploadedBytes += record.bytes;
+    },
+    async download(record, expiresAt) {
+      const seconds = Math.min(30, Math.floor((expiresAt - now()) / 1000));
+      if (seconds < 1) throw new Error('This file expired.');
+      const url = await presign('GET', record.key, seconds);
+      stats.issuedDownloadBytes += record.bytes;
+      return { url, bytes: record.bytes };
+    },
+    async read(record, expiresAt) {
+      const { url } = await this.download(record, expiresAt);
+      const response = await fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(30000) });
+      if (!response.ok || Number(response.headers.get('content-length')) !== record.bytes) throw new Error('File unavailable.');
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.length !== record.bytes || bytes.length > MAX_BYTES) throw new Error('Invalid encrypted file size.');
+      return `${bytes.subarray(0, 12).toString('base64')}:${bytes.subarray(12).toString('base64')}`;
+    },
+    async sweep(liveKeys) {
+      if (sweeping) return;
+      sweeping = true;
+      try {
+        // Keep a tombstone until the PUT URL expires so it cannot recreate a deleted object.
+        const candidates = [...records.values()].filter(r => !r.verifying && r.uploadUntil < now() && (!liveKeys.has(r.key) || r.expiresAt <= now())).slice(0, 20);
+        for (const record of candidates) {
+          try {
+            const response = await request('DELETE', record.key);
+            if (!response.ok && response.status !== 404) throw new Error('Delete failed');
+            records.delete(record.token); stats.deleted++;
+          } catch { stats.cleanupErrors++; }
+        }
+      } finally { sweeping = false; }
+    }
+  };
+}
+module.exports = { createR2Store, MAX_BYTES };

@@ -98,7 +98,7 @@
         "name": "What makes Shareli different from other text and file sharing tools?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Shareli combines three essential qualities: zero registration (no account or login required), true client-side end-to-end encryption (AES-GCM 256-bit), and real-time live synchronization with auto-destructing timers stored only in server RAM."
+          "text": "Shareli combines three essential qualities: zero registration (no account or login required), true client-side end-to-end encryption (AES-GCM 256-bit), and real-time synchronization with timed access and temporary room history."
         }
       },
       {
@@ -153,7 +153,7 @@
     <ul>
       <li><strong>No Account Required:</strong> You never have to sign up, sign in, or provide personal details.</li>
       <li><strong>Client-Side Encryption:</strong> Your data is encrypted in your device's browser before transmission.</li>
-      <li><strong>RAM-Only Storage:</strong> There is no SQL database, MongoDB, or permanent disk storage. When messages expire or processes restart, data is permanently destroyed.</li>
+      <li><strong>Temporary storage:</strong> Room history lives in RAM; optional private R2 storage holds encrypted file bodies. Timers limit access, cleanup is asynchronous, and recipients can retain copies.</li>
     </ul>
 
     <h2>Detailed Feature Breakdown</h2>
@@ -261,7 +261,7 @@
       <h2>Frequently Asked Questions</h2>
       <div class="faq-item">
         <div class="faq-question">What makes Shareli different from other text and file sharing tools?</div>
-        <p class="faq-answer">Shareli combines three essential qualities: zero registration (no account or login required), true client-side end-to-end encryption (AES-GCM 256-bit), and real-time live synchronization with auto-destructing timers stored only in server RAM.</p>
+        <p class="faq-answer">Shareli combines three essential qualities: zero registration (no account or login required), true client-side end-to-end encryption (AES-GCM 256-bit), and real-time synchronization with timed access and temporary room history.</p>
       </div>
       <div class="faq-item">
         <div class="faq-question">Can I use Shareli on my smartphone?</div>

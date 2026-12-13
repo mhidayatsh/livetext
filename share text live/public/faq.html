@@ -52,9 +52,9 @@
         { "@type": "Question", "name": "How long does shared content remain available?", "acceptedAnswer": { "@type": "Answer", "text": "Content on Shareli is temporary. You can choose a self-destruct timer from 10 seconds to 6 hours, after which it is permanently deleted." } },
         { "@type": "Question", "name": "What is a Private Room?", "acceptedAnswer": { "@type": "Answer", "text": "A Private Room is a unique, encrypted space only accessible to those with your specific room link or QR code." } },
         { "@type": "Question", "name": "Can I use Shareli on my phone?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Shareli is fully responsive and works on all modern mobile browsers. It can also be added to your home screen as a Progressive Web App (PWA)." } },
-        { "@type": "Question", "name": "Does Shareli store any of my data?", "acceptedAnswer": { "@type": "Answer", "text": "No. Shareli uses a strict zero-retention policy. Messages are stored temporarily in server RAM only while their timer is active." } },
+        { "@type": "Question", "name": "Does Shareli store any of my data?", "acceptedAnswer": { "@type": "Answer", "text": "Room history is temporary and kept in RAM. Encrypted files may use private R2 storage with asynchronous cleanup. Recipients can retain copies; see the privacy policy." } },
         { "@type": "Question", "name": "Is Shareli free to use?", "acceptedAnswer": { "@type": "Answer", "text": "Yes, Shareli is completely free with no paid plans, premium features, or advertisements." } },
-        { "@type": "Question", "name": "What is the maximum file size I can share?", "acceptedAnswer": { "@type": "Answer", "text": "The current limit is 5MB per file. This ensures the server remains fast and stable, as everything is stored in RAM rather than a database." } },
+        { "@type": "Question", "name": "What is the maximum file size I can share?", "acceptedAnswer": { "@type": "Answer", "text": "The current limit is 5MB per file to bound transfer and processing costs." } },
         { "@type": "Question", "name": "What is the difference between the Public Room and a Private Room?", "acceptedAnswer": { "@type": "Answer", "text": "The Public Room is an open space where anyone can see messages. Private Rooms use a unique encryption key so only people with the link can read messages." } },
         { "@type": "Question", "name": "Can the server owner or anyone at Shareli read my messages?", "acceptedAnswer": { "@type": "Answer", "text": "No. In Private Rooms, all encryption happens in your browser. The server only relays encrypted ciphertext and never sees your key." } },
         { "@type": "Question", "name": "What happens if I lose the room link?", "acceptedAnswer": { "@type": "Answer", "text": "If you lose a Private Room link, the encryption key is lost forever and the room becomes inaccessible. There is no password recovery or server-side backup." } },
@@ -132,7 +132,7 @@
 
       <div class="faq-item">
         <h2>Does Shareli store any of my data?</h2>
-        <p>No. Shareli is designed with a strict zero-retention policy. Messages are stored temporarily in server memory (RAM) only for as long as their timer is active. There is no database, no logs, and no analytics tracking your usage. When the server restarts, all data in RAM is wiped permanently.</p>
+        <p>Room history is temporary and kept in server RAM. Encrypted files may use private R2 storage with asynchronous cleanup. Connection metadata and abuse reports have separate retention, and recipients can keep copies. See the <a href="/privacy.html">privacy policy</a> for details.</p>
       </div>
 
       <div class="faq-item">
@@ -142,7 +142,7 @@
 
       <div class="faq-item">
         <h2>What is the maximum file size I can share?</h2>
-        <p>The current limit is 5MB per file. This is an intentional architectural decision — Shareli stores everything in server RAM (not a database), so allowing very large files would risk crashing the server. For files up to 5MB, Shareli is significantly faster and more private than email or cloud storage alternatives. You can send multiple files at once (up to 15+) using the multi-file upload feature.</p>
+        <p>The current limit is 5MB per file to bound transfer, browser processing and storage costs. You can select multiple files in one upload action; each file is checked against the limit.</p>
       </div>
 
       <div class="faq-item">
@@ -152,7 +152,7 @@
 
       <div class="faq-item">
         <h2>Can the server owner or anyone at Shareli read my messages?</h2>
-        <p>No. In Private Rooms, all encryption and decryption happens entirely in your browser using the WebCrypto API. The encryption key is embedded in the URL hash fragment (<code>#key=...</code>), which per HTTP standard RFC 3986 is never transmitted to the server. The server only receives, stores (temporarily in RAM), and relays encrypted ciphertext. Even with full server access, the messages appear as random encrypted data.</p>
+        <p>No. In Private Rooms, all encryption and decryption happens entirely in your browser using the WebCrypto API. The encryption key is embedded in the URL hash fragment (<code>#key=...</code>), which per HTTP standard RFC 3986 is never transmitted to the server. The server only receives, stores temporarily, and relays encrypted ciphertext. Even with full server access, the messages appear as random encrypted data.</p>
       </div>
 
       <div class="faq-item">

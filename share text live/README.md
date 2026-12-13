@@ -1,11 +1,11 @@
 # 🚀 Shareli
 
-> **Ephemeral text, voice notes, and file sharing with encrypted private rooms, RAM-only message storage, and no sign-up.**
+> **Ephemeral text, voice notes, and file sharing with encrypted private rooms, temporary room history, and no sign-up.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Node.js](https://img.shields.io/badge/Node.js-18%2B-green.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-22%2B-green.svg)](https://nodejs.org/)
 [![Encryption](https://img.shields.io/badge/Encryption-AES--GCM%20256--bit-blue.svg)](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API)
-[![Storage](https://img.shields.io/badge/Database-None%20(RAM--only)-red.svg)](#security--cryptographic-architecture)
+[![Storage](https://img.shields.io/badge/Storage-RAM%20%2B%20optional%20R2-red.svg)](#security--cryptographic-architecture)
 
 ---
 
@@ -52,9 +52,9 @@ When password protection is enabled, the encryption key is derived client-side u
 - **Iterations:** 200,000 rounds
 - **Salt:** Cryptographically bound to the unique room ID
 
-### 4. Zero Database / RAM-Only Storage
+### 4. Temporary room state and optional encrypted file storage
 - All room state and active connections live purely in the Node.js process memory (RAM).
-- There is no SQL database, MongoDB, Redis, or disk storage for messages.
+- Text and room history remain in RAM. Optional private R2 storage holds encrypted file bodies, with timer-based access and asynchronous cleanup; recipients can keep copies. See [deployment and retention details](deploy/README.md).
 - When message timers expire or the server restarts, server-held messages are removed. Recipients may retain downloads or screenshots, and unsent browser drafts have a separate lifetime.
 
 ---
@@ -80,10 +80,10 @@ You can inspect a private-room transfer yourself. This is a useful check, not a 
 
 ## 🛠️ Local Development & Setup
 
-Shareli is built with zero external runtime dependencies on the backend (pure native Node.js HTTP/WebSocket).
+Shareli uses native Node.js HTTP/WebSocket handling and the small `aws4fetch` dependency for optional R2 request signing.
 
 ### Prerequisites
-- Use a supported Node.js LTS release in production; v68 was tested locally on Node.js 24.11.1. The declared compatibility floor is Node.js 18, which is no longer supported upstream.
+- Use Node.js 22 or newer. Install reproducibly with `npm ci`.
 
 ### Installation & Run
 
@@ -163,3 +163,7 @@ Configure secrets through the hosting provider's environment settings, never in 
 Without `ADMIN_USERS`, the existing `ADMIN_SECRET` owner login continues to work. Named users sign in at `/admin`; role permissions are enforced by the server. To revoke an account, remove it or rotate its secret and restart the service. Keep at least one owner. Durable audit storage is optional and is not available merely by setting a path on an ephemeral filesystem. The report queue and room history remain in memory.
 
 The [v74 code and file preview fix](audits/shareli-v74-code-preview.md) keeps pasted code readable on receipt and refresh, adds encrypted UTF-8 file previews, and retains the v73 image/cache bandwidth protections. Deploy the full source and restart the Node service; core assets and the service worker are versioned together as v74.
+
+## Deployment setup
+
+Already using Enzonic, Render and Cloudflare DNS? Follow [the step-by-step setup guide](deploy/SETUP-HINDI.md). Deployment files are in `deploy/`. `npm run check:config` validates local environment settings without network access or secret output; use `-- --production` for hosted configuration checks.
