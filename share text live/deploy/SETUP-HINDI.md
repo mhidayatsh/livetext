@@ -25,14 +25,16 @@ v76 session aur WebSocket ko ek handshake mein establish kar sakta hai, aur hist
 | Health path, agar option ho | `/health` |
 | Instances | 1 |
 
-3. Environment variables mein `NODE_ENV=production`, `HOST=0.0.0.0`, `ATTACHMENT_STORAGE=memory` rakhein. Provider ka `PORT` preserve karein. Existing `ADMIN_SECRET`, `SESSION_SECRET`, aur `ADMIN_USERS` agar configured hain to same rakhein. Tokens ko Git/chat mein paste na karein.
-4. `SESSION_SECRET` pehle unset tha to server `ADMIN_SECRET` ko fallback use karta hai. Bina zarurat rotation na karein. Nayi installation mein password manager se alag random secrets banayein. Admin secret unset ho to developer admin login available nahi hoga.
-5. Low-traffic time mein deploy karein. Har restart/redeploy se current RAM room history reset hoti hai, purane messages migrate nahi hote. Yeh current architecture ka behaviour hai.
-6. Build log mein `server` mode verify karein. Browser mein `https://shareli.online/api/status` kholein: `service: "shareli"`, `buildId: "76"` (number/string representation vary kar sakta hai), `protocol: 3` milna chahiye.
-7. Local terminal mein project directory se run karein:
+3. Environment variables mein `NODE_ENV=production`, `HOST=0.0.0.0`, `ATTACHMENT_STORAGE=memory` rakhein. Provider ka `PORT` preserve karein. `ADMIN_SECRET`, `SESSION_SECRET` (random 32+ char string), aur agar multi-node routing (jaise Enzonic ke 2 runners) active hai to Enzonic Databases se free **Valkey** create karke `VALKEY_URL` (ya `REDIS_URL`) set karein. Purane `ADMIN_SECRET` ko agar kabhi screenshot/chat mein dikhaya ho to rotate kar lein.
+4. `VALKEY_URL` / `REDIS_URL` set hone par saare runner nodes (fr/eu) shared room history, presence, typing, mute/rate limits, aur R2 upload tickets automatically sync karte hain — koi paid Render upgrade ya external host switch zaroori nahi.
+5. `SESSION_SECRET` pehle unset tha to server `ADMIN_SECRET` ya cluster-shared secret fallback use karta hai, lekin production mein stable 32+ char `SESSION_SECRET` set karna best practice hai. Admin secret unset ho to developer admin login available nahi hoga.
+6. Low-traffic time mein deploy karein. RAM-only mode mein restart se room history reset hoti hai; Valkey mode mein active messages unke configured expiry timer tak preserved rehte hain.
+7. Build log mein `server` mode verify karein. Browser mein `https://shareli.online/api/status` kholein: `service: "shareli"`, `buildId: "76"` (number/string representation vary kar sakta hai), `protocol: 3` milna chahiye.
+8. Local terminal mein project directory se run karein:
 
 ```sh
 npm run check:deployment -- https://shareli.online
+npm run check:routing -- https://shareli.online
 ```
 
 Expected: build 76, session 204, existing-session aur one-step WebSocket dono **101 PASS**. Is command se existing chats read nahi hote. Two tabs mein dummy text, Python/code file, image aur refresh test karein. Public room ke bajay test private room use karein.
