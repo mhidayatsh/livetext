@@ -3,20 +3,36 @@ const { AwsClient } = require('aws4fetch');
 const MAX_BYTES = 8 * 1024 * 1024; // Includes the encrypted JSON/data-URL envelope of a 5 MiB file.
 const TICKET_MS = 120000;
 
+/** Normalize and validate an R2 setting without leaking its value on failure. */
+function readR2Setting(env, key) {
+  const raw = env[key];
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")) || /[\s\r\n]/.test(trimmed)) {
+    throw new Error(`Invalid R2 configuration for ${key}: remove surrounding quotes or internal whitespace.`);
+  }
+  return trimmed;
+}
+
 function createR2Store(env = process.env, options = {}) {
   if (env.ATTACHMENT_STORAGE !== 'r2') return null;
-  const required = ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'];
-  if (required.some(key => !env[key])) throw new Error('R2 mode requires all R2 configuration variables.');
-  if (!/^[a-f0-9]{32}$/.test(env.R2_ACCOUNT_ID) || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(env.R2_BUCKET)) throw new Error('Invalid R2 account or bucket.');
-  const origin = `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
-  const signer = new AwsClient({ accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY, service: 's3', region: 'auto' });
+  const accountId = readR2Setting(env, 'R2_ACCOUNT_ID');
+  const bucket = readR2Setting(env, 'R2_BUCKET');
+  const accessKeyId = readR2Setting(env, 'R2_ACCESS_KEY_ID');
+  const secretAccessKey = readR2Setting(env, 'R2_SECRET_ACCESS_KEY');
+  if (!accountId || !bucket || !accessKeyId || !secretAccessKey) throw new Error('R2 mode requires all R2 configuration variables.');
+  if (!/^[a-f0-9]{32}$/.test(accountId) || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) throw new Error('Invalid R2 account or bucket.');
+  const origin = `https://${accountId}.r2.cloudflarestorage.com`;
+  const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto' });
   const fetcher = options.fetch || fetch;
   const now = options.now || Date.now;
+  const cluster = options.cluster || null;
   const records = new Map();
   const stats = { uploadedBytes: 0, issuedDownloadBytes: 0, deleted: 0, cleanupErrors: 0 };
   let sweeping = false;
   async function presign(method, key, seconds, headers = {}) {
-    const url = new URL(`/${env.R2_BUCKET}/${key}`, origin);
+    const url = new URL(`/${bucket}/${key}`, origin);
     url.searchParams.set('X-Amz-Expires', String(seconds));
     const request = await signer.sign(url, { method, headers, aws: { signQuery: true, allHeaders: true } });
     return request.url;
@@ -25,8 +41,7 @@ function createR2Store(env = process.env, options = {}) {
     const url = await presign(method, key, 60);
     return fetcher(url, { method, redirect: 'error', signal: AbortSignal.timeout(15000) });
   }
-  function owned(token, owner, room) {
-    const record = records.get(token);
+  function assertTicketOwner(record, owner, room) {
     if (!record || record.owner !== owner || record.room !== room || record.expiresAt <= now()) throw new Error('Upload expired. Please retry sending.');
     return record;
   }
@@ -35,28 +50,51 @@ function createR2Store(env = process.env, options = {}) {
     stats,
     async prepare(owner, room, bytes) {
       if (!Number.isSafeInteger(bytes) || bytes < 28 || bytes > MAX_BYTES) throw new Error('Encrypted file exceeds the upload limit.');
-      const entries = [...records.values()];
-      if (entries.length >= 1000 || entries.reduce((sum, r) => sum + r.bytes, 0) + bytes > 512 * 1024 * 1024 ||
-          entries.filter(r => r.owner === owner && !r.committed).length >= 4) throw new Error('Upload capacity reached. Please retry shortly.');
+      if (cluster) {
+        const tracked = await cluster.listR2Objects();
+        if (tracked.length >= 1000) throw new Error('Upload capacity reached. Please retry shortly.');
+      } else {
+        const entries = [...records.values()];
+        if (entries.length >= 1000 || entries.reduce((sum, r) => sum + r.bytes, 0) + bytes > 512 * 1024 * 1024 ||
+            entries.filter(r => r.owner === owner && !r.committed).length >= 4) throw new Error('Upload capacity reached. Please retry shortly.');
+      }
       const token = crypto.randomUUID();
       const key = `shareli/${crypto.randomUUID()}`; // Never a filename, room ID or user-supplied path.
       const record = { token, key, owner, room, bytes, expiresAt: now() + TICKET_MS, uploadUntil: now() + TICKET_MS, committed: false };
-      records.set(token, record);
+      if (cluster) await cluster.putR2Ticket(token, record, Math.ceil(TICKET_MS / 1000) + 20);
+      else records.set(token, record);
       try {
         const headers = { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes), 'If-None-Match': '*' };
         const url = await presign('PUT', key, TICKET_MS / 1000, headers);
         // Browsers set Content-Length from the byte array; scripts cannot set it.
         return { token, url, headers: { 'Content-Type': headers['Content-Type'], 'If-None-Match': '*' } };
-      } catch (error) { records.delete(token); throw error; }
+      } catch (error) {
+        if (cluster) {
+          await cluster.deleteR2Ticket(token).catch(() => {});
+          await cluster.deleteR2ObjectRecord(key).catch(() => {});
+        } else records.delete(token);
+        throw error;
+      }
     },
     async verify(token, owner, room) {
-      const record = owned(token, owner, room);
+      if (cluster) {
+        const record = assertTicketOwner(await cluster.getR2Ticket(token), owner, room);
+        if (record.committed) throw new Error('This upload is already being processed.');
+        const locked = await cluster.acquireR2VerifyLock(token);
+        if (!locked) throw new Error('This upload is already being processed.');
+        try {
+          const response = await request('HEAD', record.key);
+          if (!response.ok || Number(response.headers.get('content-length')) !== record.bytes) throw new Error('Upload could not be verified. Please retry.');
+          return assertTicketOwner(await cluster.getR2Ticket(token), owner, room);
+        } finally { await cluster.releaseR2VerifyLock(token); }
+      }
+      const record = assertTicketOwner(records.get(token), owner, room);
       if (record.committed || record.verifying) throw new Error('This upload is already being processed.');
       record.verifying = true;
       try {
         const response = await request('HEAD', record.key);
         if (!response.ok || Number(response.headers.get('content-length')) !== record.bytes) throw new Error('Upload could not be verified. Please retry.');
-        owned(token, owner, room); // Recheck after the network wait.
+        assertTicketOwner(records.get(token), owner, room); // Recheck after the network wait.
         return record;
       } finally { record.verifying = false; }
     },
@@ -65,6 +103,10 @@ function createR2Store(env = process.env, options = {}) {
       record.committed = true;
       record.expiresAt = expiresAt;
       stats.uploadedBytes += record.bytes;
+      if (cluster) return Promise.all([cluster.deleteR2Ticket(record.token), cluster.trackR2Object(record)]);
+    },
+    markDeleted(record) {
+      if (cluster && record?.key) return cluster.markR2ObjectDeleted(record.key);
     },
     async download(record, expiresAt) {
       const seconds = Math.min(30, Math.floor((expiresAt - now()) / 1000));
@@ -85,6 +127,20 @@ function createR2Store(env = process.env, options = {}) {
       if (sweeping) return;
       sweeping = true;
       try {
+        if (cluster) {
+          if (!(await cluster.acquireSweepLock())) return;
+          const entries = await cluster.listR2Objects();
+          const candidates = entries.filter(r => r.uploadUntil < now() && (r.deleted || r.expiresAt <= now())).slice(0, 20);
+          for (const entry of candidates) {
+            try {
+              const response = await request('DELETE', entry.key);
+              if (!response.ok && response.status !== 404) throw new Error('Delete failed');
+              await cluster.deleteR2ObjectRecord(entry.key);
+              stats.deleted++;
+            } catch { stats.cleanupErrors++; }
+          }
+          return;
+        }
         // Keep a tombstone until the PUT URL expires so it cannot recreate a deleted object.
         const candidates = [...records.values()].filter(r => !r.verifying && r.uploadUntil < now() && (!liveKeys.has(r.key) || r.expiresAt <= now())).slice(0, 20);
         for (const record of candidates) {

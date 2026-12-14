@@ -316,7 +316,12 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const Cookie = session.headers['set-cookie'][0].split(';')[0];
   const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
   t.after(() => client.close());
-  assert.equal((await client.waitForMessage(m => m.type === 'hello')).buildId, '76');
+  const hello = await client.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.buildId, '76');
+  assert.match(hello.instanceId, /^[a-f0-9]{12}$/);
+  const client2 = await connectWs('/ws?protocol=3&tabId=deployment-check-2', { Cookie });
+  t.after(() => client2.close());
+  assert.equal((await client2.waitForMessage(m => m.type === 'hello')).instanceId, hello.instanceId);
 });
 
 test('Malformed Cookie and malformed Host header do not crash server', async () => {
@@ -1594,6 +1599,9 @@ test('R2 tickets reject wrong sizes, expired/reused ownership, and clean abandon
   const env = { ATTACHMENT_STORAGE: 'r2', R2_ACCOUNT_ID: 'b'.repeat(32), R2_BUCKET: 'test-bucket', R2_ACCESS_KEY_ID: 'test', R2_SECRET_ACCESS_KEY: 'test' };
   assert.equal(createR2Store({}), null);
   assert.throws(() => createR2Store({ ATTACHMENT_STORAGE: 'r2' }), /requires/);
+  assert.throws(() => createR2Store({ ...env, R2_SECRET_ACCESS_KEY: '"quoted"' }), /Invalid R2 configuration/);
+  assert.throws(() => createR2Store({ ...env, R2_SECRET_ACCESS_KEY: 'line1\nline2' }), /Invalid R2 configuration/);
+  assert.ok(createR2Store({ ...env, R2_ACCESS_KEY_ID: ' test ', R2_SECRET_ACCESS_KEY: ' test ' }));
   let now = Date.now(), headSize = 50, deletes = 0;
   const store = createR2Store(env, { now: () => now, fetch: async (url, init) => {
     if (init.method === 'DELETE') { deletes++; return new Response(null, { status: 204 }); }
