@@ -25,7 +25,7 @@ if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Con
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "76";
+const BUILD_ID = "77";
 const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
@@ -310,7 +310,100 @@ function encodeDataFrame(message, opcode) {
   return Buffer.concat([header, message]);
 }
 
-function writeJsonFrame(socket, frame, type) {
+// Track only delivered message versions, never another copy of attachment bodies.
+const socketClients = new WeakMap();
+const roomDeliveryEpochs = new Map();
+const reconciledRoomRevisions = new Map();
+const reconciliationStats = { runs: 0, recoveredMessages: 0, errors: 0 };
+function rememberDelivery(socket, payload) {
+  const client = socketClients.get(socket);
+  if (!client || !payload) return;
+  const { type, message } = payload;
+  let changed = true;
+  if (['newMessage', 'updateMessage', 'history', 'messageAck'].includes(type) && message) {
+    client.deliveredMessages.set(message.id, { updatedAt: message.updatedAt, seenCount: message.seenCount });
+  } else if (type === 'deleteMessage') {
+    client.deliveredMessages.delete(payload.messageId);
+    if (Array.isArray(payload.pinnedMessageIds)) client.deliveredPinnedKey = JSON.stringify(payload.pinnedMessageIds);
+  } else if (type === 'clearMessages') {
+    client.deliveredMessages.clear();
+    client.deliveredPinnedKey = '[]';
+  } else if (type === 'messagesSeen') {
+    for (const update of payload.updates || []) {
+      const known = client.deliveredMessages.get(update.id);
+      if (known) known.seenCount = update.seenCount;
+    }
+  } else if (['pinMessage', 'syncComplete', 'hello'].includes(type)) {
+    if (Array.isArray(payload.pinnedMessageIds)) client.deliveredPinnedKey = JSON.stringify(payload.pinnedMessageIds);
+  } else changed = false;
+  if (changed && type !== 'hello') {
+    roomDeliveryEpochs.set(client.roomId, (roomDeliveryEpochs.get(client.roomId) || 0) + 1);
+    reconciledRoomRevisions.delete(client.roomId);
+  }
+}
+
+let reconciliationBusy = false;
+async function reconcileClusterRooms() {
+  if (!clusterStore || reconciliationBusy || shuttingDown) return;
+  reconciliationBusy = true;
+  try {
+    for (const roomId of roomConnections.keys()) {
+      if (shuttingDown) break;
+      try {
+        const revision = await clusterStore.getRoomRevision(roomId);
+        if (revision && reconciledRoomRevisions.get(roomId) === revision) continue;
+        const epoch = roomDeliveryEpochs.get(roomId) || 0;
+        const room = await clusterStore.loadRoom(roomId);
+        // A live event arrived while the snapshot was in flight. Retry next tick.
+        if (epoch !== (roomDeliveryEpochs.get(roomId) || 0)) continue;
+        if (!room) {
+          applyRoomEventLocally({ type: 'closeRoom', roomId });
+          continue;
+        }
+        const now = Date.now();
+        const active = room.messages.filter(message => !message.expiresAt || message.expiresAt > now);
+        const ids = new Set(active.map(message => message.id));
+        const pinnedMessageIds = (Array.isArray(room.pinnedMessageIds) ? room.pinnedMessageIds : []).filter(id => ids.has(id));
+        const pinnedMessageId = pinnedMessageIds[0] || null;
+        const pinnedKey = JSON.stringify(pinnedMessageIds);
+        for (const client of clientsInRoom(roomId)) {
+          if (client.isAuthenticated === false || client.socket.destroyed) continue;
+          // A room deleted and recreated with the same name needs fresh authorization.
+          if (client.roomCreatedAt !== room.createdAt || client.roomAuthHash !== room.authHash) {
+            client.socket.destroy();
+            continue;
+          }
+          const missing = active.filter(message => client.deliveredMessages.get(message.id)?.updatedAt !== message.updatedAt);
+          if (client.protocolVersion < 3 && missing.some(message => message.object)) {
+            // Legacy R2 reads are asynchronous. Reconnect instead of interleaving
+            // an old downloaded snapshot with live room events.
+            client.socket.destroy();
+            continue;
+          }
+          const deletedIds = [...client.deliveredMessages.keys()].filter(id => !ids.has(id));
+          const updates = active.map(message => ({ id: message.id, seenCount: message.seenBy.size }))
+            .filter(update => client.deliveredMessages.get(update.id)?.seenCount !== update.seenCount);
+          const pinsChanged = client.deliveredPinnedKey !== pinnedKey;
+          if (!missing.length && !deletedIds.length && !updates.length && !pinsChanged) continue;
+          // Synchronous writes keep this snapshot contiguous with live events.
+          for (const message of missing) {
+            sendJson(client.socket, { type: 'history', message: messageForRecipient(message, client) });
+            reconciliationStats.recoveredMessages++;
+          }
+          for (const id of deletedIds) {
+            sendJson(client.socket, { type: 'deleteMessage', messageId: id, pinnedMessageIds, pinnedMessageId });
+          }
+          if (updates.length) sendJson(client.socket, { type: 'messagesSeen', roomId, updates });
+          sendJson(client.socket, { type: 'syncComplete', ids: [...ids], pinnedMessageIds, serverTime: Date.now() });
+        }
+        reconciliationStats.runs++;
+        reconciledRoomRevisions.set(roomId, room.revision);
+      } catch { reconciliationStats.errors++; }
+    }
+  } finally { reconciliationBusy = false; }
+}
+
+function writeJsonFrame(socket, frame, type, payload = null) {
   if (!socket || socket.destroyed || !socket.writable) return false;
   if (socket.writableLength + frame.length > MAX_OUTGOING_BYTES) {
     traffic.slowClients++;
@@ -319,6 +412,7 @@ function writeJsonFrame(socket, frame, type) {
   }
   try {
     socket.write(frame);
+    if (payload) rememberDelivery(socket, payload);
     traffic.outboundBytes += frame.length;
     traffic.byType[type] = (traffic.byType[type] || 0) + frame.length;
     return true;
@@ -326,7 +420,7 @@ function writeJsonFrame(socket, frame, type) {
 }
 
 function sendJson(socket, payload) {
-  return writeJsonFrame(socket, encodeJsonFrame(payload), payload.type);
+  return writeJsonFrame(socket, encodeJsonFrame(payload), payload.type, payload);
 }
 
 function normalizeRoomId(value) {
@@ -481,7 +575,11 @@ function cleanupClient(connectionId, client, room) {
   const connections = roomConnections.get(client.roomId);
   if (connections) {
     connections.delete(client);
-    if (!connections.size) roomConnections.delete(client.roomId);
+    if (!connections.size) {
+      roomConnections.delete(client.roomId);
+      roomDeliveryEpochs.delete(client.roomId);
+      reconciledRoomRevisions.delete(client.roomId);
+    }
   }
 
   const stillConnectedInRoom = clientsInRoom(client.roomId).some((c) => c.id === client.id);
@@ -522,7 +620,7 @@ function cleanupClient(connectionId, client, room) {
 
 function broadcastToRoom(roomId, payload) {
   const frame = encodeJsonFrame(payload);
-  for (const { socket } of clientsInRoom(roomId)) writeJsonFrame(socket, frame, payload.type);
+  for (const { socket } of clientsInRoom(roomId)) writeJsonFrame(socket, frame, payload.type, payload);
 }
 
 function broadcastToAll(payload) {
@@ -644,7 +742,7 @@ function applyRoomEventLocally(event) {
       } else {
         const mode = recipient.protocolVersion >= 3 ? 3 : 1;
         if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'newMessage', message: messageForRecipient(msg, recipient), clientMsgId: event.clientMsgId || null }));
-        writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage');
+        writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage', { type: 'newMessage', message: formatMessageForClient(msg) });
       }
     }
     return;
@@ -660,7 +758,7 @@ function applyRoomEventLocally(event) {
       }
       const mode = client.protocolVersion >= 3 ? 3 : 1;
       if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'updateMessage', message: messageForRecipient(msg, client) }));
-      writeJsonFrame(client.socket, frames.get(mode), 'updateMessage');
+      writeJsonFrame(client.socket, frames.get(mode), 'updateMessage', { type: 'updateMessage', message: formatMessageForClient(msg) });
     }
     return;
   }
@@ -727,8 +825,8 @@ async function withRoomState(roomId, fn, options = {}) {
   const safeAdminToken = id === "public" ? null : (adminToken ? String(adminToken).slice(0, 128) : null);
   const safeAuthHash = id === "public" ? null : (authHash ? String(authHash).slice(0, 128) : null);
 
-  const runOnRoom = async () => {
-    const ctx = { dirty: false, deleteRoom: false, events: [], deletedObjects: [] };
+  const runOnRoom = async lease => {
+    const ctx = { dirty: false, deleteRoom: false, events: [], deletedObjects: [], committedObjects: [] };
     let room;
     if (!clusterStore) {
       room = createIfMissing ? getRoom(id, safeAdminToken, safeAuthHash) : rooms.get(id);
@@ -750,14 +848,12 @@ async function withRoomState(roomId, fn, options = {}) {
     const result = await fn(room, ctx);
 
     if (clusterStore) {
-      for (const obj of ctx.deletedObjects) {
-        if (obj) await r2Store?.markDeleted(obj);
-      }
       if (ctx.deleteRoom) {
-        await clusterStore.deleteRoom(id);
+        await clusterStore.deleteRoom(id, { lease, deletedObjects: ctx.deletedObjects });
         nextExpiryAtByRoom.delete(id);
       } else if (ctx.dirty) {
-        await clusterStore.saveRoom(room);
+        await clusterStore.saveRoom(room, { lease, deletedObjects: ctx.deletedObjects, committedObjects: ctx.committedObjects });
+        for (const object of ctx.committedObjects) r2Store.stats.uploadedBytes += object.bytes;
         updateRoomNextExpiry(room);
       }
     } else if (ctx.deleteRoom) {
@@ -915,13 +1011,33 @@ async function syncRoom(client, known = []) {
   const room = await loadRoomReadOnly(client.roomId);
   if (!room) return;
   const now = Date.now();
-  const versions = new Map(known.slice(0, 5000).filter(m => m && typeof m.id === 'string').map(m => [m.id, m.updatedAt]));
+  const knownMap = new Map(
+    known.slice(0, 5000)
+      .filter(m => m && typeof m.id === 'string')
+      .map(m => [m.id, { updatedAt: m.updatedAt, seenCount: typeof m.seenCount === 'number' ? m.seenCount : null }])
+  );
   const active = room.messages.filter(m => !m.expiresAt || m.expiresAt > now);
+  const activeIds = new Set(active.map(m => m.id));
+  const seenUpdates = [];
   for (const message of active) {
-    if (versions.get(message.id) === message.updatedAt) { traffic.resumedMessages++; continue; }
+    const entry = knownMap.get(message.id);
+    if (entry && entry.updatedAt === message.updatedAt) {
+      traffic.resumedMessages++;
+      const seenCount = message.seenBy instanceof Set ? message.seenBy.size : (typeof message.seenCount === 'number' ? message.seenCount : 1);
+      if (entry.seenCount !== seenCount) seenUpdates.push({ id: message.id, seenCount });
+      client.deliveredMessages.set(message.id, { updatedAt: message.updatedAt, seenCount });
+      continue;
+    }
     await sendStoredMessage(client, 'history', message, {}, room.id);
   }
-  sendJson(client.socket, { type: 'syncComplete', ids: active.map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
+  for (const knownId of knownMap.keys()) {
+    if (!activeIds.has(knownId)) client.deliveredMessages.delete(knownId);
+  }
+  if (seenUpdates.length > 0) {
+    sendJson(client.socket, { type: 'messagesSeen', roomId: room.id, updates: seenUpdates });
+  }
+  const pinnedMessageIds = (Array.isArray(room.pinnedMessageIds) ? room.pinnedMessageIds : []).filter(id => activeIds.has(id));
+  sendJson(client.socket, { type: 'syncComplete', ids: [...activeIds], pinnedMessageIds, serverTime: Date.now() });
 }
 
 function broadcastUpdateMessage(room, message) {
@@ -1224,7 +1340,10 @@ function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = fals
 }
 
 function handleClientAction(client, action) {
-  return processClientAction(client, action);
+  return processClientAction(client, action).catch(() => {
+    sendJson(client.socket, { type: 'error', message: 'Could not confirm this update. Please retry.',
+      ...(typeof action?.clientMsgId === 'string' ? { clientMsgId: action.clientMsgId.slice(0, 64) } : {}) });
+  });
 }
 
 async function processClientAction(client, action) {
@@ -1595,7 +1714,13 @@ async function processClientAction(client, action) {
         return;
       }
 
-      if (message.object) await r2Store.commit(message.object, message.expiresAt);
+      if (message.object) {
+        if (clusterStore) {
+          message.object.committed = true;
+          message.object.expiresAt = message.expiresAt;
+          ctx.committedObjects.push(message.object);
+        } else await r2Store.commit(message.object, message.expiresAt);
+      }
       room.messages.push(message);
       if (clientMsgId) {
         room.processedCreates.set(`${client.id}:${clientMsgId}`, { id: message.id, at: Date.now() });
@@ -1898,7 +2023,7 @@ async function serveFile(req, res) {
       uptimeSeconds: process.uptime(),
       connections: clients.size,
       rooms: clusterRooms ? clusterRooms.length : rooms.size,
-      cluster: { mode: clusterStore ? 'valkey' : 'single', ready: clusterStore ? clusterStore.isReady() : true },
+      cluster: { mode: clusterStore ? 'valkey' : 'single', ready: clusterStore ? clusterStore.isReady() : true, ...(clusterStore ? { ...clusterStore.stats, reconciliation: reconciliationStats } : {}) },
       memory: process.memoryUsage(),
       traffic,
       adminActions,
@@ -2494,7 +2619,7 @@ async function serveFile(req, res) {
     .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
     .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
   </style>
-  <link rel="stylesheet" href="/admin.css?v=76">
+  <link rel="stylesheet" href="/admin.css?v=77">
 </head>
 <body>
   <!-- Header Bar -->
@@ -2731,7 +2856,7 @@ async function serveFile(req, res) {
     </div>
   </footer>
 
-  <script src="/admin.js?v=76" defer></script>
+  <script src="/admin.js?v=77" defer></script>
 </body>
 </html>`;
 
@@ -3059,6 +3184,10 @@ server.on("upgrade", async (req, socket, head) => {
     protocolVersion,
     ip: clientIp,
     roomId: room.id,
+    roomCreatedAt: room.createdAt,
+    roomAuthHash: room.authHash,
+    deliveredMessages: new Map(),
+    deliveredPinnedKey: '[]',
     isAuthenticated,
     name: `Guest ${String(clients.size + 1).padStart(2, "0")}`,
     color: inheritedColor || `hsl(${Math.floor(Math.random() * 360)} 70% 45%)`,
@@ -3082,6 +3211,8 @@ server.on("upgrade", async (req, socket, head) => {
   }
   if (!clusterStore && !rooms.has(room.id)) rooms.set(room.id, room);
   clients.set(connectionId, client);
+  socketClients.set(socket, client);
+  reconciledRoomRevisions.delete(room.id);
   if (!roomConnections.has(room.id)) roomConnections.set(room.id, new Set());
   roomConnections.get(room.id).add(client);
 
@@ -3236,9 +3367,12 @@ let lastR2Sweep = 0;
 let lastPresenceRefresh = 0;
 let lastClusterRoomSweep = 0;
 let clusterMaintenanceBusy = false;
+let shuttingDown = false;
+const reconciliationInterval = setInterval(() => { void reconcileClusterRooms(); }, 5000);
+reconciliationInterval.unref();
 
 async function runClusterMaintenance(now) {
-  if (!clusterStore || clusterMaintenanceBusy) return;
+  if (!clusterStore || clusterMaintenanceBusy || shuttingDown) return;
   clusterMaintenanceBusy = true;
   try {
     const localRoomIds = Array.from(roomConnections.keys());
@@ -3302,7 +3436,7 @@ const cleanupInterval = setInterval(() => {
     const liveKeys = clusterStore
       ? null
       : new Set([...rooms.values()].flatMap(room => room.messages.filter(m => m.object && m.expiresAt > now).map(m => m.object.key)));
-    void r2Store.sweep(liveKeys);
+    void r2Store.sweep(liveKeys).catch(() => { r2Store.stats.cleanupErrors++; });
   }
   for (const [key, state] of abuseStates) {
     if (now - state.lastActiveAt > ABUSE_TTL_MS && state.mutedUntil <= now) abuseStates.delete(key);
@@ -3330,7 +3464,7 @@ const cleanupInterval = setInterval(() => {
   }
 
   if (clusterStore) {
-    void runClusterMaintenance(now);
+    void runClusterMaintenance(now).catch(() => { reconciliationStats.errors++; });
     return;
   }
 
@@ -3381,7 +3515,14 @@ async function ensureClusterReady() {
 }
 
 async function shutdownGracefully(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   clearInterval(cleanupInterval);
+  clearInterval(reconciliationInterval);
+  // Start the deadline before any Redis await: shutdown must also finish offline.
+  const deadline = setTimeout(() => process.exit(0), 2000);
+  deadline.unref();
+  server.close(() => {});
   const activeRooms = Array.from(roomConnections.keys());
   for (const c of clients.values()) {
     try {
@@ -3397,12 +3538,10 @@ async function shutdownGracefully(signal) {
       await clusterStore.updatePresence(roomId, INSTANCE_ID, []).catch(() => {});
       await clusterStore.publish({ type: 'presence', roomId, originInstanceId: INSTANCE_ID }).catch(() => {});
     })).catch(() => {});
-    await clusterStore.close().catch(() => {});
+    clusterStore.close();
   }
-  server.close(() => {
-    process.exit(0);
-  });
-  setTimeout(() => process.exit(0), 2000).unref();
+  clearTimeout(deadline);
+  process.exit(0);
 }
 
 process.on("SIGTERM", () => void shutdownGracefully("SIGTERM"));

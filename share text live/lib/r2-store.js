@@ -31,6 +31,8 @@ function createR2Store(env = process.env, options = {}) {
   const records = new Map();
   const stats = { uploadedBytes: 0, issuedDownloadBytes: 0, deleted: 0, cleanupErrors: 0 };
   let sweeping = false;
+  let sweepFailures = 0;
+  let nextSweepAt = 0;
   async function presign(method, key, seconds, headers = {}) {
     const url = new URL(`/${bucket}/${key}`, origin);
     url.searchParams.set('X-Amz-Expires', String(seconds));
@@ -124,7 +126,7 @@ function createR2Store(env = process.env, options = {}) {
       return `${bytes.subarray(0, 12).toString('base64')}:${bytes.subarray(12).toString('base64')}`;
     },
     async sweep(liveKeys) {
-      if (sweeping) return;
+      if (sweeping || now() < nextSweepAt) return;
       sweeping = true;
       try {
         if (cluster) {
@@ -139,6 +141,8 @@ function createR2Store(env = process.env, options = {}) {
               stats.deleted++;
             } catch { stats.cleanupErrors++; }
           }
+          sweepFailures = 0;
+          nextSweepAt = 0;
           return;
         }
         // Keep a tombstone until the PUT URL expires so it cannot recreate a deleted object.
@@ -150,6 +154,12 @@ function createR2Store(env = process.env, options = {}) {
             records.delete(record.token); stats.deleted++;
           } catch { stats.cleanupErrors++; }
         }
+        sweepFailures = 0;
+        nextSweepAt = 0;
+      } catch {
+        stats.cleanupErrors++;
+        sweepFailures++;
+        nextSweepAt = now() + Math.min(60000, 5000 * 2 ** Math.min(sweepFailures - 1, 4));
       } finally { sweeping = false; }
     }
   };

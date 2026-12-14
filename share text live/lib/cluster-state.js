@@ -7,6 +7,44 @@ const PRESENCE_TTL_MS = 45000;
 const TYPING_STALE_MS = 4500;
 const MAX_REPORTS = 200;
 
+// Lock ownership and all durable room changes are checked/applied atomically.
+// A stale writer cannot commit after its lease has expired, even if it resumes.
+const COMMIT_ROOM_LUA = `-- shareli:room-commit:v1
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+local removed = cjson.decode(ARGV[8])
+local uploads = cjson.decode(ARGV[9])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+for i, record in ipairs(uploads) do
+  local raw = redis.call('GET', KEYS[7 + i])
+  if not raw then return -1 end
+  local ticket = cjson.decode(raw)
+  if ticket.committed or ticket.expiresAt <= now or ticket.key ~= record.key or
+     ticket.owner ~= record.owner or ticket.room ~= ARGV[5] then return -1 end
+end
+if ARGV[7] == 'delete' then
+  redis.call('DEL', KEYS[2], KEYS[6], KEYS[7])
+  redis.call('HDEL', KEYS[3], ARGV[5])
+else
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+  redis.call('HSET', KEYS[3], ARGV[5], ARGV[4])
+end
+redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[3])
+for _, objectKey in ipairs(removed) do
+  local raw = redis.call('HGET', KEYS[5], objectKey)
+  if raw then
+    local entry = cjson.decode(raw)
+    entry.deleted = true
+    redis.call('HSET', KEYS[5], objectKey, cjson.encode(entry))
+  end
+end
+for i, record in ipairs(uploads) do
+  redis.call('DEL', KEYS[7 + i])
+  redis.call('HSET', KEYS[5], record.key, cjson.encode({key=record.key,
+    uploadUntil=record.uploadUntil, expiresAt=record.expiresAt, deleted=false}))
+end
+return 1`;
+
 const UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 function detectClusterUrl(env = process.env) {
@@ -22,6 +60,7 @@ function detectClusterUrl(env = process.env) {
 function serializeRoom(room) {
   return JSON.stringify({
     id: room.id,
+    revision: room.revision || null,
     messages: (room.messages || []).map(m => ({ ...m, seenBy: m.seenBy instanceof Set ? [...m.seenBy] : (Array.isArray(m.seenBy) ? m.seenBy : []) })),
     processedCreates: room.processedCreates instanceof Map ? [...room.processedCreates.entries()] : [],
     pinnedMessageIds: Array.isArray(room.pinnedMessageIds) ? room.pinnedMessageIds : [],
@@ -38,6 +77,7 @@ function hydrateRoom(raw) {
   const data = JSON.parse(raw);
   return {
     id: data.id,
+    revision: data.revision || null,
     messages: (data.messages || []).map(m => ({
       ...m,
       seenBy: new Set(Array.isArray(m.seenBy) ? m.seenBy : (m.authorId ? [m.authorId] : []))
@@ -61,22 +101,15 @@ function createClusterState(env = process.env, options = {}) {
   const prefix = (options.prefix || env.SHARELI_CLUSTER_PREFIX || 'shareli:v1:').trim();
   const client = createRespClient(url);
   const localRoomQueues = new Map();
-  let evalSupported = true;
+  const stats = { rejectedCommits: 0, publishErrors: 0, unlockErrors: 0 };
 
   const key = suffix => `${prefix}${suffix}`;
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
   async function releaseLock(lockKey, token) {
-    if (evalSupported) {
-      try {
-        await client.command('EVAL', UNLOCK_LUA, '1', lockKey, token);
-        return;
-      } catch (err) {
-        if (/unknown command/i.test(err.message)) evalSupported = false;
-      }
-    }
-    const current = await client.command('GET', lockKey).catch(() => null);
-    if (current === token) await client.command('DEL', lockKey).catch(() => {});
+    // Never fall back to GET + DEL: another owner may acquire between them.
+    try { await client.command('EVAL', UNLOCK_LUA, '1', lockKey, token); }
+    catch { stats.unlockErrors++; } // The lease expires; never delete a new owner's lock.
   }
 
   async function acquireLock(lockKey, ttlMs = 4000, waitMs = 3500) {
@@ -96,7 +129,7 @@ function createClusterState(env = process.env, options = {}) {
     const run = prev.catch(() => {}).then(async () => {
       const lockKey = key(`lock:${roomId}`);
       const token = await acquireLock(lockKey);
-      try { return await fn(); }
+      try { return await fn({ roomId, token }); }
       finally { await releaseLock(lockKey, token); }
     });
     const settled = run.catch(() => {});
@@ -105,7 +138,31 @@ function createClusterState(env = process.env, options = {}) {
     return run;
   }
 
+  async function commitRoom(roomId, room, { lease, ttlSeconds = ROOM_TTL_SECONDS, deletedObjects = [], committedObjects = [] } = {}) {
+    if (!lease || lease.roomId !== roomId) throw new Error('Room write requires its lock lease.');
+    const revision = crypto.randomUUID();
+    const meta = room ? {
+      id: room.id, isPrivate: Boolean(room.adminToken), msgCount: room.messages.length,
+      sharingPausedUntil: room.sharingPausedUntil || 0, createdAt: room.createdAt || Date.now(),
+      lastActiveAt: room.lastActiveAt || Date.now()
+    } : {};
+    const keys = [key(`lock:${roomId}`), key(`room:${roomId}`), key('rooms'),
+      key(`revision:${roomId}`), key('r2objects'), key(`typing:${roomId}`), key(`presence:${roomId}`),
+      ...committedObjects.map(record => key(`r2ticket:${record.token}`))];
+    const result = await client.command('EVAL', COMMIT_ROOM_LUA, String(keys.length), ...keys,
+      lease.token, room ? serializeRoom({ ...room, revision }) : '', String(ttlSeconds),
+      JSON.stringify(meta), roomId, revision, room ? 'save' : 'delete',
+      JSON.stringify(deletedObjects.filter(Boolean).map(object => object.key)), JSON.stringify(committedObjects));
+    if (result !== 1) {
+      stats.rejectedCommits++;
+      throw new Error(result === -1 ? 'Upload expired or already used. Please retry.' : 'Room lock expired. Please retry.');
+    }
+    if (room) room.revision = revision;
+    return revision;
+  }
+
   return {
+    stats,
     isReady: () => client.isReady(),
     close: () => client.close(),
 
@@ -114,22 +171,16 @@ function createClusterState(env = process.env, options = {}) {
       return raw ? hydrateRoom(raw) : null;
     },
 
-    async saveRoom(room, ttlSeconds = ROOM_TTL_SECONDS) {
-      await client.command('SET', key(`room:${room.id}`), serializeRoom(room), 'EX', String(ttlSeconds));
-      const meta = {
-        id: room.id,
-        isPrivate: Boolean(room.adminToken),
-        msgCount: room.messages.length,
-        sharingPausedUntil: room.sharingPausedUntil || 0,
-        createdAt: room.createdAt || Date.now(),
-        lastActiveAt: room.lastActiveAt || Date.now()
-      };
-      await client.command('HSET', key('rooms'), room.id, JSON.stringify(meta));
+    async saveRoom(room, options = {}) {
+      return commitRoom(room.id, room, options);
     },
 
-    async deleteRoom(roomId) {
-      await client.command('DEL', key(`room:${roomId}`), key(`typing:${roomId}`), key(`presence:${roomId}`));
-      await client.command('HDEL', key('rooms'), roomId);
+    async deleteRoom(roomId, options = {}) {
+      return commitRoom(roomId, null, options);
+    },
+
+    async getRoomRevision(roomId) {
+      return client.command('GET', key(`revision:${roomId}`));
     },
 
     async listRoomSummaries() {
@@ -323,7 +374,8 @@ function createClusterState(env = process.env, options = {}) {
     },
 
     async publish(event) {
-      await client.command('PUBLISH', key('events'), JSON.stringify(event));
+      try { await client.command('PUBLISH', key('events'), JSON.stringify(event)); }
+      catch (error) { stats.publishErrors++; throw error; }
     },
 
     subscribe(handler) {

@@ -13,8 +13,9 @@
     "check:routing": "node scripts/check-routing.js",
     "check:config": "node scripts/check-config.js",
     "start:lan": "HOST=0.0.0.0 node server.js",
-    "test": "node --test test/app.test.js test/config.test.js test/cluster.test.js",
-    "indexnow": "node scripts/submit-indexnow.js"
+    "test": "node --test test/app.test.js test/config.test.js test/cluster.test.js test/reliability.test.js",
+    "indexnow": "node scripts/submit-indexnow.js",
+    "test:redis": "node --test test/redis.test.js"
   },
   "keywords": [
     "live",

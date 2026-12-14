@@ -29,7 +29,7 @@ v76 session aur WebSocket ko ek handshake mein establish kar sakta hai, aur hist
 4. `VALKEY_URL` / `REDIS_URL` set hone par saare runner nodes (fr/eu) shared room history, presence, typing, mute/rate limits, aur R2 upload tickets automatically sync karte hain — koi paid Render upgrade ya external host switch zaroori nahi.
 5. `SESSION_SECRET` pehle unset tha to server `ADMIN_SECRET` ya cluster-shared secret fallback use karta hai, lekin production mein stable 32+ char `SESSION_SECRET` set karna best practice hai. Admin secret unset ho to developer admin login available nahi hoga.
 6. Low-traffic time mein deploy karein. RAM-only mode mein restart se room history reset hoti hai; Valkey mode mein active messages unke configured expiry timer tak preserved rehte hain.
-7. Build log mein `server` mode verify karein. Browser mein `https://shareli.online/api/status` kholein: `service: "shareli"`, `buildId: "76"` (number/string representation vary kar sakta hai), `protocol: 3` milna chahiye.
+7. Build log mein `server` mode verify karein. Browser mein `https://shareli.online/api/status` kholein: `service: "shareli"`, `buildId: "77"` (number/string representation vary kar sakta hai), `protocol: 3` milna chahiye.
 8. Local terminal mein project directory se run karein:
 
 ```sh
@@ -37,7 +37,7 @@ npm run check:deployment -- https://shareli.online
 npm run check:routing -- https://shareli.online
 ```
 
-Expected: build 76, session 204, existing-session aur one-step WebSocket dono **101 PASS**. Is command se existing chats read nahi hote. Two tabs mein dummy text, Python/code file, image aur refresh test karein. Public room ke bajay test private room use karein.
+Expected: build 77, session 204, existing-session aur one-step WebSocket dono **101 PASS**. Is command se existing chats read nahi hote. Two tabs mein dummy text, Python/code file, image aur refresh test karein. Public room ke bajay test private room use karein.
 
 Agar live ab bhi build 75 hai to deployed commit/root directory check karein. HTML ki jagah `/api/status` JSON na mile, `/api/session` 404 ho, ya WebSocket 200 ho: server routing/backend deployment correct nahi. Browser hard refresh backend deployment ko update nahi karta. `Cannot find module aws4fetch` ka matlab dependency/lockfile installation missing hai.
 

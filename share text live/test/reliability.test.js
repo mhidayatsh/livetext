@@ -1,0 +1,287 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { createRespClient } = require('../lib/resp-client');
+const { createClusterState } = require('../lib/cluster-state');
+const { createR2Store } = require('../lib/r2-store');
+const { startMockRespServer, startShareliNode, connectWs, httpRequest, encodeResp } = require('./helpers/cluster');
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const r2Env = { ATTACHMENT_STORAGE: 'r2', R2_ACCOUNT_ID: 'a'.repeat(32), R2_BUCKET: 'test-bucket',
+  R2_ACCESS_KEY_ID: 'k'.repeat(32), R2_SECRET_ACCESS_KEY: 's'.repeat(64) };
+
+test('RESP timeout rejects the entire pipeline and never assigns a late reply or replays a command', async t => {
+  const requests = [];
+  const resp = await startMockRespServer({ onCommand({ cmd, args, socket }) {
+    if (cmd !== 'GET') return false;
+    requests.push(args[0]);
+    const reply = () => { if (!socket.destroyed) socket.write(encodeResp(args[0].toUpperCase())); };
+    if (args[0] === 'first' || args[0] === 'second') setTimeout(reply, 150);
+    else reply();
+    return true;
+  } });
+  const client = createRespClient(resp.url, { commandTimeoutMs: 70 });
+  t.after(async () => { client.close(); await resp.close(); });
+  const first = assert.rejects(client.command('GET', 'first'), /command timeout/);
+  await pause(20);
+  const second = assert.rejects(client.command('GET', 'second'), /command timeout/);
+  await Promise.all([first, second]);
+  assert.equal(await client.command('GET', 'fresh'), 'FRESH');
+  await pause(200);
+  assert.equal(await client.command('GET', 'after'), 'AFTER');
+  assert.deepEqual(requests, ['first', 'second', 'fresh', 'after']);
+});
+
+test('RESP server errors reject only their matching request', async t => {
+  const resp = await startMockRespServer();
+  const client = createRespClient(resp.url);
+  t.after(async () => { client.close(); await resp.close(); });
+  const bad = assert.rejects(client.command('UNSUPPORTED'), /unknown command/);
+  const good = client.command('PING');
+  await bad;
+  assert.equal(await good, 'PONG');
+});
+
+test('TLS connection establishment has a deadline even if the peer never completes TLS', async t => {
+  const resp = await startMockRespServer();
+  const client = createRespClient(resp.url.replace('valkey:', 'valkeys:'), { connectTimeoutMs: 100 });
+  t.after(async () => { client.close(); await resp.close(); });
+  await assert.rejects(client.command('PING'), /connection timeout/);
+});
+
+test('expired room leases reject stale saves/deletes without consuming uploads or marking files deleted', async t => {
+  const resp = await startMockRespServer();
+  const a = createClusterState({ VALKEY_URL: resp.url });
+  const b = createClusterState({ VALKEY_URL: resp.url });
+  const direct = createRespClient(resp.url);
+  t.after(async () => { a.close(); b.close(); direct.close(); await resp.close(); });
+  const oldObject = { key: 'old-file', uploadUntil: 1, expiresAt: Date.now() + 60000 };
+  const upload = { key: 'new-file', token: 'upload', owner: 'user', room: 'race', bytes: 128,
+    uploadUntil: Date.now() + 120000, expiresAt: Date.now() + 120000, committed: false };
+  await a.trackR2Object(oldObject);
+  await a.putR2Ticket(upload.token, upload);
+  await a.withRoomLock('race', async staleLease => {
+    // Expiring the lease models a stopped process resuming after its deadline.
+    await direct.command('DEL', 'shareli:v1:lock:race');
+    await b.withRoomLock('race', async lease => {
+      await b.saveRoom({ id: 'race', messages: [{ text: 'newer' }] }, { lease });
+    });
+    const revision = await b.getRoomRevision('race');
+    await assert.rejects(a.saveRoom({ id: 'race', messages: [{ text: 'stale' }] }, {
+      lease: staleLease, deletedObjects: [oldObject], committedObjects: [upload]
+    }), /lock expired/);
+    await assert.rejects(a.deleteRoom('race', { lease: staleLease, deletedObjects: [oldObject] }), /lock expired/);
+    assert.equal(await b.getRoomRevision('race'), revision);
+    assert.equal((await b.loadRoom('race')).messages[0].text, 'newer');
+    assert.ok(await b.getR2Ticket(upload.token));
+    assert.equal((await b.listR2Objects()).find(o => o.key === oldObject.key).deleted, false);
+  });
+});
+
+test('room writes fail closed when EVAL is unavailable', async t => {
+  const resp = await startMockRespServer({ onCommand({ cmd, socket }) {
+    if (cmd !== 'EVAL') return false;
+    socket.write(encodeResp(new Error('unknown command EVAL'))); return true;
+  } });
+  const cluster = createClusterState({ VALKEY_URL: resp.url });
+  t.after(async () => { cluster.close(); await resp.close(); });
+  await assert.rejects(cluster.withRoomLock('blocked', lease => cluster.saveRoom({ id: 'blocked', messages: [] }, { lease })), /unknown command/);
+  assert.equal(await cluster.loadRoom('blocked'), null);
+});
+
+test('R2 maintenance contains Redis errors, backs off, and resumes after recovery', async () => {
+  let now = 1000, calls = 0, failure = 'lock';
+  const cluster = {
+    async acquireSweepLock() { calls++; if (failure === 'lock') throw new Error('offline'); return true; },
+    async listR2Objects() { if (failure === 'list') throw new Error('offline'); return []; }
+  };
+  const r2 = createR2Store(r2Env, { cluster, now: () => now });
+  await r2.sweep(); assert.equal(r2.stats.cleanupErrors, 1);
+  await r2.sweep(); assert.equal(calls, 1);
+  now += 5000; failure = 'list';
+  await r2.sweep(); assert.equal(r2.stats.cleanupErrors, 2);
+  now += 5000; await r2.sweep(); assert.equal(calls, 2);
+  now += 5000; failure = null; await r2.sweep(); assert.equal(calls, 3);
+  await r2.sweep(); assert.equal(calls, 4);
+});
+
+test('R2 server survives maintenance failure and exits cleanly on SIGTERM', async t => {
+  const resp = await startMockRespServer({ onCommand({ cmd, args, socket }) {
+    if (cmd !== 'SET' || !args[0].endsWith('r2sweep')) return false;
+    socket.write(encodeResp(new Error('simulated cleanup failure'))); return true;
+  } });
+  const node = await startShareliNode({ ...r2Env, VALKEY_URL: resp.url, ADMIN_SECRET: 'synthetic-admin-for-tests' });
+  t.after(async () => { await node.stop(); await resp.close(); });
+  await pause(1300);
+  assert.equal((await httpRequest(node.port, { path: '/api/status' })).status, 200);
+  await node.stop();
+  assert.equal(node.child.exitCode, 0, node.logs());
+  assert.doesNotMatch(node.logs(), /TypeError|Unhandled|simulated cleanup failure/);
+});
+
+test('shutdown is bounded even when Redis stops answering with an active room', async t => {
+  let blackhole = false;
+  const resp = await startMockRespServer({ onCommand: () => blackhole });
+  const node = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'synthetic-admin-for-tests' });
+  let client;
+  t.after(async () => { client?.close(); await node.stop(); await resp.close(); });
+  client = await connectWs(node.port, '/ws?protocol=3&bootstrap=1&room=shutdown-test');
+  await client.waitForMessage(m => m.type === 'hello');
+  blackhole = true;
+  const started = Date.now();
+  await node.stop();
+  assert.equal(node.child.exitCode, 0, node.logs());
+  assert.ok(Date.now() - started < 2900);
+});
+
+test('two nodes automatically repair missed create/edit/pin/seen/delete events while sockets stay connected', async t => {
+  let blockSubscribe = false;
+  const dropped = new Set(['newMessage', 'updateMessage', 'pinMessage', 'messagesSeen', 'deleteMessage']);
+  const resp = await startMockRespServer({ onCommand({ cmd, args, socket }) {
+    if (cmd === 'SUBSCRIBE' && blockSubscribe) { socket.write(encodeResp(new Error('subscriber unavailable'))); return true; }
+    if (cmd === 'PUBLISH' && dropped.has(JSON.parse(args[1]).type)) {
+      socket.write(encodeResp(new Error('publish unavailable'))); return true;
+    }
+    return false;
+  } });
+  const a = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'synthetic-admin-for-tests' });
+  const b = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'synthetic-admin-for-tests' });
+  const clients = [];
+  t.after(async () => { clients.forEach(c => c.close()); await a.stop(); await b.stop(); await resp.close(); });
+  const room = `recovery-${crypto.randomUUID()}`;
+  const query = `/ws?protocol=3&bootstrap=1&room=${room}&auth=synthetic-auth&tabId=`;
+  const sender = await connectWs(a.port, query + 'a'); clients.push(sender);
+  const peer = await connectWs(b.port, query + 'b'); clients.push(peer);
+  await sender.waitForMessage(m => m.type === 'hello'); await peer.waitForMessage(m => m.type === 'hello');
+  sender.sendJson({ type: 'create', clientMsgId: 'recover', text: 'original', isFile: false, expiresInMs: 120000 });
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck');
+  const id = ack.message.id;
+  await peer.waitForMessage(m => m.type === 'history' && m.message.id === id, 8000);
+  peer.sendJson({ type: 'ping' }); await peer.waitForMessage(m => m.type === 'pong');
+
+  // Both publish loss and a disconnected subscriber must converge without client sync.
+  blockSubscribe = true; resp.disconnectSubscribers();
+  sender.sendJson({ type: 'update', id, text: 'edited' });
+  await peer.waitForMessage(m => m.type === 'history' && m.message.text === 'edited', 8000);
+  sender.sendJson({ type: 'pin', id });
+  await peer.waitForMessage(m => m.type === 'syncComplete' && m.pinnedMessageIds.includes(id), 8000);
+  peer.sendJson({ type: 'seen', id });
+  await sender.waitForMessage(m => m.type === 'messagesSeen' && m.updates.some(u => u.id === id && u.seenCount === 2), 8000);
+  sender.sendJson({ type: 'delete', id });
+  await peer.waitForMessage(m => m.type === 'deleteMessage' && m.messageId === id, 8000);
+  assert.equal(sender.isClosed(), false); assert.equal(peer.isClosed(), false);
+  assert.equal(peer.messages.filter(m => m.type === 'history' && m.message.text === 'original').length, 1);
+  blockSubscribe = false;
+  const control = createClusterState({ VALKEY_URL: resp.url });
+  t.after(() => control.close());
+  // Inject an old event after reconciliation; an unchanged revision must not
+  // leave a resurrected message visible forever.
+  dropped.delete('newMessage');
+  const reconnectDeadline = Date.now() + 7000;
+  while (resp.subscriberCount('shareli:v1:events') < 2 && Date.now() < reconnectDeadline) await pause(30);
+  assert.equal(resp.subscriberCount('shareli:v1:events'), 2);
+  const markerIndex = peer.messages.length;
+  await control.publish({ type: 'newMessage', roomId: room, message: { ...ack.message, text: 'late stale event' } });
+  await peer.waitForMessage(m => m.type === 'newMessage' && m.message.text === 'late stale event', 8000);
+  await peer.waitForMessage(m => m.type === 'deleteMessage' && m.messageId === id && peer.messages.indexOf(m) >= markerIndex, 8000);
+
+  // Reusing a deleted room name must not give existing clients access to a
+  // replacement room with different credentials, even if closeRoom was missed.
+  await control.withRoomLock(room, lease => control.deleteRoom(room, { lease }));
+  await control.withRoomLock(room, lease => control.saveRoom({ id: room, authHash: 'different-auth',
+    createdAt: Date.now(), messages: [{ id: 'replacement-secret', text: 'must-not-be-delivered',
+      updatedAt: Date.now(), expiresAt: Date.now() + 30000, seenBy: new Set() }] }, { lease }));
+  await peer.waitForClose(8000);
+  assert.equal(peer.messages.some(m => m.message?.id === 'replacement-secret'), false);
+});
+
+test('a rejected room commit gives a retryable message error, then the same ID can succeed', async t => {
+  let rejectCreate = false;
+  const resp = await startMockRespServer({ onCommand({ cmd, args, socket }) {
+    if (!rejectCreate || cmd !== 'EVAL' || !args[0].startsWith('-- shareli:room-commit:v1')) return false;
+    const argv = args.slice(2 + Number(args[1]));
+    if (!argv[1].includes('retry-create')) return false;
+    socket.write(encodeResp(0)); return true;
+  } });
+  const node = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'synthetic-admin-for-tests' });
+  let client;
+  t.after(async () => { client?.close(); await node.stop(); await resp.close(); });
+  client = await connectWs(node.port, '/ws?protocol=3&bootstrap=1&room=retry-room');
+  await client.waitForMessage(m => m.type === 'hello');
+  const action = { type: 'create', text: 'retry-create', clientMsgId: 'retry-create', isFile: false, expiresInMs: 30000 };
+  rejectCreate = true; client.sendJson(action);
+  await client.waitForMessage(m => m.type === 'error' && m.clientMsgId === 'retry-create');
+  assert.equal(client.messages.some(m => m.type === 'messageAck'), false);
+  rejectCreate = false; client.sendJson(action);
+  await client.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'retry-create');
+});
+
+test('reconnect sync prevents duplicate reconciliation history, legacy R2 disconnect loops, and idle syncComplete', async t => {
+  const resp = await startMockRespServer();
+  const adminSecret = 'synthetic-admin-for-tests-long-enough';
+  const node = await startShareliNode({ ...r2Env, VALKEY_URL: resp.url, ADMIN_SECRET: adminSecret });
+  const cluster = createClusterState({ VALKEY_URL: resp.url });
+  const clients = [];
+  t.after(async () => { clients.forEach(c => c.close()); cluster.close(); await node.stop(); await resp.close(); });
+
+  const roomA = `reconcile-clean-${crypto.randomUUID()}`;
+  const sender = await connectWs(node.port, `/ws?protocol=3&bootstrap=1&room=${roomA}&tabId=s`);
+  const peer = await connectWs(node.port, `/ws?protocol=3&bootstrap=1&room=${roomA}&tabId=p`);
+  clients.push(sender, peer);
+  await sender.waitForMessage(m => m.type === 'hello');
+  await peer.waitForMessage(m => m.type === 'hello');
+
+  sender.sendJson({ type: 'create', clientMsgId: 'live-1', text: 'hello-live', isFile: false, expiresInMs: 60000 });
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'live-1');
+  await peer.waitForMessage(m => m.type === 'newMessage' && m.message.id === ack.message.id);
+  peer.close();
+
+  const peerReconnected = await connectWs(node.port, `/ws?protocol=3&bootstrap=1&room=${roomA}&tabId=p`);
+  clients.push(peerReconnected);
+  await peerReconnected.waitForMessage(m => m.type === 'hello');
+  peerReconnected.sendJson({ type: 'sync', known: [{ id: ack.message.id, updatedAt: ack.message.updatedAt, seenCount: 1 }] });
+  await peerReconnected.waitForMessage(m => m.type === 'syncComplete');
+
+  // Seed a room containing an R2 object and connect a protocol=2 client resuming via known.
+  const roomB = `legacy-r2-${crypto.randomUUID()}`;
+  const now = Date.now();
+  await cluster.withRoomLock(roomB, lease => cluster.saveRoom({
+    id: roomB,
+    createdAt: now,
+    lastActiveAt: now,
+    messages: [{
+      id: 'r2-msg-1',
+      text: 'remote',
+      isFile: true,
+      object: { key: 'shareli/legacy-r2-test', bytes: 64, expiresAt: now + 60000 },
+      authorId: 'other',
+      authorName: 'Guest 01',
+      authorColor: '#123456',
+      createdAt: now,
+      updatedAt: 1000,
+      expiresAt: now + 60000,
+      seenBy: new Set(['other'])
+    }]
+  }, { lease }));
+
+  const legacy = await connectWs(node.port, `/ws?protocol=2&room=${roomB}&tabId=legacy`);
+  clients.push(legacy);
+  await legacy.waitForMessage(m => m.type === 'hello');
+  legacy.sendJson({ type: 'sync', known: [{ id: 'r2-msg-1', updatedAt: 1000, seenCount: 1 }] });
+  await legacy.waitForMessage(m => m.type === 'syncComplete');
+
+  // Let the 5-second reconciliation interval run across both active rooms.
+  await pause(5600);
+
+  const login = await httpRequest(node.port, { method: 'POST', path: '/admin/login', body: `key=${encodeURIComponent(adminSecret)}` });
+  const adminCookie = login.headers['set-cookie'][0].split(';')[0];
+  const metrics = await httpRequest(node.port, { path: '/admin/metrics', headers: { Cookie: adminCookie } });
+  const metricsJson = JSON.parse(metrics.body);
+  assert.ok(metricsJson.cluster.reconciliation.runs >= 2);
+
+  assert.equal(sender.messages.some(m => m.type === 'syncComplete' || m.type === 'history'), false);
+  assert.equal(peerReconnected.messages.filter(m => m.type === 'history').length, 0);
+  assert.equal(peerReconnected.messages.filter(m => m.type === 'syncComplete').length, 1);
+  assert.equal(legacy.isClosed(), false);
+  assert.equal(legacy.messages.filter(m => m.type === 'history').length, 0);
+  assert.equal(legacy.messages.filter(m => m.type === 'syncComplete').length, 1);
+});

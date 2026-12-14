@@ -89,13 +89,9 @@ function parseRedisUrl(rawUrl) {
 }
 
 class RespConnection {
-  constructor(cfg, { onPush = null, onReady = null } = {}) {
-    this.cfg = cfg;
-    this.onPush = onPush;
-    this.onReady = onReady;
-    this.socket = null;
-    this.parser = new RespParser();
-    this.pending = [];
+  constructor(cfg, { onPush = null, onReady = null, commandTimeoutMs = 5000, connectTimeoutMs = 12000 } = {}) {
+    Object.assign(this, { cfg, onPush, onReady, commandTimeoutMs, connectTimeoutMs });
+    this.connection = null;
     this.closed = false;
     this.ready = false;
     this.reconnectDelay = 250;
@@ -107,78 +103,72 @@ class RespConnection {
     if (this.closed) return Promise.reject(new Error('Connection closed'));
     if (this.ready) return Promise.resolve();
     if (this.connectPromise) return this.connectPromise;
+    const socket = this.cfg.useTls
+      ? tls.connect({ host: this.cfg.host, port: this.cfg.port, servername: net.isIP(this.cfg.host) ? undefined : this.cfg.host })
+      : net.createConnection({ host: this.cfg.host, port: this.cfg.port });
+    const conn = { socket, parser: new RespParser(), pending: [], failed: false };
+    this.connection = conn;
     this.connectPromise = new Promise((resolve, reject) => {
-      const sock = this.cfg.useTls
-        ? tls.connect({ host: this.cfg.host, port: this.cfg.port, servername: this.cfg.host })
-        : net.createConnection({ host: this.cfg.host, port: this.cfg.port });
-      this.socket = sock;
-      this.parser = new RespParser();
-      let settled = false;
-
-      const failPending = err => {
-        while (this.pending.length) {
-          const job = this.pending.shift();
-          clearTimeout(job.timer);
-          job.reject(err);
-        }
-      };
-
-      sock.setKeepAlive(true, 15000);
-      sock.once(this.cfg.useTls ? 'secureConnect' : 'connect', async () => {
+      conn.rejectConnect = reject;
+      conn.timer = setTimeout(() => this.drop(conn, new Error('Valkey/Redis connection timeout')), this.connectTimeoutMs);
+      socket.setKeepAlive(true, 15000);
+      socket.once(this.cfg.useTls ? 'secureConnect' : 'connect', async () => {
         try {
           if (this.cfg.password) {
-            if (this.cfg.username) await this.rawSend(['AUTH', this.cfg.username, this.cfg.password], 12000);
-            else await this.rawSend(['AUTH', this.cfg.password], 12000);
+            await this.rawSend(this.cfg.username
+              ? ['AUTH', this.cfg.username, this.cfg.password]
+              : ['AUTH', this.cfg.password], this.connectTimeoutMs);
           }
-          if (this.cfg.db > 0) await this.rawSend(['SELECT', String(this.cfg.db)], 12000);
+          if (this.cfg.db > 0) await this.rawSend(['SELECT', String(this.cfg.db)], this.connectTimeoutMs);
+          if (this.onReady) await this.onReady(this);
+          if (conn.failed || this.connection !== conn || this.closed) return;
+          clearTimeout(conn.timer);
           this.ready = true;
           this.reconnectDelay = 250;
-          if (this.onReady) await this.onReady(this);
           this.connectPromise = null;
-          settled = true;
           resolve();
-        } catch (err) {
-          this.ready = false;
-          this.connectPromise = null;
-          try { sock.destroy(); } catch {}
-          if (!settled) { settled = true; reject(err); }
-        }
+        } catch (error) { this.drop(conn, error); }
       });
-
-      sock.on('data', chunk => {
-        let values;
-        try { values = this.parser.push(chunk); }
-        catch (err) {
-          failPending(err);
-          try { sock.destroy(); } catch {}
-          return;
-        }
-        for (const val of values) {
-          if (this.onPush && Array.isArray(val) && val[0] === 'message') {
-            this.onPush(val[1], val[2]);
-            continue;
-          }
-          const job = this.pending.shift();
-          if (job) {
+      socket.on('data', chunk => {
+        if (conn.failed || this.connection !== conn) return;
+        try {
+          for (const value of conn.parser.push(chunk)) {
+            if (this.onPush && Array.isArray(value) && value[0] === 'message') {
+              this.onPush(value[1], value[2]);
+              continue;
+            }
+            const job = conn.pending.shift();
+            if (!job) continue;
             clearTimeout(job.timer);
-            if (val && typeof val === 'object' && val.__respError) job.reject(new Error(val.__respError));
-            else job.resolve(val);
+            if (value && typeof value === 'object' && value.__respError) job.reject(new Error(value.__respError));
+            else job.resolve(value);
           }
-        }
+        } catch (error) { this.drop(conn, error); }
       });
-
-      const onDrop = () => {
-        const wasReady = this.ready;
-        this.ready = false;
-        this.connectPromise = null;
-        failPending(new Error('Valkey/Redis connection lost'));
-        if (!settled) { settled = true; reject(new Error('Valkey/Redis connection failed')); }
-        if (!this.closed && (wasReady || !this.reconnectTimer)) this.scheduleReconnect();
-      };
-      sock.on('error', () => {});
-      sock.on('close', onDrop);
+      socket.on('error', () => this.drop(conn, new Error('Valkey/Redis connection lost')));
+      socket.on('close', () => this.drop(conn, new Error('Valkey/Redis connection lost')));
     });
     return this.connectPromise;
+  }
+
+  drop(conn, error) {
+    if (!conn || conn.failed) return;
+    conn.failed = true;
+    clearTimeout(conn.timer);
+    // Fail the entire FIFO: RESP2 has no IDs to match a late reply after timeout.
+    for (const job of conn.pending.splice(0)) {
+      clearTimeout(job.timer);
+      job.reject(error);
+    }
+    conn.rejectConnect?.(error);
+    conn.socket.destroy();
+    // An old socket's close event must never reset a replacement connection.
+    if (this.connection === conn) {
+      this.connection = null;
+      this.ready = false;
+      this.connectPromise = null;
+      if (!this.closed) this.scheduleReconnect();
+    }
   }
 
   scheduleReconnect() {
@@ -187,51 +177,45 @@ class RespConnection {
     this.reconnectDelay = Math.min(5000, this.reconnectDelay * 2);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect().catch(() => { if (!this.closed) this.scheduleReconnect(); });
+      this.connect().catch(() => this.scheduleReconnect());
     }, delay);
     this.reconnectTimer.unref();
   }
 
-  rawSend(args, timeoutMs = 5000) {
+  rawSend(args, timeoutMs = this.commandTimeoutMs) {
     return new Promise((resolve, reject) => {
-      if (!this.socket || this.socket.destroyed || !this.socket.writable) {
+      const conn = this.connection;
+      if (this.closed || !conn || conn.failed || conn.socket.destroyed || !conn.socket.writable) {
         reject(new Error('Valkey/Redis socket unavailable'));
         return;
       }
-      const timer = setTimeout(() => {
-        const idx = this.pending.findIndex(j => j.timer === timer);
-        if (idx !== -1) this.pending.splice(idx, 1);
-        reject(new Error(`Valkey/Redis command timeout: ${args[0]}`));
-      }, timeoutMs);
-      this.pending.push({ resolve, reject, timer });
-      this.socket.write(encodeCommand(args));
+      const timer = setTimeout(() => this.drop(conn, new Error(`Valkey/Redis command timeout: ${args[0]}`)), timeoutMs);
+      conn.pending.push({ resolve, reject, timer });
+      try { conn.socket.write(encodeCommand(args)); }
+      catch (error) { this.drop(conn, error); }
     });
   }
 
-  async command(args, timeoutMs = 5000) {
+  async command(args) {
     if (!this.ready) await this.connect();
-    return this.rawSend(args, timeoutMs);
+    return this.rawSend(args);
   }
 
   close() {
     this.closed = true;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    while (this.pending.length) {
-      const job = this.pending.shift();
-      clearTimeout(job.timer);
-      job.reject(new Error('Connection closed'));
-    }
-    try { this.socket?.destroy(); } catch {}
+    this.drop(this.connection, new Error('Connection closed'));
   }
 }
 
-function createRespClient(url) {
+function createRespClient(url, options = {}) {
   const cfg = parseRedisUrl(url);
   const subscriptions = new Map();
   const activeChannels = new Set();
-  const cmd = new RespConnection(cfg);
+  const cmd = new RespConnection(cfg, options);
   const sub = new RespConnection(cfg, {
+    ...options,
     onPush: (channel, message) => {
       const handlers = subscriptions.get(channel);
       if (!handlers) return;
@@ -253,7 +237,7 @@ function createRespClient(url) {
 
   const subKeepalive = setInterval(() => {
     if (sub.ready && subscriptions.size > 0) {
-      sub.rawSend(['PING'], 5000).catch(() => { try { sub.socket?.destroy(); } catch {} });
+      sub.rawSend(['PING'], 5000).catch(() => {});
     }
   }, 30000);
   subKeepalive.unref();

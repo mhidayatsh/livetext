@@ -1527,10 +1527,15 @@ async function connect(options = {}) {
   curSocket.binaryType = 'arraybuffer';
   socket = curSocket;
   let historyRetryTimer = null;
+  function knownMessageVersions() {
+    return messages
+      .filter(m => !m.id.startsWith('temp-'))
+      .map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt, seenCount: Number(m.seenCount) || 1 }));
+  }
   function requestHistory() {
     if (socket !== curSocket || requestedRoom !== currentRoomId || curSocket.readyState !== WebSocket.OPEN) return;
     historyRequested = true;
-    send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
+    send({ type: 'sync', known: knownMessageVersions() });
   }
   curSocket.addEventListener('close', () => clearTimeout(historyRetryTimer));
 
@@ -1762,7 +1767,7 @@ async function connect(options = {}) {
       const tmp = own && requestId ? messages.find(m => m.id === requestId && m.authorId === clientId) : null;
       if (payload.type === 'messageAck') {
         if (!tmp) {
-          send({ type: 'sync', known: messages.filter(m => !m.id.startsWith('temp-')).map(m => ({ id: m.id, updatedAt: m.updatedAt || m.createdAt })) });
+          send({ type: 'sync', known: knownMessageVersions() });
           return;
         }
         payload.message.text = tmp.text;
