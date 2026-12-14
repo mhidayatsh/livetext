@@ -11,12 +11,12 @@ Use `deploy/render.yaml` as the Blueprint path, or create a **Web Service**, Nod
 - Root: the directory containing `server.js` and `package-lock.json`. This local repository has them at its root. If your remote repository nests them under `share text live`, use that remote subdirectory.
 - Build: `npm ci --omit=dev`. Start: `npm start`. No `dist` output directory.
 - Node 22 or newer. Let Render supply `PORT`.
-- Preserve `SESSION_SECRET`, `ADMIN_SECRET`, and any `ADMIN_USERS` through the hosting dashboard. Never put them in Git or chat.
+- Preserve `SESSION_SECRET`, `ADMIN_SECRET`, and any `ADMIN_USERS` through the hosting dashboard. Never put them in Git or chat. Rotate any secrets that were previously exposed in screenshots, logs, or chat.
 - Keep `ATTACHMENT_STORAGE=memory` initially; current file behaviour remains available.
-- Use exactly one instance. Rooms, history, deduplication and moderation state are still process-local. Replicas require shared state/routing first.
-- Automatic deploys remain off while validating. Restarts reset room history.
+- **Single-node vs multi-node routing:** By default, rooms, history, deduplication and moderation state live in process RAM (suitable only when traffic hits 1 instance). If your host routes connections across multiple runners (for example Enzonic Free's 2-node runners), set `VALKEY_URL` or `REDIS_URL` (auto-detected from `VALKEY_URL`, `REDIS_URL`, `REDIS_PRIVATE_URL`, `UPSTASH_REDIS_URL`, or a `redis://`/`valkey://` `DATABASE_URL`) so all instances synchronize room state, presence, typing, moderation, and R2 upload tickets/cleanup via Valkey/Redis Pub/Sub.
+- Automatic deploys remain off while validating. Without Valkey/Redis, restarts reset room history.
 
-Run `npm run check:deployment -- https://YOUR-STAGING-HOST` from an Indian network. The checker measures HTTP/handshake timings and does not read chat history. Localhost timing is not evidence of production speed.
+Run `npm run check:deployment -- https://YOUR-STAGING-HOST` and `npm run check:routing -- https://YOUR-STAGING-HOST` from an Indian network. The deployment and routing checkers measure HTTP/handshake timings, verify single-instance `instanceId` routing across 8 clients + reconnect, and do not read existing chat history. Localhost timing is not evidence of production speed.
 
 ## 2. Configure a private R2 Standard bucket
 

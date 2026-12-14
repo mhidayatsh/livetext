@@ -6,7 +6,9 @@ const zlib = require("zlib");
 const { packAttachment, unpackAttachment } = require("./lib/attachment-wire");
 const { createAdminAuth } = require("./lib/admin-auth");
 const { createR2Store } = require("./lib/r2-store");
-const r2Store = createR2Store();
+const { createClusterState } = require("./lib/cluster-state");
+const clusterStore = createClusterState();
+const r2Store = createR2Store(process.env, { cluster: clusterStore });
 const REMOTE_ATTACHMENT = Symbol("verifiedR2Attachment");
 const { createAdminAudit } = require("./lib/admin-audit");
 
@@ -24,6 +26,7 @@ if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Con
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
 const BUILD_ID = "76";
+const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
 const DEFAULT_EXPIRES_IN_MS = 2 * 60 * 1000;
@@ -117,11 +120,13 @@ const traffic = { inboundBytes: 0, outboundBytes: 0, byType: Object.create(null)
 const adminActions = adminAudit.entries;
 const moderationReports = [];
 const SESSION_SECRET = process.env.SESSION_SECRET || DEVELOPER_ADMIN_SECRET || crypto.randomBytes(32).toString('hex');
+let activeSessionSecret = SESSION_SECRET;
+let clusterReadyPromise = null;
 function signedSessionId(req) {
   const value = parseCookies(req).shareli_session || '';
   const [id, expires, signature] = value.split('.');
   if (!/^[a-f0-9]{32}$/.test(id || '') || !/^\d{13}$/.test(expires || '') || Number(expires) <= Date.now()) return null;
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`${id}.${expires}`).digest('hex');
+  const expected = crypto.createHmac('sha256', activeSessionSecret).update(`${id}.${expires}`).digest('hex');
   return safeCompare(signature, expected) ? `signed-${id}` : null;
 }
 // Anonymous identity only: private-room authorization is checked separately.
@@ -129,7 +134,7 @@ function issueSession(req) {
   if (!consumeIngress(`sessionIssue:${getRequestIp(req)}`, 1, 60)) return null;
   const id = crypto.randomBytes(16).toString('hex');
   const value = `${id}.${Date.now() + 30 * 86400000}`;
-  const signature = crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('hex');
+  const signature = crypto.createHmac('sha256', activeSessionSecret).update(value).digest('hex');
   return {
     id: `signed-${id}`,
     cookie: `shareli_session=${value}.${signature}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`
@@ -139,16 +144,58 @@ function recordAdminAction(action, room, outcome, actor = 'owner') {
   adminAudit.record({ at: new Date().toISOString(), actor, action, room: String(room || '').slice(0, 128), outcome });
 }
 
+function createDefaultAbuseState() {
+  return { spamTextTimestamps: [], spamFileTimestamps: [], spamWarnings: 0, muteCount: 0, mutedUntil: 0, lastActiveAt: Date.now() };
+}
+
 function getAbuseState(key) {
   let state = abuseStates.get(key);
   if (!state) {
     // Never evict an active mute to admit an attacker-created identity.
     if (abuseStates.size >= MAX_ABUSE_RECORDS) return null;
-    state = { spamTextTimestamps: [], spamFileTimestamps: [], spamWarnings: 0, muteCount: 0, mutedUntil: 0 };
+    state = createDefaultAbuseState();
     abuseStates.set(key, state);
   }
   state.lastActiveAt = Date.now();
   return state;
+}
+
+async function loadClientAbuse(client) {
+  if (!clusterStore || !client?.roomId || !client?.id) return client?.abuse;
+  const key = `${client.roomId}:${client.id}`;
+  const stored = await clusterStore.getAbuseState(key);
+  const state = stored ? { ...createDefaultAbuseState(), ...stored } : createDefaultAbuseState();
+  abuseStates.set(key, state);
+  client.abuse = state;
+  return state;
+}
+
+async function saveClientAbuse(client) {
+  if (!clusterStore || !client?.roomId || !client?.id || !client?.abuse) return;
+  client.abuse.lastActiveAt = Date.now();
+  await clusterStore.saveAbuseState(`${client.roomId}:${client.id}`, client.abuse).catch(() => {});
+}
+
+async function getFailedAttemptRecord(scope, key, windowMs, localMap) {
+  if (clusterStore) {
+    const rec = await clusterStore.getFailedAttempt(scope, key);
+    return rec && (Date.now() - rec.lastAttempt) < windowMs ? rec : null;
+  }
+  const rec = localMap.get(key);
+  return rec && (Date.now() - rec.lastAttempt) < windowMs ? rec : null;
+}
+
+async function recordFailedAttemptRecord(scope, key, windowMs, localMap) {
+  if (clusterStore) return clusterStore.recordFailedAttempt(scope, key, windowMs);
+  const prev = localMap.get(key);
+  const next = { count: (prev && (Date.now() - prev.lastAttempt) < windowMs ? prev.count : 0) + 1, lastAttempt: Date.now() };
+  localMap.set(key, next);
+  return next;
+}
+
+async function clearFailedAttemptRecord(scope, key, localMap) {
+  if (clusterStore) return clusterStore.clearFailedAttempt(scope, key);
+  localMap.delete(key);
 }
 
 function consumeIngress(key, bytes, limit) {
@@ -287,43 +334,145 @@ function normalizeRoomId(value) {
   return roomId || "public";
 }
 
+const presenceQueues = new Map();
+const lastPresencePayloads = new Map();
+const nextExpiryAtByRoom = new Map();
+const activeTypingRooms = new Set();
+
+function noteMessageExpiry(roomId, expiresAt) {
+  if (!expiresAt) return;
+  const prev = nextExpiryAtByRoom.get(roomId);
+  if (!prev || expiresAt < prev) nextExpiryAtByRoom.set(roomId, expiresAt);
+}
+
+function updateRoomNextExpiry(room) {
+  if (!room || !Array.isArray(room.messages) || room.messages.length === 0) {
+    if (room?.id) nextExpiryAtByRoom.delete(room.id);
+    return;
+  }
+  let min = Infinity;
+  for (const m of room.messages) {
+    if (m.expiresAt && m.expiresAt < min) min = m.expiresAt;
+  }
+  if (Number.isFinite(min)) nextExpiryAtByRoom.set(room.id, min);
+  else nextExpiryAtByRoom.delete(room.id);
+}
+
+function createRoomRecord(id, safeAdminToken = null, safeAuthHash = null) {
+  const now = Date.now();
+  return {
+    id,
+    messages: [],
+    processedCreates: new Map(),
+    typingDrafts: new Map(),
+    pinnedMessageIds: [],
+    pinnedMessageId: null,
+    adminToken: safeAdminToken,
+    authHash: safeAuthHash,
+    sharingPausedUntil: 0,
+    createdAt: now,
+    lastActiveAt: now
+  };
+}
+
+// Safe upgrade: only set credentials on an empty, unoccupied private room.
+function applySafeRoomCredentialUpgrade(room, safeAdminToken, safeAuthHash, totalRoomUsers) {
+  let changed = false;
+  if (room.id !== "public" && !room.adminToken && safeAdminToken && room.messages.length === 0 && totalRoomUsers === 0) {
+    room.adminToken = safeAdminToken;
+    changed = true;
+  }
+  if (room.id !== "public" && !room.authHash && safeAuthHash && room.messages.length === 0 && totalRoomUsers === 0) {
+    room.authHash = safeAuthHash;
+    changed = true;
+  }
+  return changed;
+}
+
 function getRoom(roomId, adminToken = null, authHash = null) {
   const id = normalizeRoomId(roomId);
   const safeAdminToken = id === "public" ? null : (adminToken ? String(adminToken).slice(0, 128) : null);
   const safeAuthHash = id === "public" ? null : (authHash ? String(authHash).slice(0, 128) : null);
 
   if (!rooms.has(id)) {
-    rooms.set(id, {
-      id,
-      messages: [],
-      processedCreates: new Map(),
-      typingDrafts: new Map(),
-      pinnedMessageIds: [],
-      pinnedMessageId: null,
-      adminToken: safeAdminToken,
-      authHash: safeAuthHash,
-      createdAt: Date.now(),
-      lastActiveAt: Date.now()
-    });
+    rooms.set(id, createRoomRecord(id, safeAdminToken, safeAuthHash));
   }
 
   const room = rooms.get(id);
-
-  // Safe upgrade: if private room was just auto-created (no messages, no users)
-  // and now the real creator provides an adminToken or authHash, set them.
-  // Never upgrade an active room (has messages or users) or the public room — prevents hijacking.
-  if (id !== "public" && !room.adminToken && safeAdminToken && room.messages.length === 0 && clientsInRoom(id).length === 0) {
-    room.adminToken = safeAdminToken;
-  }
-  if (id !== "public" && !room.authHash && safeAuthHash && room.messages.length === 0 && clientsInRoom(id).length === 0) {
-    room.authHash = safeAuthHash;
-  }
-
+  applySafeRoomCredentialUpgrade(room, safeAdminToken, safeAuthHash, clientsInRoom(id).length);
   return room;
+}
+
+async function loadRoomReadOnly(roomId) {
+  const id = normalizeRoomId(roomId);
+  if (!clusterStore) return rooms.get(id) || null;
+  const room = await clusterStore.loadRoom(id);
+  if (room) updateRoomNextExpiry(room);
+  return room;
+}
+
+function serializeMessageSnapshot(message) {
+  if (!message) return null;
+  const { seenBy, ...rest } = message;
+  return {
+    ...rest,
+    seenCount: seenBy instanceof Set ? seenBy.size : (typeof message.seenCount === 'number' ? message.seenCount : 1)
+  };
+}
+
+function buildDeleteMessageEvent(room, messageId) {
+  if (Array.isArray(room.pinnedMessageIds)) {
+    room.pinnedMessageIds = room.pinnedMessageIds.filter(id => id !== messageId);
+    room.pinnedMessageId = room.pinnedMessageIds[0] || null;
+  } else if (room.pinnedMessageId === messageId) {
+    room.pinnedMessageId = null;
+  }
+  return {
+    type: "deleteMessage",
+    roomId: room.id,
+    messageId,
+    pinnedMessageIds: room.pinnedMessageIds || [],
+    pinnedMessageId: room.pinnedMessageId
+  };
+}
+
+function buildPinEvent(room) {
+  if (!Array.isArray(room.pinnedMessageIds)) {
+    room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
+  }
+  room.pinnedMessageIds = room.pinnedMessageIds.filter(id => room.messages.some(m => m.id === id));
+  room.pinnedMessageId = room.pinnedMessageIds[0] || null;
+  return {
+    type: "pinMessage",
+    roomId: room.id,
+    pinnedMessageIds: room.pinnedMessageIds,
+    pinnedMessageId: room.pinnedMessageId
+  };
+}
+
+function enqueueClientAction(client, fn) {
+  const next = (client.actionQueue || Promise.resolve()).then(fn).catch(() => {});
+  client.actionQueue = next;
+  return next;
 }
 
 function clientsInRoom(roomId) {
   return Array.from(roomConnections.get(roomId) || []);
+}
+
+async function cleanupEmptyRoomOnLeave(roomId) {
+  if (!clusterStore || roomId === "public") return;
+  await withRoomState(roomId, async (room, ctx) => {
+    if (!room || room.messages.length > 0) return;
+    const merged = await clusterStore.getMergedPresence(roomId).catch(() => []);
+    if (merged.length > 0) return;
+    if (!room.adminToken) {
+      ctx.deleteRoom = true;
+    } else {
+      room.lastActiveAt = Date.now();
+      ctx.dirty = true;
+    }
+  }).catch(() => {});
 }
 
 function cleanupClient(connectionId, client, room) {
@@ -334,8 +483,23 @@ function cleanupClient(connectionId, client, room) {
     connections.delete(client);
     if (!connections.size) roomConnections.delete(client.roomId);
   }
+
+  const stillConnectedInRoom = clientsInRoom(client.roomId).some((c) => c.id === client.id);
+  if (clusterStore) {
+    void syncRoomPresence(client.roomId);
+    if (!stillConnectedInRoom) {
+      void clusterStore.setTypingDraft(client.roomId, client.id, null)
+        .then(drafts => emitClusterEvents([{ type: "typing", roomId: client.roomId, drafts }]))
+        .catch(() => {});
+    }
+    if (clientsInRoom(client.roomId).length === 0) {
+      lastPresencePayloads.delete(client.roomId);
+      void cleanupEmptyRoomOnLeave(client.roomId);
+    }
+    return;
+  }
+
   if (room) {
-    const stillConnectedInRoom = clientsInRoom(room.id).some((c) => c.id === client.id);
     if (!stillConnectedInRoom) {
       room.typingDrafts.delete(client.id);
     }
@@ -347,6 +511,7 @@ function cleanupClient(connectionId, client, room) {
       if (!room.adminToken) {
         // Public custom rooms (no owner) → delete immediately
         rooms.delete(room.id);
+        nextExpiryAtByRoom.delete(room.id);
       } else {
         // Private rooms → mark empty timestamp, let grace period handle deletion
         room.lastActiveAt = Date.now();
@@ -368,10 +533,9 @@ function broadcastToAll(payload) {
   }
 }
 
-function broadcastPresence(roomId) {
-  const roomClients = clientsInRoom(roomId);
+function localUniquePresenceUsers(roomId) {
   const uniqueUsers = new Map();
-  for (const client of roomClients) {
+  for (const client of clientsInRoom(roomId)) {
     if (!uniqueUsers.has(client.id)) {
       uniqueUsers.set(client.id, {
         id: client.id,
@@ -381,14 +545,234 @@ function broadcastPresence(roomId) {
       });
     }
   }
-  const users = Array.from(uniqueUsers.values());
+  return Array.from(uniqueUsers.values());
+}
 
-  broadcastToRoom(roomId, {
+function broadcastPresence(roomId, explicitUsers = null) {
+  const users = explicitUsers || localUniquePresenceUsers(roomId);
+  const payload = {
     type: "presence",
     roomId,
     count: users.length,
     users
-  });
+  };
+  lastPresencePayloads.set(roomId, JSON.stringify(users));
+  broadcastToRoom(roomId, payload);
+}
+
+/** Synchronizes this instance's room presence to Valkey and fans out merged room presence. */
+function syncRoomPresence(roomId, options = {}) {
+  const { publish = true, refreshOnly = false } = options;
+  if (!clusterStore) {
+    if (!refreshOnly) broadcastPresence(roomId);
+    return Promise.resolve();
+  }
+  const prev = presenceQueues.get(roomId) || Promise.resolve();
+  const run = prev.catch(() => {}).then(async () => {
+    const localUsers = localUniquePresenceUsers(roomId);
+    await clusterStore.updatePresence(roomId, INSTANCE_ID, localUsers);
+    if (clientsInRoom(roomId).length > 0) {
+      const merged = await clusterStore.getMergedPresence(roomId);
+      const serialized = JSON.stringify(merged);
+      if (!refreshOnly || serialized !== lastPresencePayloads.get(roomId)) {
+        broadcastPresence(roomId, merged);
+      }
+    }
+    if (publish) {
+      await clusterStore.publish({ type: 'presence', roomId, originInstanceId: INSTANCE_ID });
+    }
+  }).catch(() => {});
+  const settled = run.catch(() => {});
+  presenceQueues.set(roomId, settled);
+  settled.then(() => { if (presenceQueues.get(roomId) === settled) presenceQueues.delete(roomId); });
+  return run;
+}
+
+function applyRoomEventLocally(event) {
+  if (!event || !event.type) return;
+  const { type, roomId } = event;
+  if (type === 'presence') {
+    if (clientsInRoom(roomId).length > 0 && clusterStore) {
+      void syncRoomPresence(roomId, { publish: false, refreshOnly: false });
+    }
+    return;
+  }
+  if (type === 'evictClient') {
+    for (const [existingConnId, existingClient] of clients.entries()) {
+      if (existingClient.id === event.clientId && existingClient.connectionId !== event.originConnectionId) {
+        if ((!event.tabId && !existingClient.tabId) || (event.tabId && existingClient.tabId === event.tabId)) {
+          cleanupClient(existingConnId, existingClient, rooms.get(existingClient.roomId));
+          try { existingClient.socket.destroy(); } catch {}
+        }
+      }
+    }
+    return;
+  }
+  if (type === 'globalBroadcast') {
+    broadcastToAll({ type: 'broadcast', message: event.message, timestamp: event.timestamp });
+    return;
+  }
+  if (type === 'notifyMuted') {
+    for (const c of clientsInRoom(roomId)) {
+      if (c.id === event.targetId) {
+        if (c.abuse) {
+          c.abuse.mutedUntil = Math.max(c.abuse.mutedUntil || 0, event.mutedUntil || 0);
+          c.abuse.lastActiveAt = Date.now();
+        }
+        sendJson(c.socket, { type: 'muted', mutedUntil: event.mutedUntil, message: event.message });
+      }
+    }
+    return;
+  }
+  if (type === 'closeRoom') {
+    nextExpiryAtByRoom.delete(roomId);
+    activeTypingRooms.delete(roomId);
+    broadcastToRoom(roomId, { type: 'clearMessages' });
+    broadcastToRoom(roomId, { type: 'error', message: 'This room has been closed by the administrator.' });
+    for (const c of clientsInRoom(roomId)) c.socket.destroy();
+    return;
+  }
+  if (type === 'newMessage') {
+    const msg = event.message;
+    if (msg?.expiresAt) noteMessageExpiry(roomId, msg.expiresAt);
+    const frames = new Map();
+    for (const recipient of clientsInRoom(roomId)) {
+      if (event.senderConnectionId && recipient.connectionId === event.senderConnectionId && recipient.protocolVersion >= 2 && event.clientMsgId) {
+        acknowledgeMessage(recipient, msg, event.clientMsgId);
+      } else if (msg.object && recipient.protocolVersion < 3) {
+        void sendStoredMessage(recipient, 'newMessage', msg, { clientMsgId: event.clientMsgId || null }, roomId);
+      } else {
+        const mode = recipient.protocolVersion >= 3 ? 3 : 1;
+        if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'newMessage', message: messageForRecipient(msg, recipient), clientMsgId: event.clientMsgId || null }));
+        writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage');
+      }
+    }
+    return;
+  }
+  if (type === 'updateMessage') {
+    const msg = event.message;
+    if (msg?.expiresAt) noteMessageExpiry(roomId, msg.expiresAt);
+    const frames = new Map();
+    for (const client of clientsInRoom(roomId)) {
+      if (msg.object && client.protocolVersion < 3) {
+        void sendStoredMessage(client, 'updateMessage', msg, {}, roomId);
+        continue;
+      }
+      const mode = client.protocolVersion >= 3 ? 3 : 1;
+      if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'updateMessage', message: messageForRecipient(msg, client) }));
+      writeJsonFrame(client.socket, frames.get(mode), 'updateMessage');
+    }
+    return;
+  }
+  if (type === 'deleteMessage') {
+    broadcastToRoom(roomId, {
+      type: 'deleteMessage',
+      messageId: event.messageId,
+      pinnedMessageIds: event.pinnedMessageIds || [],
+      pinnedMessageId: event.pinnedMessageId || null
+    });
+    return;
+  }
+  if (type === 'pinMessage') {
+    broadcastToRoom(roomId, {
+      type: 'pinMessage',
+      pinnedMessageIds: event.pinnedMessageIds || [],
+      pinnedMessageId: event.pinnedMessageId || null
+    });
+    return;
+  }
+  if (type === 'clearMessages') {
+    nextExpiryAtByRoom.delete(roomId);
+    broadcastToRoom(roomId, { type: 'clearMessages' });
+    return;
+  }
+  if (type === 'typing') {
+    if (Array.isArray(event.drafts) && event.drafts.length > 0) activeTypingRooms.add(roomId);
+    else activeTypingRooms.delete(roomId);
+    broadcastToRoom(roomId, { type: 'typing', roomId, drafts: event.drafts || [] });
+    return;
+  }
+  if (type === 'systemNotice') {
+    broadcastToRoom(roomId, { type: 'systemNotice', message: event.message });
+    return;
+  }
+  if (type === 'roomBroadcast') {
+    broadcastToRoom(roomId, { type: 'broadcast', message: event.message, timestamp: event.timestamp });
+    return;
+  }
+  if (type === 'messagesSeen') {
+    broadcastToRoom(roomId, { type: 'messagesSeen', roomId, updates: event.updates || [] });
+  }
+}
+
+async function emitClusterEvents(events) {
+  for (const event of events) {
+    applyRoomEventLocally(event);
+    if (clusterStore && !event.localOnly) {
+      const { senderConnectionId, localOnly, ...pubEvent } = event;
+      await clusterStore.publish({ ...pubEvent, originInstanceId: INSTANCE_ID }).catch(() => {});
+    }
+  }
+}
+
+function handleClusterEvent(event) {
+  if (!event || event.originInstanceId === INSTANCE_ID) return;
+  applyRoomEventLocally(event);
+}
+
+/** Runs a read-modify-save room mutation under a local/cluster lock and emits events after commit. */
+async function withRoomState(roomId, fn, options = {}) {
+  const id = normalizeRoomId(roomId);
+  const { createIfMissing = false, adminToken = null, authHash = null } = options;
+  const safeAdminToken = id === "public" ? null : (adminToken ? String(adminToken).slice(0, 128) : null);
+  const safeAuthHash = id === "public" ? null : (authHash ? String(authHash).slice(0, 128) : null);
+
+  const runOnRoom = async () => {
+    const ctx = { dirty: false, deleteRoom: false, events: [], deletedObjects: [] };
+    let room;
+    if (!clusterStore) {
+      room = createIfMissing ? getRoom(id, safeAdminToken, safeAuthHash) : rooms.get(id);
+      if (!room) return { room: null, result: undefined, events: [] };
+    } else {
+      room = await clusterStore.loadRoom(id);
+      if (!room) {
+        if (!createIfMissing) return { room: null, result: undefined, events: [] };
+        room = createRoomRecord(id, safeAdminToken, safeAuthHash);
+        ctx.dirty = true;
+      } else if (createIfMissing && id !== "public" && ((!room.adminToken && safeAdminToken) || (!room.authHash && safeAuthHash)) && room.messages.length === 0) {
+        const mergedUsers = await clusterStore.getMergedPresence(id).catch(() => []);
+        if (applySafeRoomCredentialUpgrade(room, safeAdminToken, safeAuthHash, mergedUsers.length)) {
+          ctx.dirty = true;
+        }
+      }
+    }
+
+    const result = await fn(room, ctx);
+
+    if (clusterStore) {
+      for (const obj of ctx.deletedObjects) {
+        if (obj) await r2Store?.markDeleted(obj);
+      }
+      if (ctx.deleteRoom) {
+        await clusterStore.deleteRoom(id);
+        nextExpiryAtByRoom.delete(id);
+      } else if (ctx.dirty) {
+        await clusterStore.saveRoom(room);
+        updateRoomNextExpiry(room);
+      }
+    } else if (ctx.deleteRoom) {
+      rooms.delete(id);
+      nextExpiryAtByRoom.delete(id);
+    }
+
+    return { room, result, events: ctx.events };
+  };
+
+  const outcome = clusterStore ? await clusterStore.withRoomLock(id, runOnRoom) : await runOnRoom();
+  if (outcome.events && outcome.events.length > 0) {
+    await emitClusterEvents(outcome.events);
+  }
+  return outcome.result;
 }
 
 function formatMessageForClient(message) {
@@ -426,7 +810,7 @@ function messageForRecipient(message, client) {
 }
 
 // Legacy browsers still receive complete encrypted payloads through the old wire format.
-function sendStoredMessage(client, type, message, extra = {}) {
+function sendStoredMessage(client, type, message, extra = {}, roomId = client.roomId) {
   if (!message.object || client.protocolVersion >= 3) {
     sendJson(client.socket, { type, message: messageForRecipient(message, client), ...extra });
     return Promise.resolve();
@@ -436,7 +820,11 @@ function sendStoredMessage(client, type, message, extra = {}) {
     return Promise.resolve();
   }
   client.fileDelivery = (client.fileDelivery || Promise.resolve()).then(async () => {
-    const stillActive = () => !client.socket.destroyed && rooms.get(client.roomId)?.messages.includes(message) && message.expiresAt > Date.now();
+    const stillActive = () => !client.socket.destroyed &&
+      clients.get(client.connectionId) === client &&
+      client.roomId === roomId &&
+      (!message.expiresAt || message.expiresAt > Date.now()) &&
+      (clusterStore ? true : rooms.get(client.roomId)?.messages.includes(message));
     if (!stillActive()) return;
     try {
       const text = await r2Store.read(message.object, message.expiresAt);
@@ -450,28 +838,46 @@ function sendStoredMessage(client, type, message, extra = {}) {
 // owned by one signed identity + room, and only this function can attach a record.
 async function handleRemoteUpload(client, action) {
   const reply = body => sendJson(client.socket, { type: 'uploadTicket', requestId: action.requestId, ...body });
-  const room = rooms.get(client.roomId);
-  const valid = () => !client.socket.destroyed && clients.get(client.connectionId) === client && rooms.get(client.roomId) === room && client.isAuthenticated !== false;
+  await loadClientAbuse(client).catch(() => {});
+  const room = await loadRoomReadOnly(client.roomId).catch(() => null);
+  const valid = () => !client.socket.destroyed &&
+    clients.get(client.connectionId) === client &&
+    Boolean(room && client.roomId === room.id) &&
+    client.isAuthenticated !== false &&
+    (clusterStore ? true : rooms.get(client.roomId) === room);
   if (!r2Store || !room || !valid() || client.protocolVersion < 3) { reply({ error: 'File storage unavailable. Reconnect to retry.' }); return; }
   if (client.mutedUntil > Date.now()) { reply({ error: 'You are muted. Wait before sending files.' }); return; }
   try {
     if (action.type === 'prepareUpload') {
       if (typeof action.requestId !== 'string' || action.requestId.length > 64) return;
-      if (!allowAction(client, 'uploadTickets', 15, 30000) || !consumeIngress(`uploads:${client.id}`, Number.isSafeInteger(action.bytes) && action.bytes > 0 ? action.bytes : 0, 64 * 1024 * 1024)) throw new Error('Upload limit reached. Please wait a moment.');
+      const allowed = allowAction(client, 'uploadTickets', 15, 30000);
+      await saveClientAbuse(client);
+      if (!allowed || !consumeIngress(`uploads:${client.id}`, Number.isSafeInteger(action.bytes) && action.bytes > 0 ? action.bytes : 0, 64 * 1024 * 1024)) throw new Error('Upload limit reached. Please wait a moment.');
       const ticket = await r2Store.prepare(client.id, client.roomId, action.bytes);
       if (valid()) reply(ticket);
       return;
     }
-    if (!allowAction(client, 'uploadCommits', 20, 30000)) throw new Error('Upload limit reached. Please wait a moment.');
+    const commitAllowed = allowAction(client, 'uploadCommits', 20, 30000);
+    await saveClientAbuse(client);
+    if (!commitAllowed) throw new Error('Upload limit reached. Please wait a moment.');
     const id = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
     if (!id) throw new Error('Upload message ID required.');
     if (room.processedCreates.has(`${client.id}:${id}`)) {
-      handleClientAction(client, { ...action, text: 'remote', isFile: true }); return;
+      await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', text: 'remote', isFile: true }));
+      return;
     }
     const record = await r2Store.verify(action.uploadToken, client.id, client.roomId);
     if (!valid()) return;
-    handleClientAction(client, { ...action, type: 'create', isFile: true, text: 'remote', [REMOTE_ATTACHMENT]: record });
+    await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', isFile: true, text: 'remote', [REMOTE_ATTACHMENT]: record }));
   } catch (error) {
+    const id = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
+    if (action.type !== 'prepareUpload' && id) {
+      const freshRoom = await loadRoomReadOnly(client.roomId).catch(() => null);
+      if (freshRoom?.processedCreates.has(`${client.id}:${id}`)) {
+        await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', text: 'remote', isFile: true }));
+        return;
+      }
+    }
     if (action.type === 'prepareUpload') reply({ error: error.message });
     else sendJson(client.socket, { type: 'error', clientMsgId: action.clientMsgId, message: error.message });
   }
@@ -484,68 +890,54 @@ function acknowledgeMessage(client, message, clientMsgId) {
 }
 
 function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
-  const frames = new Map();
-  for (const recipient of clientsInRoom(room.id)) {
-    if (recipient === sender && recipient.protocolVersion >= 2 && clientMsgId) {
-      acknowledgeMessage(recipient, message, clientMsgId);
-    } else if (message.object && recipient.protocolVersion < 3) {
-      void sendStoredMessage(recipient, 'newMessage', message, { clientMsgId });
-    } else {
-      const mode = recipient.protocolVersion >= 3 ? 3 : 1;
-      if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'newMessage', message: messageForRecipient(message, recipient), clientMsgId }));
-      writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage');
-    }
-  }
+  applyRoomEventLocally({
+    type: 'newMessage',
+    roomId: room.id,
+    message: serializeMessageSnapshot(message),
+    clientMsgId,
+    senderConnectionId: sender ? sender.connectionId : null
+  });
 }
 
 async function syncRoom(client, known = []) {
-  const room = rooms.get(client.roomId);
+  if (!clusterStore) {
+    const localRoom = rooms.get(client.roomId);
+    if (!localRoom) return;
+    removeExpiredMessages(localRoom);
+  } else {
+    const nextExpiry = nextExpiryAtByRoom.get(client.roomId);
+    if (!nextExpiry || nextExpiry <= Date.now()) {
+      await withRoomState(client.roomId, (room, ctx) => {
+        removeExpiredMessages(room, ctx);
+      });
+    }
+  }
+  const room = await loadRoomReadOnly(client.roomId);
   if (!room) return;
-  removeExpiredMessages(room);
+  const now = Date.now();
   const versions = new Map(known.slice(0, 5000).filter(m => m && typeof m.id === 'string').map(m => [m.id, m.updatedAt]));
-  const active = room.messages.filter(m => !m.expiresAt || m.expiresAt > Date.now());
+  const active = room.messages.filter(m => !m.expiresAt || m.expiresAt > now);
   for (const message of active) {
     if (versions.get(message.id) === message.updatedAt) { traffic.resumedMessages++; continue; }
-    await sendStoredMessage(client, 'history', message);
+    await sendStoredMessage(client, 'history', message, {}, room.id);
   }
-  sendJson(client.socket, { type: 'syncComplete', ids: activeMessages(room).map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
+  sendJson(client.socket, { type: 'syncComplete', ids: active.map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
 }
 
 function broadcastUpdateMessage(room, message) {
-  const frames = new Map();
-  for (const client of clientsInRoom(room.id)) {
-    if (message.object && client.protocolVersion < 3) { void sendStoredMessage(client, 'updateMessage', message); continue; }
-    const mode = client.protocolVersion >= 3 ? 3 : 1;
-    if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'updateMessage', message: messageForRecipient(message, client) }));
-    writeJsonFrame(client.socket, frames.get(mode), 'updateMessage');
-  }
+  applyRoomEventLocally({
+    type: 'updateMessage',
+    roomId: room.id,
+    message: serializeMessageSnapshot(message)
+  });
 }
 
 function broadcastDeleteMessage(room, messageId) {
-  if (Array.isArray(room.pinnedMessageIds)) {
-    room.pinnedMessageIds = room.pinnedMessageIds.filter(id => id !== messageId);
-    room.pinnedMessageId = room.pinnedMessageIds[0] || null;
-  }
-  broadcastToRoom(room.id, {
-    type: "deleteMessage",
-    messageId,
-    pinnedMessageIds: room.pinnedMessageIds || [],
-    pinnedMessageId: room.pinnedMessageId
-  });
+  applyRoomEventLocally(buildDeleteMessageEvent(room, messageId));
 }
 
 function broadcastPin(room) {
-  if (!Array.isArray(room.pinnedMessageIds)) {
-    room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
-  }
-  room.pinnedMessageIds = room.pinnedMessageIds.filter(id => room.messages.some(m => m.id === id));
-  room.pinnedMessageId = room.pinnedMessageIds[0] || null;
-
-  broadcastToRoom(room.id, {
-    type: "pinMessage",
-    pinnedMessageIds: room.pinnedMessageIds,
-    pinnedMessageId: room.pinnedMessageId
-  });
+  applyRoomEventLocally(buildPinEvent(room));
 }
 
 function broadcastClearMessages(room) {
@@ -726,22 +1118,24 @@ function parseExpiresInMs(value) {
   return ALLOWED_EXPIRES_IN_MS.has(expiresInMs) ? expiresInMs : DEFAULT_EXPIRES_IN_MS;
 }
 
-function removeExpiredMessages(room) {
+function removeExpiredMessages(room, ctx = null) {
   const now = Date.now();
   let index = room.messages.length - 1;
   let removed = false;
 
   while (index >= 0) {
-    if (room.messages[index].expiresAt && room.messages[index].expiresAt <= now) {
-      const expiredId = room.messages[index].id;
-      if (Array.isArray(room.pinnedMessageIds)) {
-        room.pinnedMessageIds = room.pinnedMessageIds.filter(id => id !== expiredId);
-        room.pinnedMessageId = room.pinnedMessageIds[0] || null;
-      } else if (room.pinnedMessageId === expiredId) {
-        room.pinnedMessageId = null;
-      }
+    const msg = room.messages[index];
+    if (msg.expiresAt && msg.expiresAt <= now) {
+      const expiredId = msg.id;
+      if (msg.object && ctx) ctx.deletedObjects.push(msg.object);
       room.messages.splice(index, 1);
-      broadcastDeleteMessage(room, expiredId);
+      const event = buildDeleteMessageEvent(room, expiredId);
+      if (ctx) {
+        ctx.dirty = true;
+        ctx.events.push(event);
+      } else {
+        applyRoomEventLocally(event);
+      }
       removed = true;
     }
 
@@ -793,9 +1187,9 @@ function getRoomPoolBytes(room, isMedia) {
 }
 
 // Dual-Pool Eviction Engine: Independent quotas for Media vs Text + Pinned Protection
-function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = false, isUpdate = false, excludedId = null) {
+function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = false, isUpdate = false, excludedId = null, ctx = null) {
   if (!room || !Array.isArray(room.messages)) return true;
-  removeExpiredMessages(room);
+  removeExpiredMessages(room, ctx);
   const poolLimit = isIncomingMedia ? MAX_MEDIA_POOL_BYTES : MAX_TEXT_POOL_BYTES;
   let total = getRoomTotalBytes(room);
   let pool = getRoomPoolBytes(room, isIncomingMedia);
@@ -810,51 +1204,77 @@ function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = fals
     total -= bytes; pool -= bytes;
     if (!isIncomingMedia) count--;
     evictions.push(message.id);
+    if (message.object && ctx) ctx.deletedObjects.push(message.object);
   }
   // Plan first: a rejected change must not delete unrelated retained messages.
   if (!fits()) return false;
-  const ids = new Set(evictions);
-  room.messages = room.messages.filter(m => !ids.has(m.id));
-  for (const id of evictions) broadcastDeleteMessage(room, id);
+  if (evictions.length > 0) {
+    const ids = new Set(evictions);
+    room.messages = room.messages.filter(m => !ids.has(m.id));
+    for (const id of evictions) {
+      if (ctx) {
+        ctx.dirty = true;
+        ctx.events.push(buildDeleteMessageEvent(room, id));
+      } else {
+        broadcastDeleteMessage(room, id);
+      }
+    }
+  }
   return true;
 }
 
 function handleClientAction(client, action) {
+  return processClientAction(client, action);
+}
+
+async function processClientAction(client, action) {
   if (!action || typeof action !== "object" || Array.isArray(action)) return;
   if (client.isDevAdmin && adminAuth.verify(client.devToken, 'dev2')?.role !== 'owner') {
     client.isDevAdmin = false;
     client.isAdmin = Boolean(client.isRoomAdmin);
   }
+
+  // Heartbeat ping: keep fast zero-DB path after lightweight in-memory flood guard
+  if (action.type === "ping") {
+    if (!allowAction(client, 'allActions', 180, 10000)) return;
+    sendJson(client.socket, { type: "pong", serverTime: Date.now() });
+    return;
+  }
+
+  if (['create', 'update', 'typing'].includes(action.type) && typeof action.text !== 'string') return;
+  if (action.type === 'typing' && Buffer.byteLength(action.text) > MAX_TYPING_BYTES) {
+    sendJson(client.socket, { type: 'error', message: 'Typing preview is too large.' });
+    return;
+  }
+
+  await loadClientAbuse(client).catch(() => {});
+
   // Refreshes share the anonymous identity's sync budget. Never silently drop
   // history requests: a new page has no retained messages to fall back to.
   if (action.type === 'sync') {
-    if (allowAction(client, 'syncs', 6, 10000)) {
-      syncRoom(client, Array.isArray(action.known) ? action.known : []);
+    const allowed = allowAction(client, 'syncs', 6, 10000);
+    await saveClientAbuse(client);
+    if (allowed) {
+      await syncRoom(client, Array.isArray(action.known) ? action.known : []);
     } else {
       const oldest = client.abuse.syncs[0] || Date.now();
       sendJson(client.socket, { type: 'syncDeferred', retryAfterMs: Math.max(250, oldest + 10000 - Date.now() + 100) });
     }
     return;
   }
+
   if (!allowAction(client, 'allActions', 180, 10000)) return;
-  if (['create', 'update', 'typing'].includes(action.type) && typeof action.text !== 'string') return;
-  if (action.type === 'typing' && Buffer.byteLength(action.text) > MAX_TYPING_BYTES) {
-    sendJson(client.socket, { type: 'error', message: 'Typing preview is too large.' });
-    return;
-  }
-  if (action.type === 'update' && !allowAction(client, 'updates', 12, 10000)) {
-    sendJson(client.socket, { type: 'error', message: 'Too many edits. Please wait a moment.' });
-    return;
-  }
-  
-  // Heartbeat ping: Keep connection alive through college/corporate proxies and sync server clock
-  if (action.type === "ping") {
-    sendJson(client.socket, { type: "pong", serverTime: Date.now() });
-    return;
+  if (action.type === 'update') {
+    const allowed = allowAction(client, 'updates', 12, 10000);
+    await saveClientAbuse(client);
+    if (!allowed) {
+      sendJson(client.socket, { type: 'error', message: 'Too many edits. Please wait a moment.' });
+      return;
+    }
   }
 
   // Security Gate: Unauthenticated clients in private rooms CANNOT perform any action
-  const currentRoom = rooms.get(client.roomId);
+  const currentRoom = await loadRoomReadOnly(client.roomId);
   if (!currentRoom) return;
   if (currentRoom.id !== "public" && client.isAuthenticated === false) {
     sendJson(client.socket, { type: "error", message: "Access denied. Valid room authentication required." });
@@ -863,17 +1283,23 @@ function handleClientAction(client, action) {
 
   if (action.type === 'fetchAttachment') {
     if (typeof action.id !== 'string' || action.id.length > 36 || !Number.isFinite(action.updatedAt)) return;
-    removeExpiredMessages(currentRoom);
-    const message = currentRoom.messages.find(m => m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000));
+    const now = Date.now();
+    const message = currentRoom.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000));
     const reject = (message, retryAfterMs) => sendJson(client.socket, { type: 'attachmentError', id: action.id, updatedAt: action.updatedAt, message, ...(retryAfterMs ? { retryAfterMs } : {}) });
     if (!message) { reject('This attachment expired, changed or was removed.'); return; }
-    if (!allowAction(client, 'attachmentReads', 20, 60000) || !consumeIngress(`download:${client.id}`, message.object?.bytes || Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
+    const allowed = allowAction(client, 'attachmentReads', 20, 60000);
+    await saveClientAbuse(client);
+    if (!allowed || !consumeIngress(`download:${client.id}`, message.object?.bytes || Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
       reject('Receiving will resume after the download cooldown.', 61000); return;
     }
     if (message.object) {
       void (async () => {
         try {
-          const active = () => !client.socket.destroyed && currentRoom.messages.includes(message) && message.expiresAt > Date.now();
+          const active = () => !client.socket.destroyed &&
+            clients.get(client.connectionId) === client &&
+            client.roomId === currentRoom.id &&
+            message.expiresAt > Date.now() &&
+            (clusterStore ? true : currentRoom.messages.includes(message));
           if (client.directFiles) {
             const location = await r2Store.download(message.object, message.expiresAt);
             if (active()) sendJson(client.socket, { type: 'attachmentLocation', id: message.id, updatedAt: message.updatedAt, ...location });
@@ -896,25 +1322,30 @@ function handleClientAction(client, action) {
     else sendJson(client.socket, payload);
     return;
   }
+
   if (action.type === 'report') {
-    removeExpiredMessages(currentRoom);
-    const target = currentRoom.messages.find(m => m.id === action.id);
+    const now = Date.now();
+    const target = currentRoom.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id);
     const reasons = ['spam', 'harassment', 'unsafe', 'other'];
     if (!target || !reasons.includes(action.reason)) {
       sendJson(client.socket, { type: 'reportResult', ok: false, message: 'Message unavailable or invalid report reason.' }); return;
     }
-    if (!allowAction(client, 'reports', 5, 600000)) {
+    const allowed = allowAction(client, 'reports', 5, 600000);
+    await saveClientAbuse(client);
+    if (!allowed) {
       sendJson(client.socket, { type: 'reportResult', ok: false, message: 'Report limit reached. Please try later.' }); return;
     }
-    if (!moderationReports.some(r => r.room === currentRoom.id && r.messageId === target.id && r.reporter === client.id)) {
-      moderationReports.unshift({ id: crypto.randomUUID(), at: new Date().toISOString(), room: currentRoom.id, messageId: target.id, author: target.authorId, reporter: client.id, reason: action.reason, status: 'open' });
+    const report = { id: crypto.randomUUID(), at: new Date().toISOString(), room: currentRoom.id, messageId: target.id, author: target.authorId, reporter: client.id, reason: action.reason, status: 'open' };
+    if (clusterStore) {
+      await clusterStore.addReport(report);
+    } else if (!moderationReports.some(r => r.room === currentRoom.id && r.messageId === target.id && r.reporter === client.id)) {
+      moderationReports.unshift(report);
       if (moderationReports.length > 200) moderationReports.length = 200;
     }
     sendJson(client.socket, { type: 'reportResult', ok: true, message: 'Report received. Only message identifiers and your selected reason were shared, not message content.' });
     return;
   }
 
-  // Anti-Spam: Typing events have their own lightweight limiter
   const now = Date.now();
   if (currentRoom.sharingPausedUntil > now && ['create', 'update', 'typing'].includes(action.type)) {
     if (action.type !== 'typing') sendJson(client.socket, {
@@ -946,93 +1377,6 @@ function handleClientAction(client, action) {
     }
   }
 
-  const reqClientMsgId = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
-
-  // Idempotency is scoped to the authenticated room and sender, never to a socket.
-  if (action.type === 'create' && reqClientMsgId) {
-    removeExpiredMessages(currentRoom);
-    const previous = currentRoom.processedCreates.get(`${client.id}:${reqClientMsgId}`);
-    if (previous) {
-      const message = currentRoom.messages.find(m => m.id === previous.id);
-      if (message) void sendStoredMessage(client, 'newMessage', message, { clientMsgId: reqClientMsgId });
-      else sendJson(client.socket, { type: 'error', clientMsgId: reqClientMsgId, message: 'This message was already accepted and has since been removed.' });
-      return;
-    }
-  }
-
-  // Anti-Spam: Rate check on 'create' messages (only DevAdmin is exempt — room admins are not)
-  if (action.type === "create" && !client.isDevAdmin) {
-    const safeText = String(action.text || "");
-    const isFileMessage = action.isFile === true || safeText.length > 50000;
-
-    if (isFileMessage) {
-      // File counter: 15 per 30 seconds
-      client.spamFileTimestamps = client.spamFileTimestamps.filter(t => now - t < SPAM_FILE_WINDOW_MS);
-      if (client.spamFileTimestamps.length >= SPAM_FILE_MAX) {
-        sendJson(client.socket, {
-          type: 'error',
-          message: 'Too many files (limit: 15 files per 30s). Please wait a moment.',
-          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
-        });
-        return;
-      }
-      client.spamFileTimestamps.push(now);
-    } else {
-      // Text counter: 12 per 10 seconds
-      client.spamTextTimestamps = client.spamTextTimestamps.filter(t => now - t < SPAM_TEXT_WINDOW_MS);
-      if (client.spamTextTimestamps.length >= SPAM_TEXT_MAX) {
-        // STRIKE SYSTEM
-        client.spamWarnings++;
-
-        if (client.spamWarnings >= 2) {
-          // STRIKE 2: MUTE + DELETE all messages from this user
-          const muteDuration = SPAM_MUTE_DURATIONS[Math.min(client.muteCount, SPAM_MUTE_DURATIONS.length - 1)];
-          client.mutedUntil = now + muteDuration;
-          client.muteCount++;
-          client.spamWarnings = 0;
-          client.spamTextTimestamps = [];
-
-          // Delete all messages from this spammer in the room
-          const room = getRoom(client.roomId);
-          const spammerMsgIds = room.messages.filter(m => m.authorId === client.id).map(m => m.id);
-          room.messages = room.messages.filter(m => m.authorId !== client.id);
-
-          // Broadcast deletion to all clients
-          for (const msgId of spammerMsgIds) {
-            broadcastDeleteMessage(room, msgId);
-          }
-
-          // Broadcast system notice to ALL users in the room
-          broadcastToRoom(room.id, {
-            type: 'systemNotice',
-            message: `${client.name} was muted for spamming.`
-          });
-
-          // Tell the spammer they are muted
-          const muteSec = Math.ceil(muteDuration / 1000);
-          sendJson(client.socket, {
-            type: 'muted',
-            message: `You have been muted for ${muteSec} seconds. All your messages have been removed.`,
-            mutedUntil: client.mutedUntil,
-            ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
-          });
-          return;
-        }
-
-        // STRIKE 1: Warning only
-        sendJson(client.socket, {
-          type: 'error',
-          message: '⚠️ Slow down! You are sending too fast.',
-          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
-        });
-        return;
-      }
-      client.spamTextTimestamps.push(now);
-    }
-  }
-
-  const room = getRoom(client.roomId);
-
   if (action.type === "setName") {
     client.metaTimestamps = (client.metaTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
     if (client.metaTimestamps.length >= 10) return;
@@ -1040,221 +1384,350 @@ function handleClientAction(client, action) {
 
     const nextName = cleanText(action.name).slice(0, 28);
     client.name = nextName || client.name;
-    const draft = room.typingDrafts.get(client.id);
-    if (draft) draft.authorName = client.name;
-    broadcastPresence(room.id);
-    broadcastTyping(room);
-    return;
-  }
-
-  if (action.type === "create") {
-    // Anti-OOM Global Circuit Breaker: Safeguard process against heap exhaustion
-    if (process.memoryUsage().heapUsed > SERVER_CRITICAL_HEAP_BYTES) {
-      for (const r of rooms.values()) {
-        removeExpiredMessages(r);
+    if (clusterStore) {
+      await syncRoomPresence(client.roomId);
+      const currentDrafts = await clusterStore.getActiveTypingDrafts(client.roomId).catch(() => []);
+      const existing = currentDrafts.find(d => d.id === client.id);
+      if (existing) {
+        const drafts = await clusterStore.setTypingDraft(client.roomId, client.id, { ...existing, authorName: client.name });
+        await emitClusterEvents([{ type: 'typing', roomId: client.roomId, drafts }]);
       }
-      if (process.memoryUsage().heapUsed > SERVER_CRITICAL_HEAP_BYTES) {
-        sendJson(client.socket, {
-          type: 'error',
-          message: '⚠️ Server memory is temporarily at capacity. Please wait a moment.',
-          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
-        });
-        return;
-      }
+    } else {
+      const draft = currentRoom.typingDrafts.get(client.id);
+      if (draft) draft.authorName = client.name;
+      broadcastPresence(currentRoom.id);
+      broadcastTyping(currentRoom);
     }
-
-    const safeText = String(action.text || "");
-    if (safeText.length > MAX_TEXT_LENGTH) {
-      sendJson(client.socket, {
-        type: 'error',
-        message: 'Message too large. Maximum file size is 5MB.',
-        ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
-      });
-      return;
-    }
-    const text = safeText;
-    if (!text) return;
-
-    const expiresInMs = parseExpiresInMs(action.expiresInMs);
-    const createdAt = Date.now();
-    // The composer allows 50,000 UTF-16 characters. This accommodates its encrypted
-    // UTF-8/base64 envelope without allowing arbitrary files into inline text fan-out.
-    if (action.isFile === false && safeText.length > 350000) {
-      sendJson(client.socket, { type: 'error', message: 'Text is too large. Send it as a file instead.', ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {}) });
-      return;
-    }
-    const isFile = safeText.length > 350000
-      ? true
-      : (typeof action.isFile === 'boolean' ? action.isFile : safeText.length > 40000);
-    const clientMsgId = reqClientMsgId;
-    const message = {
-      id: crypto.randomUUID(),
-      clientMsgId,
-      object: action[REMOTE_ATTACHMENT] || null,
-      attachmentMeta: typeof action.attachmentMeta === 'string' && action.attachmentMeta.length <= 6144 ? action.attachmentMeta : null,
-      text,
-      isFile,
-      authorId: client.id,
-      authorName: client.name,
-      authorColor: client.color,
-      isDevAdmin: client.isDevAdmin || false,
-      replyTo: action.replyTo ? String(action.replyTo).slice(0, 36) : null,
-      createdAt,
-      updatedAt: createdAt,
-      expiresAt: expiresInMs === 0 ? createdAt + 6 * 60 * 60 * 1000 : createdAt + expiresInMs,
-      seenBy: new Set([client.id])
-    };
-
-    // Calculate memory footprint and enforce room ceiling using Dual-Pool reservation
-    const incomingBytes = calculateMessageBytes(message);
-    const hasSpace = evictRoomMemoryIfNeeded(room, incomingBytes, isFile, false);
-    if (!hasSpace) {
-      sendJson(client.socket, {
-        type: 'error',
-        message: isFile
-          ? '⚠️ Room file storage is full (50MB). Please unpin or remove older files before uploading.'
-          : '⚠️ Room text storage is full. Please unpin or remove older messages.',
-        ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
-      });
-      return;
-    }
-
-    if (message.object) r2Store.commit(message.object, message.expiresAt);
-    room.messages.push(message);
-    if (clientMsgId) {
-      room.processedCreates.set(`${client.id}:${clientMsgId}`, { id: message.id, at: Date.now() });
-      if (room.processedCreates.size > 5000) room.processedCreates.delete(room.processedCreates.keys().next().value);
-    }
-    room.lastActiveAt = Date.now();
-    room.typingDrafts.delete(client.id);
-    broadcastNewMessage(room, message, clientMsgId, client);
-    broadcastTyping(room);
-    return;
-  }
-
-  if (action.type === "update") {
-    removeExpiredMessages(room);
-    const safeUpdateText = String(action.text || "");
-    if (safeUpdateText.length > MAX_TEXT_LENGTH) {
-      sendJson(client.socket, { type: 'error', message: 'Message too large. Maximum file size is 5MB.' });
-      return;
-    }
-    const text = safeUpdateText;
-    const message = room.messages.find((item) => item.id === action.id);
-    if (!message || !text) return;
-    if (message.authorId !== client.id) return; // Only author can edit
-    if (message.isFile === false && text.length > 350000) {
-      sendJson(client.socket, { type: 'error', message: 'Text is too large. Send it as a file instead.' });
-      return;
-    }
-    
-    const EDIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-    if (Date.now() - message.createdAt > EDIT_WINDOW_MS) return; // Edit window expired
-
-    const isFile = isMediaMessage(message);
-    const oldBytes = calculateMessageBytes(message);
-    const newBytes = calculateMessageBytes({ text });
-    const deltaBytes = newBytes - oldBytes;
-
-    if (deltaBytes > 0) {
-      const hasSpace = evictRoomMemoryIfNeeded(room, deltaBytes, isFile, true, message.id);
-      if (!hasSpace) {
-        sendJson(client.socket, {
-          type: 'error',
-          message: '⚠️ Room storage is full. Cannot expand message size.'
-        });
-        return;
-      }
-    }
-
-    message.object = null;
-    message.text = text;
-    message.updatedAt = Math.max(Date.now(), (message.updatedAt || message.createdAt) + 1);
-    message.editorId = client.id;
-    message.editorName = client.name;
-    broadcastUpdateMessage(room, message);
     return;
   }
 
   if (action.type === "typing") {
     const text = action.text;
-
+    if (clusterStore) {
+      const draft = text ? { id: client.id, authorName: client.name, authorColor: client.color, text, updatedAt: Date.now() } : null;
+      const drafts = await clusterStore.setTypingDraft(client.roomId, client.id, draft);
+      await emitClusterEvents([{ type: 'typing', roomId: client.roomId, drafts }]);
+      return;
+    }
     if (!text) {
-      room.typingDrafts.delete(client.id);
+      currentRoom.typingDrafts.delete(client.id);
     } else {
-      room.typingDrafts.set(client.id, {
+      currentRoom.typingDrafts.set(client.id, {
         id: client.id,
         authorName: client.name,
         authorColor: client.color,
-        text: text,
+        text,
         updatedAt: Date.now()
       });
     }
+    broadcastTyping(currentRoom);
+    return;
+  }
 
-    broadcastTyping(room);
+  const reqClientMsgId = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
+
+  if (action.type === "create") {
+    let directReply = null;
+    let needsAbuseSave = false;
+
+    await withRoomState(client.roomId, async (room, ctx) => {
+      if (!room) return;
+      removeExpiredMessages(room, ctx);
+
+      // Idempotency is scoped to the authenticated room and sender, never to a socket.
+      if (reqClientMsgId) {
+        const previous = room.processedCreates.get(`${client.id}:${reqClientMsgId}`);
+        if (previous) {
+          const message = room.messages.find(m => m.id === previous.id);
+          directReply = () => {
+            if (message) void sendStoredMessage(client, 'newMessage', message, { clientMsgId: reqClientMsgId }, room.id);
+            else sendJson(client.socket, { type: 'error', clientMsgId: reqClientMsgId, message: 'This message was already accepted and has since been removed.' });
+          };
+          return;
+        }
+      }
+
+      const actionNow = Date.now();
+      if (room.sharingPausedUntil > actionNow) {
+        directReply = () => sendJson(client.socket, {
+          type: 'error',
+          clientMsgId: reqClientMsgId,
+          message: `Sharing is temporarily paused by the administrator. Please retry in ${Math.ceil((room.sharingPausedUntil - actionNow) / 1000)} seconds. Existing messages remain available.`
+        });
+        return;
+      }
+
+      // Anti-Spam: Rate check on 'create' messages (only DevAdmin is exempt — room admins are not)
+      if (!client.isDevAdmin) {
+        const safeText = String(action.text || "");
+        const isFileMessage = action.isFile === true || safeText.length > 50000;
+
+        if (isFileMessage) {
+          client.spamFileTimestamps = client.spamFileTimestamps.filter(t => actionNow - t < SPAM_FILE_WINDOW_MS);
+          if (client.spamFileTimestamps.length >= SPAM_FILE_MAX) {
+            needsAbuseSave = true;
+            directReply = () => sendJson(client.socket, {
+              type: 'error',
+              message: 'Too many files (limit: 15 files per 30s). Please wait a moment.',
+              ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+            });
+            return;
+          }
+          client.spamFileTimestamps.push(actionNow);
+          needsAbuseSave = true;
+        } else {
+          client.spamTextTimestamps = client.spamTextTimestamps.filter(t => actionNow - t < SPAM_TEXT_WINDOW_MS);
+          if (client.spamTextTimestamps.length >= SPAM_TEXT_MAX) {
+            client.spamWarnings++;
+            needsAbuseSave = true;
+
+            if (client.spamWarnings >= 2) {
+              const muteDuration = SPAM_MUTE_DURATIONS[Math.min(client.muteCount, SPAM_MUTE_DURATIONS.length - 1)];
+              client.mutedUntil = actionNow + muteDuration;
+              client.muteCount++;
+              client.spamWarnings = 0;
+              client.spamTextTimestamps = [];
+
+              const spammerMsgs = room.messages.filter(m => m.authorId === client.id);
+              room.messages = room.messages.filter(m => m.authorId !== client.id);
+              if (spammerMsgs.length > 0) ctx.dirty = true;
+              for (const msg of spammerMsgs) {
+                if (msg.object) ctx.deletedObjects.push(msg.object);
+                ctx.events.push(buildDeleteMessageEvent(room, msg.id));
+              }
+              ctx.events.push({ type: 'systemNotice', roomId: room.id, message: `${client.name} was muted for spamming.` });
+              if (clusterStore) {
+                const drafts = await clusterStore.setTypingDraft(room.id, client.id, null).catch(() => []);
+                ctx.events.push({ type: 'typing', roomId: room.id, drafts });
+              }
+
+              const muteSec = Math.ceil(muteDuration / 1000);
+              directReply = () => sendJson(client.socket, {
+                type: 'muted',
+                message: `You have been muted for ${muteSec} seconds. All your messages have been removed.`,
+                mutedUntil: client.mutedUntil,
+                ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+              });
+              return;
+            }
+
+            directReply = () => sendJson(client.socket, {
+              type: 'error',
+              message: '⚠️ Slow down! You are sending too fast.',
+              ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+            });
+            return;
+          }
+          client.spamTextTimestamps.push(actionNow);
+          needsAbuseSave = true;
+        }
+      }
+
+      // Anti-OOM Global Circuit Breaker: Safeguard process against heap exhaustion
+      if (process.memoryUsage().heapUsed > SERVER_CRITICAL_HEAP_BYTES) {
+        if (!clusterStore) {
+          for (const r of rooms.values()) {
+            removeExpiredMessages(r);
+          }
+        }
+        if (process.memoryUsage().heapUsed > SERVER_CRITICAL_HEAP_BYTES) {
+          directReply = () => sendJson(client.socket, {
+            type: 'error',
+            message: '⚠️ Server memory is temporarily at capacity. Please wait a moment.',
+            ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+          });
+          return;
+        }
+      }
+
+      const safeText = String(action.text || "");
+      if (safeText.length > MAX_TEXT_LENGTH) {
+        directReply = () => sendJson(client.socket, {
+          type: 'error',
+          message: 'Message too large. Maximum file size is 5MB.',
+          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+        });
+        return;
+      }
+      const text = safeText;
+      if (!text) return;
+
+      const expiresInMs = parseExpiresInMs(action.expiresInMs);
+      const createdAt = Date.now();
+      // The composer allows 50,000 UTF-16 characters. This accommodates its encrypted
+      // UTF-8/base64 envelope without allowing arbitrary files into inline text fan-out.
+      if (action.isFile === false && safeText.length > 350000) {
+        directReply = () => sendJson(client.socket, { type: 'error', message: 'Text is too large. Send it as a file instead.', ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {}) });
+        return;
+      }
+      const isFile = safeText.length > 350000
+        ? true
+        : (typeof action.isFile === 'boolean' ? action.isFile : safeText.length > 40000);
+      const clientMsgId = reqClientMsgId;
+      const message = {
+        id: crypto.randomUUID(),
+        clientMsgId,
+        object: action[REMOTE_ATTACHMENT] || null,
+        attachmentMeta: typeof action.attachmentMeta === 'string' && action.attachmentMeta.length <= 6144 ? action.attachmentMeta : null,
+        text,
+        isFile,
+        authorId: client.id,
+        authorName: client.name,
+        authorColor: client.color,
+        isDevAdmin: client.isDevAdmin || false,
+        replyTo: action.replyTo ? String(action.replyTo).slice(0, 36) : null,
+        createdAt,
+        updatedAt: createdAt,
+        expiresAt: expiresInMs === 0 ? createdAt + 6 * 60 * 60 * 1000 : createdAt + expiresInMs,
+        seenBy: new Set([client.id])
+      };
+
+      const incomingBytes = calculateMessageBytes(message);
+      const hasSpace = evictRoomMemoryIfNeeded(room, incomingBytes, isFile, false, null, ctx);
+      if (!hasSpace) {
+        directReply = () => sendJson(client.socket, {
+          type: 'error',
+          message: isFile
+            ? '⚠️ Room file storage is full (50MB). Please unpin or remove older files before uploading.'
+            : '⚠️ Room text storage is full. Please unpin or remove older messages.',
+          ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
+        });
+        return;
+      }
+
+      if (message.object) await r2Store.commit(message.object, message.expiresAt);
+      room.messages.push(message);
+      if (clientMsgId) {
+        room.processedCreates.set(`${client.id}:${clientMsgId}`, { id: message.id, at: Date.now() });
+        if (room.processedCreates.size > 5000) room.processedCreates.delete(room.processedCreates.keys().next().value);
+      }
+      room.lastActiveAt = Date.now();
+      room.typingDrafts.delete(client.id);
+      ctx.dirty = true;
+      ctx.events.push({
+        type: 'newMessage',
+        roomId: room.id,
+        message: serializeMessageSnapshot(message),
+        clientMsgId,
+        senderConnectionId: client.connectionId
+      });
+      if (clusterStore) {
+        const drafts = await clusterStore.setTypingDraft(room.id, client.id, null).catch(() => []);
+        ctx.events.push({ type: 'typing', roomId: room.id, drafts });
+      } else {
+        ctx.events.push({ type: 'typing', roomId: room.id, drafts: activeTypingDrafts(room) });
+      }
+    }, { createIfMissing: !clusterStore });
+
+    if (needsAbuseSave) await saveClientAbuse(client);
+    if (directReply) directReply();
+    return;
+  }
+
+  if (action.type === "update") {
+    let directError = null;
+    await withRoomState(client.roomId, (room, ctx) => {
+      if (!room) return;
+      removeExpiredMessages(room, ctx);
+      if (room.sharingPausedUntil > Date.now()) {
+        directError = `Sharing is temporarily paused by the administrator. Please retry in ${Math.ceil((room.sharingPausedUntil - Date.now()) / 1000)} seconds. Existing messages remain available.`;
+        return;
+      }
+      const safeUpdateText = String(action.text || "");
+      if (safeUpdateText.length > MAX_TEXT_LENGTH) {
+        directError = 'Message too large. Maximum file size is 5MB.';
+        return;
+      }
+      const text = safeUpdateText;
+      const message = room.messages.find((item) => item.id === action.id);
+      if (!message || !text) return;
+      if (message.authorId !== client.id) return;
+      if (message.isFile === false && text.length > 350000) {
+        directError = 'Text is too large. Send it as a file instead.';
+        return;
+      }
+      const EDIT_WINDOW_MS = 15 * 60 * 1000;
+      if (Date.now() - message.createdAt > EDIT_WINDOW_MS) return;
+
+      const isFile = isMediaMessage(message);
+      const oldBytes = calculateMessageBytes(message);
+      const newBytes = calculateMessageBytes({ text });
+      const deltaBytes = newBytes - oldBytes;
+
+      if (deltaBytes > 0) {
+        const hasSpace = evictRoomMemoryIfNeeded(room, deltaBytes, isFile, true, message.id, ctx);
+        if (!hasSpace) {
+          directError = '⚠️ Room storage is full. Cannot expand message size.';
+          return;
+        }
+      }
+
+      if (message.object) ctx.deletedObjects.push(message.object);
+      message.object = null;
+      message.text = text;
+      message.updatedAt = Math.max(Date.now(), (message.updatedAt || message.createdAt) + 1);
+      message.editorId = client.id;
+      message.editorName = client.name;
+      ctx.dirty = true;
+      ctx.events.push({ type: 'updateMessage', roomId: room.id, message: serializeMessageSnapshot(message) });
+    });
+    if (directError) sendJson(client.socket, { type: 'error', message: directError });
     return;
   }
 
   if (action.type === "delete") {
-    removeExpiredMessages(room);
-    const index = room.messages.findIndex((item) => item.id === action.id);
-    if (index === -1) return;
-    if (room.messages[index].authorId !== client.id && !client.isAdmin) return; // Only author or admin can delete
-
-    room.messages.splice(index, 1);
-    if (room.pinnedMessageId === action.id) {
-      room.pinnedMessageId = null;
-    }
-    broadcastDeleteMessage(room, action.id);
+    await withRoomState(client.roomId, (room, ctx) => {
+      if (!room) return;
+      removeExpiredMessages(room, ctx);
+      const index = room.messages.findIndex((item) => item.id === action.id);
+      if (index === -1) return;
+      const target = room.messages[index];
+      if (target.authorId !== client.id && !client.isAdmin) return;
+      if (target.object) ctx.deletedObjects.push(target.object);
+      room.messages.splice(index, 1);
+      ctx.dirty = true;
+      ctx.events.push(buildDeleteMessageEvent(room, action.id));
+    });
     return;
   }
 
-  if (action.type === "pin") {
+  if (action.type === "pin" || action.type === "unpin") {
     client.pinTimestamps = (client.pinTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
     if (client.pinTimestamps.length >= 15) return;
     client.pinTimestamps.push(now);
+    await saveClientAbuse(client);
 
-    if (!Array.isArray(room.pinnedMessageIds)) {
-      room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
-    }
-    if (room.messages.some(m => m.id === action.id)) {
-      // Add to front of pinned array, deduplicate
-      room.pinnedMessageIds = [action.id, ...room.pinnedMessageIds.filter(id => id !== action.id)];
-      if (room.pinnedMessageIds.length > 20) {
-        room.pinnedMessageIds = room.pinnedMessageIds.slice(0, 20);
+    await withRoomState(client.roomId, (room, ctx) => {
+      if (!room) return;
+      if (!Array.isArray(room.pinnedMessageIds)) {
+        room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
       }
-      broadcastPin(room);
-    }
-    return;
-  }
-
-  if (action.type === "unpin") {
-    client.pinTimestamps = (client.pinTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
-    if (client.pinTimestamps.length >= 15) return;
-    client.pinTimestamps.push(now);
-
-    if (!Array.isArray(room.pinnedMessageIds)) {
-      room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
-    }
-    if (action.id) {
-      room.pinnedMessageIds = room.pinnedMessageIds.filter(id => id !== action.id);
-    } else {
-      room.pinnedMessageIds.shift();
-    }
-    broadcastPin(room);
+      if (action.type === "pin") {
+        if (!room.messages.some(m => m.id === action.id)) return;
+        room.pinnedMessageIds = [action.id, ...room.pinnedMessageIds.filter(id => id !== action.id)].slice(0, 20);
+      } else {
+        if (action.id) room.pinnedMessageIds = room.pinnedMessageIds.filter(id => id !== action.id);
+        else room.pinnedMessageIds.shift();
+      }
+      ctx.dirty = true;
+      ctx.events.push(buildPinEvent(room));
+    });
     return;
   }
 
   if (action.type === "clear") {
-    if (room.id === "public") return; // Public room cannot be cleared
-    if (!client.isAdmin) return; // Only verified room admin or dev admin can clear private rooms
-
-    if (room.messages.length === 0) return;
-
-    room.messages.length = 0;
-    room.pinnedMessageIds = [];
-    room.pinnedMessageId = null;
-    broadcastClearMessages(room);
+    if (currentRoom.id === "public" || !client.isAdmin) return;
+    await withRoomState(client.roomId, (room, ctx) => {
+      if (!room || room.id === "public" || room.messages.length === 0) return;
+      for (const msg of room.messages) {
+        if (msg.object) ctx.deletedObjects.push(msg.object);
+      }
+      room.messages.length = 0;
+      room.pinnedMessageIds = [];
+      room.pinnedMessageId = null;
+      ctx.dirty = true;
+      ctx.events.push({ type: "clearMessages", roomId: room.id });
+    });
     return;
   }
 
@@ -1267,33 +1740,36 @@ function handleClientAction(client, action) {
       return; // Silently drop excessive seen reports
     }
     client.seenTimestamps.push(now);
+    await saveClientAbuse(client);
 
     const rawIds = Array.isArray(action.ids) ? action.ids : (action.id ? [action.id] : []);
-    // Cap batch size to prevent oversized payloads
-    const cappedIds = rawIds.slice(0, 50);
-    const updates = [];
-    for (const rawId of cappedIds) {
-      if (typeof rawId !== "string") continue;
-      const targetId = rawId.slice(0, 36);
-      const msg = room.messages.find(m => m.id === targetId);
-      if (msg) {
-        if (!(msg.seenBy instanceof Set)) {
-          msg.seenBy = new Set([msg.authorId]);
-        }
-        if (!msg.seenBy.has(client.id)) {
-          msg.seenBy.add(client.id);
-          updates.push({ id: msg.id, seenCount: msg.seenBy.size });
+    const cappedIds = rawIds.slice(0, 50).filter(id => typeof id === "string").map(id => id.slice(0, 36));
+    if (cappedIds.length === 0) return;
+
+    await withRoomState(client.roomId, (room, ctx) => {
+      if (!room) return;
+      const updates = [];
+      for (const targetId of cappedIds) {
+        const msg = room.messages.find(m => m.id === targetId);
+        if (msg) {
+          if (!(msg.seenBy instanceof Set)) {
+            msg.seenBy = new Set([msg.authorId]);
+          }
+          if (!msg.seenBy.has(client.id)) {
+            msg.seenBy.add(client.id);
+            updates.push({ id: msg.id, seenCount: msg.seenBy.size });
+          }
         }
       }
-    }
-    if (updates.length > 0) {
-      broadcastToRoom(room.id, {
-        type: "messagesSeen",
-        roomId: room.id,
-        updates: updates
-      });
-    }
-    return;
+      if (updates.length > 0) {
+        ctx.dirty = true;
+        ctx.events.push({
+          type: "messagesSeen",
+          roomId: room.id,
+          updates
+        });
+      }
+    });
   }
 }
 
@@ -1365,7 +1841,7 @@ function verifyAdminToken(token) {
   return adminAuth.verify(token);
 }
 
-function serveFile(req, res) {
+async function serveFile(req, res) {
   const pathname = (req.url || "/").split("?")[0] || "/";
   const requestedPath = pathname === "/" ? "/index.html" : pathname;
 
@@ -1399,6 +1875,7 @@ function serveFile(req, res) {
     let sameOrigin = false;
     try { sameOrigin = !origin || new URL(origin).host.toLowerCase() === expectedHost; } catch {}
     if (!sameOrigin || req.headers['sec-fetch-site'] === 'cross-site') { res.writeHead(403, SECURITY_HEADERS); res.end(); return; }
+    await ensureClusterReady();
     const headers = { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' };
     if (!signedSessionId(req)) {
       const issued = issueSession(req);
@@ -1413,8 +1890,21 @@ function serveFile(req, res) {
     if (!verifyAdminToken(cookies.shareli_admin)) {
       res.writeHead(403, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' }); res.end('Forbidden'); return;
     }
+    const clusterRooms = clusterStore ? await clusterStore.listRoomSummaries().catch(() => []) : null;
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ buildId: BUILD_ID, uptimeSeconds: process.uptime(), connections: clients.size, rooms: rooms.size, memory: process.memoryUsage(), traffic, adminActions, auditPersistence: adminAudit.status(), fileStorage: { mode: r2Store ? 'r2' : 'memory', ...(r2Store ? r2Store.stats : {}) } }));
+    res.end(JSON.stringify({
+      buildId: BUILD_ID,
+      instanceId: INSTANCE_ID,
+      uptimeSeconds: process.uptime(),
+      connections: clients.size,
+      rooms: clusterRooms ? clusterRooms.length : rooms.size,
+      cluster: { mode: clusterStore ? 'valkey' : 'single', ready: clusterStore ? clusterStore.isReady() : true },
+      memory: process.memoryUsage(),
+      traffic,
+      adminActions,
+      auditPersistence: adminAudit.status(),
+      fileStorage: { mode: r2Store ? 'r2' : 'memory', ...(r2Store ? r2Store.stats : {}) }
+    }));
     return;
   }
 
@@ -1440,97 +1930,165 @@ function serveFile(req, res) {
       return;
     }
 
-    readFormBody(req, res, 4096, (formData) => {
-      if (!verifyAdminCsrfToken(cookies.shareli_admin, formData.get("csrf") || "")) {
-        res.writeHead(403, SECURITY_HEADERS);
-        res.end("Invalid CSRF token");
-        return;
-      }
+    readFormBody(req, res, 4096, async (formData) => {
+      try {
+        if (!verifyAdminCsrfToken(cookies.shareli_admin, formData.get("csrf") || "")) {
+          res.writeHead(403, SECURITY_HEADERS);
+          res.end("Invalid CSRF token");
+          return;
+        }
 
-      const action = formData.get("action");
-      const actor = verifyAdminToken(cookies.shareli_admin);
-      if (!adminAuth.can(actor, action)) { res.writeHead(403, SECURITY_HEADERS); res.end('Your admin role cannot perform this action'); return; }
-      if (!['deleteRoom', 'clearChat', 'pruneRooms', 'broadcast', 'pauseSharing', 'resumeSharing', 'resolveReport', 'muteReportedUser'].includes(action)) {
-        res.writeHead(400, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
-        res.end('Unknown admin action'); return;
-      }
-      let successMsg = "done";
-      if (action === 'resolveReport' || action === 'muteReportedUser') {
-        const report = moderationReports.find(r => r.id === formData.get('report'));
-        if (!report) { res.writeHead(404, SECURITY_HEADERS); res.end('Report not found'); return; }
-        if (action === 'muteReportedUser') {
-          const state = getAbuseState(`${report.room}:${report.author}`);
-          if (!state) { res.writeHead(503, SECURITY_HEADERS); res.end('Moderation capacity reached'); return; }
-          state.mutedUntil = Date.now() + 10 * 60000;
-          for (const client of clientsInRoom(report.room)) {
-            if (client.id === report.author) sendJson(client.socket, { type: 'muted', mutedUntil: state.mutedUntil, message: 'Sharing has been restricted for 10 minutes by the administrator.' });
+        const action = formData.get("action");
+        const actor = verifyAdminToken(cookies.shareli_admin);
+        if (!adminAuth.can(actor, action)) { res.writeHead(403, SECURITY_HEADERS); res.end('Your admin role cannot perform this action'); return; }
+        if (!['deleteRoom', 'clearChat', 'pruneRooms', 'broadcast', 'pauseSharing', 'resumeSharing', 'resolveReport', 'muteReportedUser'].includes(action)) {
+          res.writeHead(400, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+          res.end('Unknown admin action'); return;
+        }
+        let successMsg = "done";
+        if (action === 'resolveReport' || action === 'muteReportedUser') {
+          const reportList = clusterStore ? await clusterStore.listReports() : moderationReports;
+          const report = reportList.find(r => r.id === formData.get('report'));
+          if (!report) { res.writeHead(404, SECURITY_HEADERS); res.end('Report not found'); return; }
+          if (action === 'muteReportedUser') {
+            const muteUntil = Date.now() + 10 * 60000;
+            const abuseKey = `${report.room}:${report.author}`;
+            if (clusterStore) {
+              const stored = await clusterStore.getAbuseState(abuseKey);
+              const state = stored ? { ...createDefaultAbuseState(), ...stored } : createDefaultAbuseState();
+              state.mutedUntil = muteUntil;
+              state.lastActiveAt = Date.now();
+              abuseStates.set(abuseKey, state);
+              await clusterStore.saveAbuseState(abuseKey, state);
+              const drafts = await clusterStore.setTypingDraft(report.room, report.author, null).catch(() => []);
+              await emitClusterEvents([
+                { type: 'typing', roomId: report.room, drafts },
+                { type: 'notifyMuted', roomId: report.room, targetId: report.author, mutedUntil: muteUntil, message: 'Sharing has been restricted for 10 minutes by the administrator.' }
+              ]);
+            } else {
+              const state = getAbuseState(abuseKey);
+              if (!state) { res.writeHead(503, SECURITY_HEADERS); res.end('Moderation capacity reached'); return; }
+              state.mutedUntil = muteUntil;
+              for (const client of clientsInRoom(report.room)) {
+                if (client.id === report.author) sendJson(client.socket, { type: 'muted', mutedUntil: state.mutedUntil, message: 'Sharing has been restricted for 10 minutes by the administrator.' });
+              }
+              const room = rooms.get(report.room);
+              if (room) {
+                room.typingDrafts.delete(report.author);
+                broadcastTyping(room);
+              }
+            }
+            if (clusterStore) await clusterStore.updateReport(report.id, 'muted');
+            else report.status = 'muted';
+          } else {
+            if (clusterStore) await clusterStore.updateReport(report.id, 'resolved');
+            else report.status = 'resolved';
           }
-          rooms.get(report.room)?.typingDrafts.delete(report.author);
-          const room = rooms.get(report.room); if (room) broadcastTyping(room);
-          report.status = 'muted';
-        } else report.status = 'resolved';
-        formData.set('room', report.room);
-        successMsg = report.status;
-      } else if (action === 'pauseSharing' || action === 'resumeSharing') {
-        const room = rooms.get(formData.get('room'));
-        if (!room) {
-          res.writeHead(404, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
-          res.end('Room not found'); return;
-        }
-        room.sharingPausedUntil = action === 'pauseSharing' ? Date.now() + 10 * 60 * 1000 : 0;
-        if (action === 'pauseSharing') {
-          room.typingDrafts.clear();
-          broadcastTyping(room);
-        }
-        broadcastToRoom(room.id, { type: 'broadcast', message: action === 'pauseSharing'
-          ? 'Sharing is paused for up to 10 minutes while the administrator handles an issue. Existing messages remain available.'
-          : 'Sharing has resumed. You can send messages and files again.', timestamp: Date.now() });
-        successMsg = action === 'pauseSharing' ? 'paused' : 'resumed';
-      } else if (action === "deleteRoom") {
-        const targetRoom = formData.get("room");
-        if (targetRoom && targetRoom !== "public") {
-          const room = rooms.get(targetRoom);
-          if (room) {
-            broadcastToRoom(targetRoom, { type: "clearMessages" });
-            broadcastToRoom(targetRoom, { type: "error", message: "This room has been closed by the administrator." });
-            room.messages.length = 0;
-            for (const client of clientsInRoom(targetRoom)) client.socket.destroy();
-            rooms.delete(targetRoom);
-            successMsg = "deleted";
+          formData.set('room', report.room);
+          successMsg = action === 'muteReportedUser' ? 'muted' : 'resolved';
+        } else if (action === 'pauseSharing' || action === 'resumeSharing') {
+          let found = false;
+          await withRoomState(formData.get('room'), async (room, ctx) => {
+            if (!room) return;
+            found = true;
+            room.sharingPausedUntil = action === 'pauseSharing' ? Date.now() + 10 * 60 * 1000 : 0;
+            ctx.dirty = true;
+            if (action === 'pauseSharing') {
+              if (clusterStore) {
+                await clusterStore.clearTypingDrafts(room.id).catch(() => {});
+              } else {
+                room.typingDrafts.clear();
+              }
+              ctx.events.push({ type: 'typing', roomId: room.id, drafts: [] });
+            }
+            ctx.events.push({
+              type: 'roomBroadcast',
+              roomId: room.id,
+              message: action === 'pauseSharing'
+                ? 'Sharing is paused for up to 10 minutes while the administrator handles an issue. Existing messages remain available.'
+                : 'Sharing has resumed. You can send messages and files again.',
+              timestamp: Date.now()
+            });
+          });
+          if (!found) {
+            res.writeHead(404, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+            res.end('Room not found'); return;
+          }
+          successMsg = action === 'pauseSharing' ? 'paused' : 'resumed';
+        } else if (action === "deleteRoom") {
+          const targetRoom = formData.get("room");
+          if (targetRoom && targetRoom !== "public") {
+            await withRoomState(targetRoom, (room, ctx) => {
+              if (!room) return;
+              for (const m of room.messages) {
+                if (m.object) ctx.deletedObjects.push(m.object);
+              }
+              room.messages.length = 0;
+              ctx.deleteRoom = true;
+              ctx.events.push({ type: "closeRoom", roomId: targetRoom });
+              successMsg = "deleted";
+            });
+          }
+        } else if (action === "clearChat") {
+          const targetRoom = formData.get("room");
+          if (targetRoom) {
+            await withRoomState(targetRoom, (room, ctx) => {
+              if (!room || room.messages.length === 0) return;
+              for (const m of room.messages) {
+                if (m.object) ctx.deletedObjects.push(m.object);
+              }
+              room.messages.length = 0;
+              room.pinnedMessageIds = [];
+              room.pinnedMessageId = null;
+              ctx.dirty = true;
+              ctx.events.push({ type: "clearMessages", roomId: targetRoom });
+              successMsg = "cleared";
+            });
+          }
+        } else if (action === "pruneRooms") {
+          let pruned = 0;
+          if (clusterStore) {
+            const summaries = await clusterStore.listRoomSummaries();
+            for (const s of summaries) {
+              if (s.id === "public") continue;
+              const users = await clusterStore.getMergedPresence(s.id).catch(() => []);
+              if (users.length === 0) {
+                const ok = await withRoomState(s.id, async (room, ctx) => {
+                  if (!room) return false;
+                  const freshUsers = await clusterStore.getMergedPresence(s.id).catch(() => []);
+                  if (freshUsers.length > 0) return false;
+                  for (const m of room.messages) {
+                    if (m.object) ctx.deletedObjects.push(m.object);
+                  }
+                  ctx.deleteRoom = true;
+                  return true;
+                });
+                if (ok) pruned++;
+              }
+            }
+          } else {
+            for (const [id] of rooms.entries()) {
+              if (id !== "public" && clientsInRoom(id).length === 0) {
+                rooms.delete(id);
+                pruned++;
+              }
+            }
+          }
+          successMsg = `pruned_${pruned}`;
+        } else if (action === "broadcast") {
+          const msg = String(formData.get("message") || "").trim().slice(0, 300);
+          if (msg) {
+            await emitClusterEvents([{ type: "globalBroadcast", message: msg, timestamp: Date.now() }]);
+            successMsg = "broadcasted";
           }
         }
-      } else if (action === "clearChat") {
-        const targetRoom = formData.get("room");
-        if (targetRoom) {
-          const room = rooms.get(targetRoom);
-          if (room && room.messages.length > 0) {
-            room.messages.length = 0;
-            room.pinnedMessageIds = [];
-            room.pinnedMessageId = null;
-            broadcastToRoom(targetRoom, { type: "clearMessages" });
-            successMsg = "cleared";
-          }
-        }
-      } else if (action === "pruneRooms") {
-        let pruned = 0;
-        for (const [id] of rooms.entries()) {
-          if (id !== "public" && clientsInRoom(id).length === 0) {
-            rooms.delete(id);
-            pruned++;
-          }
-        }
-        successMsg = `pruned_${pruned}`;
-      } else if (action === "broadcast") {
-        const msg = String(formData.get("message") || "").trim().slice(0, 300);
-        if (msg) {
-          broadcastToAll({ type: "broadcast", message: msg, timestamp: Date.now() });
-          successMsg = "broadcasted";
-        }
-      }
 
-      recordAdminAction(action, formData.get('room'), successMsg, actor.name);
-      res.writeHead(302, { 'Location': `/admin?success=${encodeURIComponent(successMsg)}`, ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
-      res.end();
+        recordAdminAction(action, formData.get('room'), successMsg, actor.name);
+        res.writeHead(302, { 'Location': `/admin?success=${encodeURIComponent(successMsg)}`, ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+        res.end();
+      } catch {
+        if (!res.headersSent) { res.writeHead(500, SECURITY_HEADERS); res.end('Internal Server Error'); }
+      }
     });
     return;
   }
@@ -1569,34 +2127,37 @@ function serveFile(req, res) {
     const reqIp = getRequestIp(req);
 
     // Brute-force check
-    const attempt = adminFailedAttempts.get(reqIp);
+    const attempt = await getFailedAttemptRecord('admin', reqIp, ADMIN_LOCKOUT_MS, adminFailedAttempts);
     if (attempt && attempt.count >= ADMIN_MAX_FAILED && (Date.now() - attempt.lastAttempt) < ADMIN_LOCKOUT_MS) {
       res.writeHead(429, { 'Content-Type': mimeTypes['.html'], ...SECURITY_HEADERS });
       res.end("<!DOCTYPE html><html><body style='font-family:monospace;padding:40px;background:#0d0d12;color:#ef4444'><h2>429 Too Many Requests</h2><p>Too many failed attempts. Try again in 15 minutes.</p></body></html>");
       return;
     }
 
-    readFormBody(req, res, 1024, (formData) => {
-      const providedKey = formData.get('key') || '';
-      const identity = adminAuth.authenticate(formData.get('username'), providedKey);
+    readFormBody(req, res, 1024, async (formData) => {
+      try {
+        const providedKey = formData.get('key') || '';
+        const identity = adminAuth.authenticate(formData.get('username'), providedKey);
 
-      if (!identity) {
-        const prev = adminFailedAttempts.get(reqIp) || { count: 0, lastAttempt: 0 };
-        adminFailedAttempts.set(reqIp, { count: prev.count + 1, lastAttempt: Date.now() });
-        res.writeHead(302, { 'Location': '/admin?error=1', ...SECURITY_HEADERS });
+        if (!identity) {
+          await recordFailedAttemptRecord('admin', reqIp, ADMIN_LOCKOUT_MS, adminFailedAttempts);
+          res.writeHead(302, { 'Location': '/admin?error=1', ...SECURITY_HEADERS });
+          res.end();
+          return;
+        }
+
+        // Success — set session cookie and redirect
+        await clearFailedAttemptRecord('admin', reqIp, adminFailedAttempts);
+        const token = generateAdminToken(identity);
+        res.writeHead(302, {
+          'Location': '/admin',
+          'Set-Cookie': `shareli_admin=${encodeURIComponent(token)}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=7200${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
+          ...SECURITY_HEADERS
+        });
         res.end();
-        return;
+      } catch {
+        if (!res.headersSent) { res.writeHead(500, SECURITY_HEADERS); res.end('Internal Server Error'); }
       }
-
-      // Success — set session cookie and redirect
-      adminFailedAttempts.delete(reqIp);
-      const token = generateAdminToken(identity);
-      res.writeHead(302, {
-        'Location': '/admin',
-        'Set-Cookie': `shareli_admin=${encodeURIComponent(token)}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=7200${req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
-        ...SECURITY_HEADERS
-      });
-      res.end();
     });
     return;
   }
@@ -1678,17 +2239,38 @@ function serveFile(req, res) {
       return;
     }
     // Authenticated — show dashboard
-    const totalUsers = clients.size;
-    const totalRooms = rooms.size;
+    const reportsList = clusterStore ? await clusterStore.listReports().catch(() => []) : moderationReports;
+    const rowsData = [];
+    let totalUsers = clusterStore ? 0 : clients.size;
     let publicRoomsCount = 0;
     let privateRoomsCount = 0;
     let totalMessages = 0;
 
-    for (const room of rooms.values()) {
-      if (room.adminToken) privateRoomsCount++;
-      else publicRoomsCount++;
-      totalMessages += (room.messages ? room.messages.length : 0);
+    if (clusterStore) {
+      const summaries = await clusterStore.listRoomSummaries().catch(() => []);
+      for (const s of summaries) {
+        const mergedUsers = await clusterStore.getMergedPresence(s.id).catch(() => []);
+        const userCount = mergedUsers.length;
+        const msgCount = s.msgCount || 0;
+        const isPrivate = Boolean(s.isPrivate);
+        totalUsers += userCount;
+        if (isPrivate) privateRoomsCount++;
+        else publicRoomsCount++;
+        totalMessages += msgCount;
+        rowsData.push({ id: s.id, isPrivate, userCount, msgCount, createdAt: s.createdAt, sharingPausedUntil: s.sharingPausedUntil || 0 });
+      }
+    } else {
+      for (const [id, room] of rooms.entries()) {
+        const isPrivate = Boolean(room.adminToken);
+        const userCount = clientsInRoom(id).length;
+        const msgCount = room.messages ? room.messages.length : 0;
+        if (isPrivate) privateRoomsCount++;
+        else publicRoomsCount++;
+        totalMessages += msgCount;
+        rowsData.push({ id, isPrivate, userCount, msgCount, createdAt: room.createdAt, sharingPausedUntil: room.sharingPausedUntil || 0 });
+      }
     }
+    const totalRooms = rowsData.length;
 
     const todayVisitors = dailyVisitors.size;
     const uptime = process.uptime();
@@ -1749,11 +2331,8 @@ function serveFile(req, res) {
       return `${d}d ago`;
     }
 
-    const roomRows = Array.from(rooms.entries()).map(([id, room]) => {
-      const userCount = clientsInRoom(id).length;
-      const msgCount = room.messages.length;
-      const created = timeAgo(room.createdAt);
-      const isPrivate = !!room.adminToken;
+    const roomRows = rowsData.map(({ id, isPrivate, userCount, msgCount, createdAt, sharingPausedUntil }) => {
+      const created = timeAgo(createdAt);
       const typeLabel = isPrivate ? 'private' : 'public';
       const typeBadge = isPrivate 
         ? '<span class="badge-pill pill-private">🔒 Private E2EE</span>'
@@ -1773,7 +2352,7 @@ function serveFile(req, res) {
         ? `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="deleteRoom"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Terminate room '${escHtml(id)}'? All connected users will be disconnected." class="btn-table-action btn-delete" title="Terminate room">✕ Delete</button></form>`
         : '';
 
-      const paused = room.sharingPausedUntil > Date.now();
+      const paused = sharingPausedUntil > Date.now();
       const pauseBtn = `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${paused ? 'resumeSharing' : 'pauseSharing'}"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" class="btn-table-action btn-clear" data-confirm="${paused ? 'Resume sharing in this room?' : 'Pause new messages, files and edits for 10 minutes? Existing messages will remain available.'}">${paused ? 'Resume sharing' : 'Pause 10 min'}</button></form>`;
       const actions = [adminAuth.can(isAuthenticated, 'enterRoom') && enterBtn, adminAuth.can(isAuthenticated, 'pauseSharing') && pauseBtn, adminAuth.can(isAuthenticated, 'clearChat') && clearBtn, adminAuth.can(isAuthenticated, 'deleteRoom') && deleteBtn].filter(Boolean).join(' ');
 
@@ -1941,8 +2520,8 @@ function serveFile(req, res) {
     <div class="account-label">Signed in as ${escHtml(isAuthenticated.name)}<span>${escHtml(isAuthenticated.role)} access · Build ${BUILD_ID}</span></div>
   </section>
   <section class="deployment-strip" aria-label="Deployment status">
-    <div><strong>Backend v${BUILD_ID}</strong><span>Protocol 3 · /ws · ${r2Store ? 'R2 files' : 'Memory files'}</span></div>
-    <div><strong>${moderationReports.filter(r => r.status === 'open').length} open reports</strong><span>Metadata only · review required</span></div>
+    <div><strong>Backend v${BUILD_ID}</strong><span>Protocol 3 · /ws · ${r2Store ? 'R2 files' : 'Memory files'} · ${clusterStore ? 'Cluster: Valkey/Redis' : 'Single process'}</span></div>
+    <div><strong>${reportsList.filter(r => r.status === 'open').length} open reports</strong><span>Metadata only · review required</span></div>
     <div><strong>${adminAudit.status().error ? 'Audit needs attention' : adminAudit.status().configured ? 'Audit file configured' : 'Audit in memory'}</strong><span>${adminAudit.status().configured ? 'Check persistent disk retention' : 'History resets on restart'}</span></div>
     <a class="btn-nav" href="/api/status" target="_blank" rel="noopener">Check backend status ↗</a>
   </section>
@@ -2034,7 +2613,7 @@ function serveFile(req, res) {
     <h2 id="reports" class="rooms-title">User reports</h2>
     <p style="color:#9ba1a6;margin:10px 0">Up to 200 reports in memory, cleared on restart. Reports contain metadata only, not evidence of message content. Review patterns before restricting a user.</p>
     <div class="table-container"><table><thead><tr><th>Time</th><th>Room / message</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead><tbody>
-    ${moderationReports.map(r => `<tr><td>${escHtml(r.at)}</td><td>${escHtml(r.room)}<br>${escHtml(r.messageId)}</td><td>${escHtml(r.reason)}</td><td>${escHtml(r.status)}</td><td>${r.status === 'open' && adminAuth.can(isAuthenticated, 'resolveReport') ? ['resolveReport', 'muteReportedUser'].map(action => `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="report" value="${escHtml(r.id)}"><button class="btn-table-action btn-clear" data-confirm="${action === 'muteReportedUser' ? 'Restrict this sender in this room for 10 minutes? Reports are unverified.' : 'Mark this report resolved?'}">${action === 'muteReportedUser' ? 'Mute 10 min' : 'Resolve'}</button></form>`).join(' ') : escHtml(r.status === 'open' ? 'Read-only access' : 'Reviewed')}</td></tr>`).join('') || '<tr><td colspan="5">No reports received.</td></tr>'}
+    ${reportsList.map(r => `<tr><td>${escHtml(r.at)}</td><td>${escHtml(r.room)}<br>${escHtml(r.messageId)}</td><td>${escHtml(r.reason)}</td><td>${escHtml(r.status)}</td><td>${r.status === 'open' && adminAuth.can(isAuthenticated, 'resolveReport') ? ['resolveReport', 'muteReportedUser'].map(action => `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="report" value="${escHtml(r.id)}"><button class="btn-table-action btn-clear" data-confirm="${action === 'muteReportedUser' ? 'Restrict this sender in this room for 10 minutes? Reports are unverified.' : 'Mark this report resolved?'}">${action === 'muteReportedUser' ? 'Mute 10 min' : 'Resolve'}</button></form>`).join(' ') : escHtml(r.status === 'open' ? 'Read-only access' : 'Reviewed')}</td></tr>`).join('') || '<tr><td colspan="5">No reports received.</td></tr>'}
     </tbody></table></div>
   </section>
   <main class="dashboard-layout">
@@ -2275,7 +2854,8 @@ function serveFile(req, res) {
 
 const server = http.createServer(serveFile);
 
-server.on("upgrade", (req, socket) => {
+server.on("upgrade", async (req, socket, head) => {
+  socket.on("error", () => {});
   if (!req.headers.upgrade || req.headers.upgrade.toLowerCase() !== "websocket" || !req.headers["sec-websocket-key"]) {
     socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     return;
@@ -2330,6 +2910,9 @@ server.on("upgrade", (req, socket) => {
     }
   }
 
+  await ensureClusterReady();
+  if (socket.destroyed || !socket.writable) return;
+
   const protocolVersion = requestUrl.searchParams.get('protocol') === '3' ? 3 : requestUrl.searchParams.get('protocol') === '2' ? 2 : 1;
   let verifiedIdentity = signedSessionId(req);
   let sessionCookie = null;
@@ -2343,6 +2926,67 @@ server.on("upgrade", (req, socket) => {
     sessionCookie = issued.cookie;
   }
   if (protocolVersion >= 3 && !verifiedIdentity) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
+
+  const providedAdminToken = requestUrl.searchParams.get("adminToken");
+  const providedAuth = requestUrl.searchParams.get("auth");
+  const normalizedRoomId = normalizeRoomId(requestUrl.searchParams.get("room"));
+  const connectionId = crypto.randomUUID();
+  const sessionId = requestUrl.searchParams.get("sessionId");
+  const rawTabId = requestUrl.searchParams.get("tabId");
+  const tabId = rawTabId ? String(rawTabId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
+  const id = verifiedIdentity || (sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID());
+
+  let room = null;
+  let isAuthenticated = true;
+  let authRateLimited = false;
+  const authKey = `${clientIp}:${normalizedRoomId}`;
+
+  try {
+    await withRoomState(normalizedRoomId, async (loadedRoom) => {
+      room = loadedRoom;
+      if (room.id !== 'public' && room.authHash) {
+        const authAttempt = await getFailedAttemptRecord('room', authKey, ROOM_AUTH_LOCKOUT_MS, roomAuthFailedAttempts);
+        if (authAttempt && authAttempt.count >= ROOM_AUTH_MAX_FAILED && (Date.now() - authAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS) {
+          isAuthenticated = false;
+          authRateLimited = true;
+        } else {
+          isAuthenticated = Boolean(providedAuth && safeCompare(room.authHash, providedAuth));
+          if (!isAuthenticated && providedAuth) {
+            await recordFailedAttemptRecord('room', authKey, ROOM_AUTH_LOCKOUT_MS, roomAuthFailedAttempts);
+          } else if (isAuthenticated) {
+            await clearFailedAttemptRecord('room', authKey, roomAuthFailedAttempts);
+          }
+        }
+      }
+      if (isAuthenticated && !clusterStore) {
+        room.lastActiveAt = Date.now();
+      }
+    }, { createIfMissing: true, adminToken: providedAdminToken, authHash: providedAuth });
+  } catch {
+    if (!socket.destroyed) socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+    return;
+  }
+
+  let initialDrafts = [];
+  let inheritedColor = null;
+  let abuse = null;
+  if (isAuthenticated) {
+    if (clusterStore) {
+      initialDrafts = await clusterStore.getActiveTypingDrafts(room.id).catch(() => []);
+      if (sessionId) {
+        const mergedUsers = await clusterStore.getMergedPresence(room.id).catch(() => []);
+        inheritedColor = mergedUsers.find(u => u.id === id)?.color || null;
+      }
+      const storedAbuse = await clusterStore.getAbuseState(`${room.id}:${id}`).catch(() => null);
+      abuse = storedAbuse ? { ...createDefaultAbuseState(), ...storedAbuse } : createDefaultAbuseState();
+      abuseStates.set(`${room.id}:${id}`, abuse);
+    } else {
+      initialDrafts = activeTypingDrafts(room);
+      abuse = getAbuseState(`${room.id}:${id}`);
+    }
+  }
+
+  if (socket.destroyed || !socket.writable) return;
 
   const acceptKey = crypto
     .createHash("sha1")
@@ -2361,39 +3005,28 @@ server.on("upgrade", (req, socket) => {
     ].join("\r\n")
   );
 
-  const providedAdminToken = requestUrl.searchParams.get("adminToken");
-  const providedAuth = requestUrl.searchParams.get("auth");
-  const room = getRoom(requestUrl.searchParams.get("room"), providedAdminToken, providedAuth);
-  const connectionId = crypto.randomUUID();
-  const sessionId = requestUrl.searchParams.get("sessionId");
-  const rawTabId = requestUrl.searchParams.get("tabId");
-  const tabId = rawTabId ? String(rawTabId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
-  const id = verifiedIdentity || (sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID());
-
-  // Authentication check for private room:
-  // If private room has an authHash, client MUST provide matching auth token (with brute-force protection).
-  let isAuthenticated = true;
-  let authRateLimited = false;
-  if (room.id !== 'public' && room.authHash) {
-    const authKey = `${clientIp}:${room.id}`;
-    const authAttempt = roomAuthFailedAttempts.get(authKey);
-    if (authAttempt && authAttempt.count >= ROOM_AUTH_MAX_FAILED && (Date.now() - authAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS) {
-      isAuthenticated = false;
-      authRateLimited = true;
-    } else {
-      isAuthenticated = !!(providedAuth && safeCompare(room.authHash, providedAuth));
-      if (!isAuthenticated && providedAuth) {
-        const prev = authAttempt && (Date.now() - authAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS ? authAttempt : { count: 0 };
-        roomAuthFailedAttempts.set(authKey, { count: prev.count + 1, lastAttempt: Date.now() });
-      } else if (isAuthenticated) {
-        roomAuthFailedAttempts.delete(authKey);
-      }
-    }
+  if (!isAuthenticated) {
+    socket.on("close", () => {});
+    sendJson(socket, {
+      type: "authRequired",
+      roomId: room.id,
+      isPasswordProtected: true,
+      message: authRateLimited
+        ? "Too many incorrect password attempts. Try again in a few minutes."
+        : "Password required to enter this room."
+    });
+    sendWsControlFrame(socket, 8);
+    try { socket.end(); } catch {}
+    setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 1500);
+    return;
   }
+
+  if (!abuse) { socket.destroy(); return; }
 
   // Close and cleanup existing stale connection from this same tab/instance (e.g. WiFi <-> Cellular switch),
   // while allowing distinct browser tabs with different tabIds to stay connected concurrently.
-  let inheritedColor = null;
   if (sessionId && isAuthenticated) {
     for (const [existingConnId, existingClient] of clients.entries()) {
       if (existingClient.id === id) {
@@ -2417,7 +3050,7 @@ server.on("upgrade", (req, socket) => {
   // Room admin: only valid if client is ALSO authenticated (knows the room password/key)
   const isRoomAdmin = Boolean(room.id !== 'public' && isAuthenticated && room.adminToken && providedAdminToken && safeCompare(room.adminToken, providedAdminToken));
   const isAdmin = Boolean((isDevAdmin || isRoomAdmin) && isAuthenticated);
-  
+
   const client = {
     connectionId,
     id,
@@ -2431,44 +3064,23 @@ server.on("upgrade", (req, socket) => {
     color: inheritedColor || `hsl(${Math.floor(Math.random() * 360)} 70% 45%)`,
     messageBuffer: [],
     messageBufferBytes: 0,
-    // Anti-spam tracking
-    spamTextTimestamps: [],   // Text message send times (10s window)
-    spamFileTimestamps: [],   // File message send times (30s window)
-    spamWarnings: 0,          // Strike counter: 0 → warning, 1 → mute
-    muteCount: 0,             // How many times muted (for escalation: 1st=60s, 2nd+=120s)
-    mutedUntil: 0,            // Timestamp when mute expires
+    actionQueue: Promise.resolve(),
+    spamTextTimestamps: [],
+    spamFileTimestamps: [],
+    spamWarnings: 0,
+    muteCount: 0,
+    mutedUntil: 0,
     isAdmin,
     isRoomAdmin,
     devToken,
     isDevAdmin
   };
 
-  if (!isAuthenticated) {
-    socket.on("error", () => {});
-    socket.on("close", () => {});
-    sendJson(socket, {
-      type: "authRequired",
-      roomId: room.id,
-      isPasswordProtected: true,
-      message: authRateLimited
-        ? "Too many incorrect password attempts. Try again in a few minutes."
-        : "Password required to enter this room."
-    });
-    sendWsControlFrame(socket, 8);
-    try { socket.end(); } catch {}
-    setTimeout(() => {
-      if (!socket.destroyed) socket.destroy();
-    }, 1500);
-    return;
-  }
-
-  const abuse = getAbuseState(`${room.id}:${client.id}`);
-  if (!abuse) { socket.destroy(); return; }
   client.abuse = abuse;
   for (const field of ['spamTextTimestamps', 'spamFileTimestamps', 'spamWarnings', 'muteCount', 'mutedUntil', 'typingTimestamps', 'metaTimestamps', 'pinTimestamps', 'seenTimestamps']) {
-    Object.defineProperty(client, field, { get: () => abuse[field], set: value => { abuse[field] = value; abuse.lastActiveAt = Date.now(); } });
+    Object.defineProperty(client, field, { get: () => client.abuse[field], set: value => { client.abuse[field] = value; client.abuse.lastActiveAt = Date.now(); } });
   }
-  if (!rooms.has(room.id)) rooms.set(room.id, room);
+  if (!clusterStore && !rooms.has(room.id)) rooms.set(room.id, room);
   clients.set(connectionId, client);
   if (!roomConnections.has(room.id)) roomConnections.set(room.id, new Set());
   roomConnections.get(room.id).add(client);
@@ -2477,12 +3089,13 @@ server.on("upgrade", (req, socket) => {
     type: "hello",
     protocolVersion: client.protocolVersion,
     buildId: BUILD_ID,
+    instanceId: INSTANCE_ID,
     directFiles: r2Store ? { origin: r2Store.origin } : null,
     mutedUntil: client.mutedUntil,
     clientId: id,
     roomId: room.id,
     name: client.name,
-    drafts: activeTypingDrafts(room),
+    drafts: initialDrafts,
     pinnedMessageIds: room.pinnedMessageIds || [],
     pinnedMessageId: (room.pinnedMessageIds && room.pinnedMessageIds[0]) || room.pinnedMessageId || null,
     serverTime: Date.now(),
@@ -2493,14 +3106,28 @@ server.on("upgrade", (req, socket) => {
 
   client.directFiles = requestUrl.searchParams.get('files') === 'r2-v1';
   const historyMsgs = client.protocolVersion >= 2 ? [] : room.messages.filter(m => !m.expiresAt || m.expiresAt > Date.now());
-  historyMsgs.forEach(msg => { void sendStoredMessage(client, 'history', msg); });
-  room.lastActiveAt = Date.now();
-  broadcastPresence(room.id);
+  historyMsgs.forEach(msg => { void sendStoredMessage(client, 'history', msg, {}, room.id); });
+  if (!clusterStore) {
+    room.lastActiveAt = Date.now();
+    broadcastPresence(room.id);
+  } else {
+    void syncRoomPresence(room.id);
+    if (sessionId) {
+      void clusterStore.publish({
+        type: 'evictClient',
+        roomId: room.id,
+        clientId: id,
+        tabId,
+        originConnectionId: connectionId,
+        originInstanceId: INSTANCE_ID
+      }).catch(() => {});
+    }
+  }
 
   let pendingChunks = [];
   let pendingBytes = 0;
 
-  socket.on("data", (chunk) => {
+  const handleSocketData = (chunk) => {
     traffic.inboundBytes += chunk.length;
     if (!consumeIngress(`session:${client.id}`, chunk.length, 320 * 1024 * 1024) ||
         !consumeIngress(`ip:${clientIp}`, chunk.length, 1024 * 1024 * 1024) ||
@@ -2574,8 +3201,11 @@ server.on("upgrade", (req, socket) => {
             client.messageBufferBytes = 0;
             try {
               const data = (client.protocolVersion >= 3 && unpackAttachment(fullMessage)) || JSON.parse(fullMessage.toString("utf8"));
-              if (data?.type === 'prepareUpload' || (data?.type === 'create' && data.uploadToken)) void handleRemoteUpload(client, data);
-              else handleClientAction(client, data);
+              if (data?.type === 'prepareUpload' || (data?.type === 'create' && data.uploadToken)) {
+                void handleRemoteUpload(client, data);
+              } else {
+                void enqueueClientAction(client, () => handleClientAction(client, data));
+              }
             } catch {
               // Invalid JSON, drop it
             }
@@ -2588,7 +3218,10 @@ server.on("upgrade", (req, socket) => {
         pendingBytes = dataBuffer.length;
       }
     }
-  });
+  };
+
+  socket.on("data", handleSocketData);
+  if (head && head.length > 0) handleSocketData(head);
 
   socket.on("close", () => {
     cleanupClient(connectionId, client, room);
@@ -2600,11 +3233,75 @@ server.on("upgrade", (req, socket) => {
 });
 
 let lastR2Sweep = 0;
+let lastPresenceRefresh = 0;
+let lastClusterRoomSweep = 0;
+let clusterMaintenanceBusy = false;
+
+async function runClusterMaintenance(now) {
+  if (!clusterStore || clusterMaintenanceBusy) return;
+  clusterMaintenanceBusy = true;
+  try {
+    const localRoomIds = Array.from(roomConnections.keys());
+    const refreshPresence = now - lastPresenceRefresh >= 15000;
+    if (refreshPresence) lastPresenceRefresh = now;
+
+    for (const roomId of localRoomIds) {
+      const nextExp = nextExpiryAtByRoom.get(roomId);
+      if (nextExp && nextExp <= now) {
+        await withRoomState(roomId, (room, ctx) => {
+          if (room) removeExpiredMessages(room, ctx);
+        }).catch(() => {});
+      }
+      if (refreshPresence) {
+        await syncRoomPresence(roomId, { publish: false, refreshOnly: true });
+      }
+    }
+
+    for (const roomId of Array.from(activeTypingRooms)) {
+      const drafts = await clusterStore.getActiveTypingDrafts(roomId).catch(() => []);
+      if (drafts.length === 0) {
+        await emitClusterEvents([{ type: 'typing', roomId, drafts: [] }]);
+      }
+    }
+
+    if (now - lastClusterRoomSweep >= 30000) {
+      lastClusterRoomSweep = now;
+      if (await clusterStore.acquireCleanupLock().catch(() => false)) {
+        const summaries = await clusterStore.listRoomSummaries().catch(() => []);
+        for (const s of summaries) {
+          await withRoomState(s.id, async (room, ctx) => {
+            if (!room) return;
+            removeExpiredMessages(room, ctx);
+            for (const [k, rec] of room.processedCreates) {
+              if (now - rec.at > 6 * 60 * 60 * 1000) {
+                room.processedCreates.delete(k);
+                ctx.dirty = true;
+              }
+            }
+            if (room.id !== 'public' && room.messages.length === 0) {
+              const merged = await clusterStore.getMergedPresence(room.id).catch(() => []);
+              if (merged.length === 0) {
+                if (!room.adminToken || now - (room.lastActiveAt || room.createdAt) >= PRIVATE_ROOM_GRACE_MS) {
+                  ctx.deleteRoom = true;
+                }
+              }
+            }
+          }).catch(() => {});
+        }
+      }
+    }
+  } finally {
+    clusterMaintenanceBusy = false;
+  }
+}
+
 const cleanupInterval = setInterval(() => {
   const now = Date.now();
   if (r2Store && now - lastR2Sweep >= 5000) {
     lastR2Sweep = now;
-    const liveKeys = new Set([...rooms.values()].flatMap(room => room.messages.filter(m => m.object && m.expiresAt > now).map(m => m.object.key)));
+    const liveKeys = clusterStore
+      ? null
+      : new Set([...rooms.values()].flatMap(room => room.messages.filter(m => m.object && m.expiresAt > now).map(m => m.object.key)));
     void r2Store.sweep(liveKeys);
   }
   for (const [key, state] of abuseStates) {
@@ -2632,6 +3329,11 @@ const cleanupInterval = setInterval(() => {
     }
   }
 
+  if (clusterStore) {
+    void runClusterMaintenance(now);
+    return;
+  }
+
   for (const room of rooms.values()) {
     removeExpiredMessages(room);
     for (const [key, record] of room.processedCreates) {
@@ -2649,19 +3351,38 @@ const cleanupInterval = setInterval(() => {
       if (!room.adminToken) {
         // Public custom rooms → delete immediately
         rooms.delete(room.id);
+        nextExpiryAtByRoom.delete(room.id);
       } else {
         // Private rooms → delete only after grace period expires
         const idleMs = now - (room.lastActiveAt || room.createdAt);
         if (idleMs >= PRIVATE_ROOM_GRACE_MS) {
           rooms.delete(room.id);
+          nextExpiryAtByRoom.delete(room.id);
         }
       }
     }
   }
 }, 1000);
 
-function shutdownGracefully(signal) {
+async function initClusterRuntime() {
+  if (!clusterStore) return;
+  try {
+    if (!process.env.SESSION_SECRET && !DEVELOPER_ADMIN_SECRET) {
+      activeSessionSecret = await clusterStore.ensureSharedSecret(SESSION_SECRET);
+    }
+    await clusterStore.subscribe(handleClusterEvent);
+  } catch (err) {
+    console.error('Cluster initialization warning:', err.message);
+  }
+}
+
+async function ensureClusterReady() {
+  if (clusterReadyPromise) await clusterReadyPromise;
+}
+
+async function shutdownGracefully(signal) {
   clearInterval(cleanupInterval);
+  const activeRooms = Array.from(roomConnections.keys());
   for (const c of clients.values()) {
     try {
       sendWsControlFrame(c.socket, 8);
@@ -2670,15 +3391,28 @@ function shutdownGracefully(signal) {
     } catch {}
   }
   clients.clear();
+  roomConnections.clear();
+  if (clusterStore) {
+    await Promise.all(activeRooms.map(async roomId => {
+      await clusterStore.updatePresence(roomId, INSTANCE_ID, []).catch(() => {});
+      await clusterStore.publish({ type: 'presence', roomId, originInstanceId: INSTANCE_ID }).catch(() => {});
+    })).catch(() => {});
+    await clusterStore.close().catch(() => {});
+  }
   server.close(() => {
     process.exit(0);
   });
   setTimeout(() => process.exit(0), 2000).unref();
 }
 
-process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
-process.on("SIGINT", () => shutdownGracefully("SIGINT"));
+process.on("SIGTERM", () => void shutdownGracefully("SIGTERM"));
+process.on("SIGINT", () => void shutdownGracefully("SIGINT"));
+
+if (clusterStore) {
+  clusterReadyPromise = initClusterRuntime();
+}
 
 server.listen(PORT, HOST, () => {
-  console.log(`Share Text Live is running on port ${PORT}`);
+  const addr = server.address();
+  console.log(`Share Text Live is running on port ${typeof addr === 'object' && addr ? addr.port : PORT}`);
 });
