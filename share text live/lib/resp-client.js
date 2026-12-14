@@ -111,6 +111,7 @@ class RespConnection {
     this.connectPromise = new Promise((resolve, reject) => {
       conn.rejectConnect = reject;
       conn.timer = setTimeout(() => this.drop(conn, new Error('Valkey/Redis connection timeout')), this.connectTimeoutMs);
+      socket.setNoDelay(true);
       socket.setKeepAlive(true, 15000);
       socket.once(this.cfg.useTls ? 'secureConnect' : 'connect', async () => {
         try {
@@ -182,18 +183,33 @@ class RespConnection {
     this.reconnectTimer.unref();
   }
 
-  rawSend(args, timeoutMs = this.commandTimeoutMs) {
-    return new Promise((resolve, reject) => {
-      const conn = this.connection;
-      if (this.closed || !conn || conn.failed || conn.socket.destroyed || !conn.socket.writable) {
-        reject(new Error('Valkey/Redis socket unavailable'));
-        return;
-      }
-      const timer = setTimeout(() => this.drop(conn, new Error(`Valkey/Redis command timeout: ${args[0]}`)), timeoutMs);
-      conn.pending.push({ resolve, reject, timer });
-      try { conn.socket.write(encodeCommand(args)); }
-      catch (error) { this.drop(conn, error); }
+  rawSendBatch(commands, timeoutMs = this.commandTimeoutMs) {
+    if (!Array.isArray(commands) || commands.length === 0) return Promise.resolve([]);
+    const conn = this.connection;
+    if (this.closed || !conn || conn.failed || conn.socket.destroyed || !conn.socket.writable) {
+      return Promise.reject(new Error('Valkey/Redis socket unavailable'));
+    }
+    const encoded = [];
+    const promises = commands.map(args => {
+      encoded.push(encodeCommand(args));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => this.drop(conn, new Error(`Valkey/Redis command timeout: ${args[0]}`)), timeoutMs);
+        conn.pending.push({ resolve, reject, timer });
+      });
     });
+    try { conn.socket.write(encoded.length === 1 ? encoded[0] : Buffer.concat(encoded)); }
+    catch (error) { this.drop(conn, error); }
+    return Promise.all(promises);
+  }
+
+  rawSend(args, timeoutMs = this.commandTimeoutMs) {
+    return this.rawSendBatch([args], timeoutMs).then(results => results[0]);
+  }
+
+  async pipeline(commands) {
+    if (!Array.isArray(commands) || commands.length === 0) return [];
+    if (!this.ready) await this.connect();
+    return this.rawSendBatch(commands);
   }
 
   async command(args) {
@@ -245,6 +261,7 @@ function createRespClient(url, options = {}) {
   return {
     isReady: () => cmd.ready,
     command: (...args) => cmd.command(args),
+    pipeline: commands => cmd.pipeline(commands),
     async hgetall(key) {
       const flat = await cmd.command(['HGETALL', key]);
       const out = Object.create(null);

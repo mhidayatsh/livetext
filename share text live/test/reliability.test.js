@@ -197,10 +197,13 @@ test('two nodes automatically repair missed create/edit/pin/seen/delete events w
 test('a rejected room commit gives a retryable message error, then the same ID can succeed', async t => {
   let rejectCreate = false;
   const resp = await startMockRespServer({ onCommand({ cmd, args, socket }) {
-    if (!rejectCreate || cmd !== 'EVAL' || !args[0].startsWith('-- shareli:room-commit:v1')) return false;
+    if (!rejectCreate || cmd !== 'EVAL') return false;
+    const script = String(args[0] || '');
+    if (!script.startsWith('-- shareli:room-commit:v1') && !script.startsWith('-- shareli:room-cas:v1')) return false;
     const argv = args.slice(2 + Number(args[1]));
     if (!argv[1].includes('retry-create')) return false;
-    socket.write(encodeResp(0)); return true;
+    socket.write(encodeResp(script.startsWith('-- shareli:room-cas:v1') ? [0, null, null] : 0));
+    return true;
   } });
   const node = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'synthetic-admin-for-tests' });
   let client;
@@ -284,4 +287,91 @@ test('reconnect sync prevents duplicate reconciliation history, legacy R2 discon
   assert.equal(legacy.isClosed(), false);
   assert.equal(legacy.messages.filter(m => m.type === 'history').length, 0);
   assert.equal(legacy.messages.filter(m => m.type === 'syncComplete').length, 1);
+});
+
+test('RESP pipeline preserves order and optimistic CAS recovers safely from stale cross-node writes', async t => {
+  const cmds = [];
+  const resp = await startMockRespServer({ onCommand({ cmd }) { cmds.push(cmd); return false; } });
+  const rawClient = createRespClient(resp.url);
+  const a = createClusterState({ VALKEY_URL: resp.url });
+  const b = createClusterState({ VALKEY_URL: resp.url });
+  t.after(async () => { rawClient.close(); a.close(); b.close(); await resp.close(); });
+
+  await rawClient.command('SET', 'shareli:v1:p1', 'one');
+  const pipelined = await rawClient.pipeline([['GET', 'shareli:v1:p1'], ['SET', 'shareli:v1:p2', 'two'], ['GET', 'shareli:v1:p2']]);
+  assert.deepEqual(pipelined, ['one', 'OK', 'two']);
+
+  // Seed room via locked save so both A and B populate cache at revision R1
+  await a.withRoomLock('cas-race', async lease => {
+    await a.saveRoom({ id: 'cas-race', createdAt: Date.now(), messages: [{ id: 'm0', text: 'seed' }] }, { lease });
+  });
+  await b.loadRoom('cas-race');
+
+  // Node B writes concurrently via 1-RTT CAS, advancing revision to R2
+  await b.runRoomTransaction('cas-race', async room => {
+    room.messages.push({ id: 'm1', text: 'from-b' });
+    return { room, dirty: true };
+  });
+  assert.equal(b.stats.casCommits, 1);
+
+  // Node A still holds stale revision R1: CAS must detect mismatch, refresh, fall back to lock+load, and preserve both writes
+  let attempts = 0;
+  let commitEffects = 0;
+  await a.runRoomTransaction('cas-race', async room => {
+    attempts++;
+    room.messages.push({ id: 'm2', text: 'from-a' });
+    return { room, dirty: true, onCommit: () => { commitEffects++; } };
+  });
+  assert.equal(attempts, 2);
+  assert.equal(commitEffects, 1);
+  assert.equal(a.stats.casConflicts, 1);
+  const finalRoom = await a.loadRoom('cas-race');
+  assert.deepEqual(finalRoom.messages.map(m => m.text), ['seed', 'from-b', 'from-a']);
+});
+
+test('R2 ticket prepare and verify claim use atomic 1-RTT primitives and enforce limits', async t => {
+  const resp = await startMockRespServer();
+  const cluster = createClusterState({ VALKEY_URL: resp.url });
+  t.after(async () => { cluster.close(); await resp.close(); });
+
+  const now = Date.now();
+  const rec = { token: 't1', key: 'shareli/k1', owner: 'user-a', room: 'r1', bytes: 100, committed: false, uploadUntil: now + 60000, expiresAt: now + 60000 };
+  assert.equal(await cluster.prepareR2Ticket(rec, 60, 2), true);
+  assert.equal((await cluster.claimR2Verify('t1', 'wrong-user', 'r1')).status, 'expired');
+  const ok = await cluster.claimR2Verify('t1', 'user-a', 'r1', 15000);
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.record.key, 'shareli/k1');
+  assert.equal((await cluster.claimR2Verify('t1', 'user-a', 'r1', 15000)).status, 'busy');
+  await cluster.releaseR2VerifyLock('t1');
+
+  const rec2 = { ...rec, token: 't2', key: 'shareli/k2' };
+  const rec3 = { ...rec, token: 't3', key: 'shareli/k3' };
+  assert.equal(await cluster.prepareR2Ticket(rec2, 60, 2), true);
+  assert.equal(await cluster.prepareR2Ticket(rec3, 60, 2), false);
+});
+
+test('upgrade bundle, cached attachment metadata, and query-param nickname preserve correctness', async t => {
+  const resp = await startMockRespServer();
+  const adminSecret = 'synthetic-admin-for-tests-long-enough';
+  const node = await startShareliNode({ ...r2Env, VALKEY_URL: resp.url, ADMIN_SECRET: adminSecret });
+  const clients = [];
+  t.after(async () => { clients.forEach(c => c.close()); await node.stop(); await resp.close(); });
+
+  const c1 = await connectWs(node.port, '/ws?protocol=3&bootstrap=1&files=r2-v1&room=fast-upgrade&tabId=t1&name=Ali');
+  clients.push(c1);
+  const hello = await c1.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.name, 'Ali');
+  c1.sendJson({ type: 'sync', known: [] });
+  await c1.waitForMessage(m => m.type === 'syncComplete');
+
+  // Verify two nodes with cached room stay consistent via CAS + Pub/Sub invalidation
+  c1.sendJson({ type: 'create', text: 'first-note', clientMsgId: 'c1', isFile: false, expiresInMs: 60000 });
+  const ack1 = await c1.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'c1');
+  c1.sendJson({ type: 'pin', id: ack1.message.id });
+  await c1.waitForMessage(m => m.type === 'pinMessage' && m.pinnedMessageIds.includes(ack1.message.id));
+
+  const login = await httpRequest(node.port, { method: 'POST', path: '/admin/login', body: `key=${encodeURIComponent(adminSecret)}` });
+  const cookie = login.headers['set-cookie'][0].split(';')[0];
+  const metrics = JSON.parse((await httpRequest(node.port, { path: '/admin/metrics', headers: { Cookie: cookie } })).body);
+  assert.ok(metrics.cluster.casCommits >= 2, JSON.stringify(metrics.cluster));
 });

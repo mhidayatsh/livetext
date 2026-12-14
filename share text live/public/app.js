@@ -749,21 +749,34 @@ function validateFileUrl(value) {
   if (!directFileOrigin || url.origin !== directFileOrigin || url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid file storage address.');
   return url.href;
 }
-async function sendCreate(payload, expectedRoom) {
+function requestUploadTicket(bytesLength) {
+  const requestId = generateSecureToken();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { uploadTickets.delete(requestId); reject(new Error('Upload could not start. Please retry.')); }, 20000);
+    uploadTickets.set(requestId, { resolve, reject, timer });
+    send({ type: 'prepareUpload', requestId, bytes: bytesLength });
+  });
+}
+async function sendCreate(payload, expectedRoom, options = {}) {
   const currentSocket = socket;
   const valid = () => currentRoomId === expectedRoom && socket === currentSocket && currentSocket?.readyState === WebSocket.OPEN;
   if (!valid()) return false;
   if (!payload.isFile || !directFileOrigin) return send(payload);
-  const [iv, cipher] = payload.text.split(':').map(part => atob(part));
-  const bytes = new Uint8Array(iv.length + cipher.length);
-  for (let i = 0; i < iv.length; i++) bytes[i] = iv.charCodeAt(i);
-  for (let i = 0; i < cipher.length; i++) bytes[iv.length + i] = cipher.charCodeAt(i);
-  const requestId = generateSecureToken();
-  const ticket = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { uploadTickets.delete(requestId); reject(new Error('Upload could not start. Please retry.')); }, 20000);
-    uploadTickets.set(requestId, { resolve, reject, timer });
-    send({ type: 'prepareUpload', requestId, bytes: bytes.length });
-  });
+  let bytes = options.rawBytes || null;
+  let ticketPromise = options.ticketPromise || null;
+  if (bytes && !ticketPromise) ticketPromise = requestUploadTicket(bytes.length);
+  if (!bytes) {
+    const parts = payload.text.split(':');
+    const approxBytes = Math.floor((parts[0].length * 3) / 4) + Math.floor((parts[1].length * 3) / 4)
+      - (parts[0].endsWith('==') ? 2 : parts[0].endsWith('=') ? 1 : 0)
+      - (parts[1].endsWith('==') ? 2 : parts[1].endsWith('=') ? 1 : 0);
+    if (!ticketPromise) ticketPromise = requestUploadTicket(approxBytes);
+    const [iv, cipher] = parts.map(part => atob(part));
+    bytes = new Uint8Array(iv.length + cipher.length);
+    for (let i = 0; i < iv.length; i++) bytes[i] = iv.charCodeAt(i);
+    for (let i = 0; i < cipher.length; i++) bytes[iv.length + i] = cipher.charCodeAt(i);
+  }
+  const ticket = await ticketPromise;
   if (!valid()) throw new Error('Connection or room changed. Please retry sending.');
   const controller = new AbortController();
   fileTransfers.add(controller);
@@ -1284,11 +1297,8 @@ async function encryptText(plainText) {
       roomCryptoKey,
       encoded
     );
-    
-    // Convert to base64 without exceeding call stack or blocking main thread
     const ivBase64 = await bufferToBase64(iv);
     const cipherBase64 = await bufferToBase64(new Uint8Array(ciphertext));
-    
     return `${ivBase64}:${cipherBase64}`;
   } catch (e) {
     console.error("Encryption failed", e);
@@ -1296,10 +1306,16 @@ async function encryptText(plainText) {
   }
 }
 
-// Helper to convert Uint8Array to base64 non-blocking (much faster for large files)
+// Helper to convert Uint8Array to base64 (synchronous fast path for small buffers)
 async function bufferToBase64(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.byteLength <= 16384) {
+    let binary = '';
+    for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+  }
   return new Promise((resolve, reject) => {
-    const blob = new Blob([buffer]);
+    const blob = new Blob([bytes]);
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result.split(',')[1]);
     reader.onerror = reject;
@@ -1307,8 +1323,50 @@ async function bufferToBase64(buffer) {
   });
 }
 
-// Helper to convert base64 to Uint8Array safely and fast
+function startEarlyUploadTicket(payloadData, expectedRoom) {
+  if (!directFileOrigin || !roomCryptoKey || socket?.readyState !== WebSocket.OPEN || expectedRoom !== currentRoomId) return null;
+  const predictedBytes = 28 + new TextEncoder().encode(payloadData).byteLength;
+  if (predictedBytes > 8 * 1024 * 1024) return null;
+  const promise = requestUploadTicket(predictedBytes);
+  promise.catch(() => {});
+  return promise;
+}
+
+async function encryptTextWithBytes(plainText) {
+  if (!plainText) return { text: plainText, rawBytes: null };
+  if (!roomCryptoKey) {
+    if (currentRoomId === 'public' && !window.crypto?.subtle) return { text: plainText, rawBytes: null };
+    throw new Error('Encryption is not ready. Please reconnect before sending.');
+  }
+  try {
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const encoded = new TextEncoder().encode(plainText);
+    const ciphertext = await window.crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv },
+      roomCryptoKey,
+      encoded
+    );
+    const cipherBytes = new Uint8Array(ciphertext);
+    const rawBytes = new Uint8Array(12 + cipherBytes.length);
+    rawBytes.set(iv, 0);
+    rawBytes.set(cipherBytes, 12);
+    const ivBase64 = await bufferToBase64(iv);
+    const cipherBase64 = await bufferToBase64(cipherBytes);
+    return { text: `${ivBase64}:${cipherBase64}`, rawBytes };
+  } catch (e) {
+    console.error("Encryption failed", e);
+    throw new Error('Could not encrypt your message. Your draft has been kept.');
+  }
+}
+
+// Fast synchronous conversion for small payloads; fetch data-URL for large buffers.
 async function base64ToBuffer(base64) {
+  if (base64.length <= 24576) {
+    const bin = atob(base64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
   const res = await fetch(`data:application/octet-stream;base64,${base64}`);
   return await res.arrayBuffer();
 }
@@ -1492,6 +1550,8 @@ async function connect(options = {}) {
   }
   queryParams.set("sessionId", sessionId);
   queryParams.set("tabId", clientTabId);
+  const savedInitName = localStorage.getItem("shareTextLiveName");
+  if (savedInitName) queryParams.set("name", savedInitName.slice(0, 28));
   queryParams.set("protocol", "3");
   queryParams.set("files", "r2-v1");
   const sessionStartedAt = performance.now();
@@ -1671,8 +1731,9 @@ async function connect(options = {}) {
         }
       }
 
-      nameInput.value = localStorage.getItem("shareTextLiveName") || payload.name;
-      send({ type: "setName", name: nameInput.value });
+      const savedName = localStorage.getItem("shareTextLiveName");
+      nameInput.value = savedName || payload.name;
+      if (savedName && savedName.trim().slice(0, 28) !== payload.name) send({ type: "setName", name: nameInput.value });
       if (lastConnectedRoomId !== currentRoomId && !messageInput.value && !currentAttachment) restoreDraft();
       lastConnectedRoomId = currentRoomId;
       if (payload.mutedUntil > Date.now()) handleMuted(payload);
@@ -4530,7 +4591,7 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
     return false;
   }
 
-  // 3. Encrypt payload
+  // 3. Encrypt payload (pipeline R2 ticket allocation in parallel when ready)
   const encryptStartP = progressOffset + progressSpan * 0.25;
   uploadProgress.update(encryptStartP, `${prefix}Encrypting with AES-GCM (Zero-Knowledge)...`);
   await new Promise(r => setTimeout(r, 15)); // Yield to paint
@@ -4539,7 +4600,9 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
     text: "",
     file: attachment
   });
-  const encryptedText = await encryptText(payloadData);
+  const earlyTicketPromise = startEarlyUploadTicket(payloadData, sendRoom);
+  const encrypted = await encryptTextWithBytes(payloadData);
+  const encryptedText = encrypted.text;
   
   const uploadStartP = progressOffset + progressSpan * 0.45;
   uploadProgress.update(uploadStartP, `${prefix}Sending over secure connection...`);
@@ -4562,7 +4625,7 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
 
   // 4. Send via WebSocket & register optimistic message BEFORE awaiting buffer drainage
   if (sendRoom !== currentRoomId) throw new Error('Room changed during file preparation. Please select the file again.');
-  if (!await sendCreate(payload, sendRoom)) {
+  if (!await sendCreate(payload, sendRoom, { rawBytes: encrypted.rawBytes, ticketPromise: earlyTicketPromise })) {
     uploadProgress.hide();
     return false;
   }
@@ -5714,8 +5777,10 @@ messageForm.addEventListener("submit", async (event) => {
     await new Promise(r => setTimeout(r, 15));
   }
 
-  // Encrypt and send
-  const encryptedText = await encryptText(payloadData);
+  // Encrypt and send (pipeline R2 ticket request while WebCrypto encrypts file bytes)
+  const earlyTicketPromise = snapshotAttachment ? startEarlyUploadTicket(payloadData, sendRoom) : null;
+  const encrypted = await encryptTextWithBytes(payloadData);
+  const encryptedText = encrypted.text;
   if (sendRoom !== currentRoomId) throw new Error('Room changed. Please send from the intended room.');
   if (snapshotAttachment) {
     uploadProgress.update(45, "Sending over secure connection...");
@@ -5741,7 +5806,7 @@ messageForm.addEventListener("submit", async (event) => {
   // Wait for connection if recovering from sleep/background
   const connected = await waitForConnection(6000);
   if (sendRoom !== currentRoomId) throw new Error('Room changed before sending.');
-  if (!connected || !await sendCreate(payload, sendRoom)) {
+  if (!connected || !await sendCreate(payload, sendRoom, { rawBytes: encrypted.rawBytes, ticketPromise: earlyTicketPromise })) {
     if (snapshotAttachment) uploadProgress.hide();
     showToast("⚠️ Waiting for the live connection before sharing.");
     resetSendButtonState();
@@ -6000,9 +6065,11 @@ async function startVoiceRecording() {
     await new Promise(r => setTimeout(r, 15));
 
     // Encrypt and send
-    let encryptedText;
-    try { encryptedText = await encryptText(payloadData); }
+    const earlyTicketPromise = startEarlyUploadTicket(payloadData, recordingRoom);
+    let encrypted;
+    try { encrypted = await encryptTextWithBytes(payloadData); }
     catch (error) { showToast(error.message); resetSendButtonState(); return; }
+    const encryptedText = encrypted.text;
     const expiresInMs = Number(expirySelect.value);
     const now = Date.now();
     const pendingId = "temp-voice-" + now + "-" + generateSecureToken().slice(0, 12);
@@ -6016,7 +6083,7 @@ async function startVoiceRecording() {
     };
 
     const connected = await waitForConnection(6000);
-    if (!connected || recordingRoom !== currentRoomId || !await sendCreate(payload, recordingRoom).catch(error => { showToast(error.message); return false; })) {
+    if (!connected || recordingRoom !== currentRoomId || !await sendCreate(payload, recordingRoom, { rawBytes: encrypted.rawBytes, ticketPromise: earlyTicketPromise }).catch(error => { showToast(error.message); return false; })) {
       showToast("Voice note was not sent. Check your room and connection.");
       resetSendButtonState();
       return;

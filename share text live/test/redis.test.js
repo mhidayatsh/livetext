@@ -187,4 +187,40 @@ test('real Redis atomic commits and transport', async t => {
     await a.deleteR2ObjectRecord('shareli/count-probe');
     assert.equal(await a.countR2Objects(), r2CountBefore);
   });
+
+  await t.test('real Redis Lua 1-RTT CAS, upgrade bundle pipeline, and atomic R2 claim/prepare', async () => {
+    await a.withRoomLock('real-cas', lease => a.saveRoom({ id: 'real-cas', createdAt: Date.now(), messages: [{ id: 'r0', text: 'base' }] }, { lease }));
+    const bundle = await b.loadUpgradeBundle('real-cas', 'real-cas:u1', '127.0.0.1:real-cas', true);
+    assert.equal(bundle.room.messages[0].text, 'base');
+
+    // Node A writes via 1-RTT CAS
+    await a.runRoomTransaction('real-cas', room => {
+      room.messages.push({ id: 'r1', text: 'node-a' });
+      return { room, dirty: true };
+    });
+    assert.ok(a.stats.casCommits >= 1);
+
+    // Node B has stale cache from loadUpgradeBundle; CAS detects mismatch and recovers via lock+load
+    await b.runRoomTransaction('real-cas', room => {
+      room.messages.push({ id: 'r2', text: 'node-b' });
+      return { room, dirty: true };
+    });
+    assert.ok(b.stats.casConflicts >= 1);
+    assert.deepEqual((await a.loadRoom('real-cas')).messages.map(m => m.text), ['base', 'node-a', 'node-b']);
+
+    // Atomic R2 prepare + verify claim + CAS commit consuming both ticket and verify lock
+    const now = Date.now();
+    const rec = { token: 'real-r2-cas', key: 'shareli/real-cas-obj', owner: 'u1', room: 'real-cas', bytes: 64,
+      committed: false, uploadUntil: now + 60000, expiresAt: now + 60000 };
+    assert.equal(await a.prepareR2Ticket(rec, 60, 1000), true);
+    const claim = await a.claimR2Verify(rec.token, 'u1', 'real-cas', 15000);
+    assert.equal(claim.status, 'ok');
+    assert.equal((await b.claimR2Verify(rec.token, 'u1', 'real-cas', 15000)).status, 'busy');
+    await a.runRoomTransaction('real-cas', room => {
+      room.messages.push({ id: 'r3', text: 'remote', object: { ...rec, committed: true } });
+      return { room, dirty: true, committedObjects: [{ ...rec, committed: true }] };
+    });
+    assert.equal(await direct.command('GET', 'shareli:v1:r2ticket:real-r2-cas'), null);
+    assert.equal(await direct.command('GET', 'shareli:v1:r2verify:real-r2-cas'), null);
+  });
 });

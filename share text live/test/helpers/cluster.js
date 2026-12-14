@@ -206,9 +206,7 @@ async function startMockRespServer({ onCommand = null } = {}) {
           const [script, count, ...rest] = args;
           const keys = rest.slice(0, Number(count));
           const argv = rest.slice(Number(count));
-          pruneIfExpired(keys[0]);
-          if (kv.get(keys[0]) !== argv[0]) { socket.write(encodeResp(0)); continue; }
-          if (script.startsWith('-- shareli:room-commit:v1')) {
+          const applyRoomMutation = () => {
             const uploads = JSON.parse(argv[8]);
             const valid = uploads.every((record, index) => {
               pruneIfExpired(keys[7 + index]);
@@ -218,7 +216,7 @@ async function startMockRespServer({ onCommand = null } = {}) {
               return !ticket.committed && ticket.expiresAt > Date.now() && ticket.key === record.key &&
                 ticket.owner === record.owner && ticket.room === argv[4];
             });
-            if (!valid) { socket.write(encodeResp(-1)); continue; }
+            if (!valid) return -1;
             if (!hashes.has(keys[2])) hashes.set(keys[2], new Map());
             let typingCleared = 0;
             if (argv[6] === 'delete') {
@@ -237,11 +235,59 @@ async function startMockRespServer({ onCommand = null } = {}) {
             }
             uploads.forEach((record, index) => {
               kv.delete(keys[7 + index]); expiries.delete(keys[7 + index]);
+              const verifyKey = keys[7 + uploads.length + index];
+              if (verifyKey) { kv.delete(verifyKey); expiries.delete(verifyKey); }
               objects.set(record.key, JSON.stringify({ key: record.key, uploadUntil: record.uploadUntil, expiresAt: record.expiresAt, deleted: false }));
             });
             if (argv[9] === '1') { kv.delete(keys[0]); expiries.delete(keys[0]); }
-            socket.write(encodeResp(typingCleared ? 2 : 1));
+            return typingCleared ? 2 : 1;
+          };
+
+          if (script.startsWith('-- shareli:room-commit:v1')) {
+            pruneIfExpired(keys[0]);
+            if (kv.get(keys[0]) !== argv[0]) { socket.write(encodeResp(0)); continue; }
+            socket.write(encodeResp(applyRoomMutation()));
+          } else if (script.startsWith('-- shareli:room-cas:v1')) {
+            pruneIfExpired(keys[0]);
+            pruneIfExpired(keys[1]);
+            pruneIfExpired(keys[3]);
+            if (kv.has(keys[0]) || hashes.has(keys[0]) || kv.get(keys[3]) !== argv[0]) {
+              socket.write(encodeResp([0, kv.has(keys[1]) ? kv.get(keys[1]) : null, kv.has(keys[3]) ? kv.get(keys[3]) : null]));
+              continue;
+            }
+            socket.write(encodeResp([applyRoomMutation()]));
+          } else if (script.startsWith('-- shareli:acquire-load:v1')) {
+            pruneIfExpired(keys[0]);
+            pruneIfExpired(keys[1]);
+            if (kv.has(keys[0]) || hashes.has(keys[0])) { socket.write(encodeResp([0])); continue; }
+            kv.set(keys[0], argv[0]);
+            expiries.set(keys[0], Date.now() + Number(argv[1]));
+            socket.write(encodeResp([1, kv.has(keys[1]) ? kv.get(keys[1]) : null]));
+          } else if (script.startsWith('-- shareli:r2-prepare:v1')) {
+            pruneIfExpired(keys[0]);
+            if ((hashes.get(keys[0])?.size || 0) >= Number(argv[0])) { socket.write(encodeResp(0)); continue; }
+            kv.set(keys[1], argv[1]);
+            expiries.set(keys[1], Date.now() + Number(argv[2]) * 1000);
+            if (!hashes.has(keys[0])) hashes.set(keys[0], new Map());
+            hashes.get(keys[0]).set(argv[3], argv[4]);
+            socket.write(encodeResp(1));
+          } else if (script.startsWith('-- shareli:r2-verify:v1')) {
+            pruneIfExpired(keys[0]);
+            pruneIfExpired(keys[1]);
+            const raw = kv.get(keys[0]);
+            if (!raw) { socket.write(encodeResp([-1])); continue; }
+            const ticket = JSON.parse(raw);
+            const nowMs = argv[3] ? Number(argv[3]) : Date.now();
+            if (ticket.committed || ticket.expiresAt <= nowMs || ticket.owner !== argv[0] || ticket.room !== argv[1]) {
+              socket.write(encodeResp([-1])); continue;
+            }
+            if (kv.has(keys[1]) || hashes.has(keys[1])) { socket.write(encodeResp([0])); continue; }
+            kv.set(keys[1], '1');
+            expiries.set(keys[1], Date.now() + Number(argv[2]));
+            socket.write(encodeResp([1, raw]));
           } else if (Number(count) === 1 && script.includes("redis.call('del', KEYS[1])")) {
+            pruneIfExpired(keys[0]);
+            if (kv.get(keys[0]) !== argv[0]) { socket.write(encodeResp(0)); continue; }
             kv.delete(keys[0]); expiries.delete(keys[0]); socket.write(encodeResp(1));
           } else socket.write(encodeResp(new Error('unsupported mock script')));
         } else {
