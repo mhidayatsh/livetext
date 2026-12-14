@@ -291,8 +291,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=76/);
-  assert.match(html, /\/styles\.css\?v=76/);
+  assert.match(html, /\/app\.js\?v=78/);
+  assert.match(html, /\/styles\.css\?v=78/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -307,7 +307,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const status = await httpRequest({ path: '/api/status' });
   assert.equal(status.status, 200);
   assert.equal(status.headers['cache-control'], 'no-store');
-  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '76', protocol: 3, websocketPath: '/ws' });
+  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '78', protocol: 3, websocketPath: '/ws' });
   const normal = await httpRequest({ path: '/ws' });
   assert.equal(normal.status, 426);
   assert.equal(normal.headers['cache-control'], 'no-store');
@@ -317,7 +317,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
   t.after(() => client.close());
   const hello = await client.waitForMessage(m => m.type === 'hello');
-  assert.equal(hello.buildId, '76');
+  assert.equal(hello.buildId, '78');
   assert.match(hello.instanceId, /^[a-f0-9]{12}$/);
   const client2 = await connectWs('/ws?protocol=3&tabId=deployment-check-2', { Cookie });
   t.after(() => client2.close());
@@ -826,9 +826,9 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('v75 cache validation and admin-only bandwidth metrics', async () => {
-  const asset = await httpRequest({ path: '/app.js?v=76' });
+  const asset = await httpRequest({ path: '/app.js?v=78' });
   assert.match(asset.headers['cache-control'], /immutable/);
-  const unchanged = await httpRequest({ path: '/app.js?v=76', headers: { 'If-None-Match': asset.headers.etag } });
+  const unchanged = await httpRequest({ path: '/app.js?v=78', headers: { 'If-None-Match': asset.headers.etag } });
   assert.equal(unchanged.status, 304);
   assert.equal(unchanged.body.length, 0);
   const unversioned = await httpRequest({ path: '/app.js' });
@@ -839,7 +839,7 @@ test('v75 cache validation and admin-only bandwidth metrics', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.headers['cache-control'], 'no-store');
   const data = JSON.parse(metrics.body);
-  assert.equal(data.buildId, '76');
+  assert.equal(data.buildId, '78');
   assert.ok(data.traffic.outboundBytes > 0);
   assert.ok(data.memory.rss > 0);
 });
@@ -1138,13 +1138,13 @@ test('Service worker bypasses privileged endpoints and reuses immutable app asse
   for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
     const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
   }
-  const core = event('/app.js?v=76'); handler(core);
+  const core = event('/app.js?v=78'); handler(core);
   assert.equal(await (await core.result).text(), 'cached bundle');
   assert.equal(fetches, 0);
   const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
   assert.deepEqual(writes, ['/']);
   ctx.self.location.hostname = 'localhost';
-  const development = event('/app.js?v=76'); handler(development); await development.result;
+  const development = event('/app.js?v=78'); handler(development); await development.result;
   assert.equal(lastFetchOptions.cache, 'no-store');
 });
 
@@ -1691,4 +1691,83 @@ test('R2 receiving decrypts and caches automatically, but discards late results 
     } else { assert.equal(cache.length, 0); assert.deepEqual(events, []); }
     assert.equal(context.fileTransfers.size, 0);
   }
+});
+
+test('Offline reconnect syncs new messages, edits, deletions, pins, and updated view counts', async t => {
+  const room = `offline-sync-${crypto.randomUUID()}`;
+  const sessionA = await httpRequest({ method: 'POST', path: '/api/session' });
+  const cookieA = sessionA.headers['set-cookie'][0].split(';')[0];
+  const sessionB = await httpRequest({ method: 'POST', path: '/api/session' });
+  const cookieB = sessionB.headers['set-cookie'][0].split(';')[0];
+  const a = await connectWs(`/?room=${room}&tabId=a&protocol=3`, { Cookie: cookieA });
+  const b = await connectWs(`/?room=${room}&tabId=b&protocol=3`, { Cookie: cookieB });
+  t.after(() => { a.close(); b.close(); });
+  await a.waitForMessage(m => m.type === 'hello');
+  await b.waitForMessage(m => m.type === 'hello');
+
+  a.sendJson({ type: 'create', text: 'watch-views', clientMsgId: 'm1', isFile: false, expiresInMs: 60000 });
+  const ack1 = await a.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'm1');
+  await b.waitForMessage(m => m.type === 'newMessage' && m.message.id === ack1.message.id);
+
+  b.sendJson({ type: 'create', text: 'before-edit', clientMsgId: 'm2', isFile: false, expiresInMs: 60000 });
+  const ack2 = await b.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'm2');
+  await a.waitForMessage(m => m.type === 'newMessage' && m.message.id === ack2.message.id);
+
+  b.sendJson({ type: 'create', text: 'delete-while-offline', clientMsgId: 'm3', isFile: false, expiresInMs: 60000 });
+  const ack3 = await b.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'm3');
+  await a.waitForMessage(m => m.type === 'newMessage' && m.message.id === ack3.message.id);
+
+  a.close();
+
+  // Changes occurring while user A is offline: view, edit, delete, new message, pin + unpin
+  b.sendJson({ type: 'seen', id: ack1.message.id });
+  b.sendJson({ type: 'update', id: ack2.message.id, text: 'after-edit' });
+  await b.waitForMessage(m => m.type === 'updateMessage' && m.message.id === ack2.message.id);
+  b.sendJson({ type: 'delete', id: ack3.message.id });
+  await b.waitForMessage(m => m.type === 'deleteMessage' && m.messageId === ack3.message.id);
+  b.sendJson({ type: 'create', text: 'sent-while-offline', clientMsgId: 'm4', isFile: false, expiresInMs: 60000 });
+  const ack4 = await b.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'm4');
+  b.sendJson({ type: 'pin', id: ack1.message.id });
+  b.sendJson({ type: 'pin', id: ack4.message.id });
+  b.sendJson({ type: 'unpin', id: ack1.message.id });
+  await b.waitForMessage(m => m.type === 'pinMessage' && !m.pinnedMessageIds.includes(ack1.message.id) && m.pinnedMessageIds.includes(ack4.message.id));
+
+  const a2 = await connectWs(`/?room=${room}&tabId=a&protocol=3`, { Cookie: cookieA });
+  t.after(() => a2.close());
+  await a2.waitForMessage(m => m.type === 'hello');
+  a2.sendJson({
+    type: 'sync',
+    known: [
+      { id: ack1.message.id, updatedAt: ack1.message.updatedAt, seenCount: 1 },
+      { id: ack2.message.id, updatedAt: ack2.message.updatedAt, seenCount: 1 },
+      { id: ack3.message.id, updatedAt: ack3.message.updatedAt, seenCount: 1 }
+    ]
+  });
+
+  const seenSync = await a2.waitForMessage(m => m.type === 'messagesSeen');
+  assert.deepEqual(seenSync.updates, [{ id: ack1.message.id, seenCount: 2 }]);
+  const editedSync = await a2.waitForMessage(m => m.type === 'history' && m.message.id === ack2.message.id);
+  assert.equal(editedSync.message.text, 'after-edit');
+  const newSync = await a2.waitForMessage(m => m.type === 'history' && m.message.id === ack4.message.id);
+  assert.equal(newSync.message.text, 'sent-while-offline');
+  const done = await a2.waitForMessage(m => m.type === 'syncComplete');
+  assert.deepEqual(done.ids, [ack1.message.id, ack2.message.id, ack4.message.id]);
+  assert.deepEqual(done.pinnedMessageIds, [ack4.message.id]);
+  assert.equal(a2.messages.some(m => m.type === 'history' && m.message.id === ack1.message.id), false);
+
+  // Reconnecting again when nothing changed (including seenCount) sends zero history or seen deltas.
+  const a3 = await connectWs(`/?room=${room}&tabId=a&protocol=3`, { Cookie: cookieA });
+  t.after(() => a3.close());
+  await a3.waitForMessage(m => m.type === 'hello');
+  a3.sendJson({
+    type: 'sync',
+    known: [
+      { id: ack1.message.id, updatedAt: ack1.message.updatedAt, seenCount: 2 },
+      { id: ack2.message.id, updatedAt: editedSync.message.updatedAt, seenCount: 1 },
+      { id: ack4.message.id, updatedAt: ack4.message.updatedAt, seenCount: 1 }
+    ]
+  });
+  await a3.waitForMessage(m => m.type === 'syncComplete');
+  assert.equal(a3.messages.some(m => m.type === 'history'), false);
+  assert.equal(a3.messages.some(m => m.type === 'messagesSeen'), false);
 });

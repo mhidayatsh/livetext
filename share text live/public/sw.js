@@ -1,6 +1,6 @@
-const CACHE_NAME = 'shareli-cache-v76';
+const CACHE_NAME = 'shareli-cache-v78';
 const OFFLINE_PAGES = ['/faq.html', '/privacy.html', '/terms.html', '/about.html', '/contact.html', '/blog.html'];
-const ASSETS_TO_CACHE = ['/', '/styles.css?v=76', '/app.js?v=76', '/attachment-tools.js?v=76', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
+const ASSETS_TO_CACHE = ['/', '/styles.css?v=78', '/app.js?v=78', '/attachment-tools.js?v=78', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
 
 // Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {
@@ -92,7 +92,7 @@ self.addEventListener('fetch', (event) => {
   const shell = parsedUrl.pathname === '/' || parsedUrl.pathname === '/index.html';
   const offlinePage = OFFLINE_PAGES.includes(parsedUrl.pathname);
   const key = shell ? '/' : offlinePage ? parsedUrl.pathname : event.request;
-  const versionedCore = ['/app.js', '/styles.css', '/attachment-tools.js'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '76';
+  const versionedCore = ['/app.js', '/styles.css', '/attachment-tools.js'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '78';
   const immutableAsset = versionedCore || ['/logo.jpg', '/badge-mono.png'].includes(parsedUrl.pathname);
   const isDev = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 

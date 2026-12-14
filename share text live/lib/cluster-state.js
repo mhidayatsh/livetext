@@ -7,6 +7,89 @@ const PRESENCE_TTL_MS = 45000;
 const TYPING_STALE_MS = 4500;
 const MAX_REPORTS = 200;
 
+const COMMIT_BODY_LUA = `
+local removed = cjson.decode(ARGV[8])
+local uploads = cjson.decode(ARGV[9])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+for i, record in ipairs(uploads) do
+  local raw = redis.call('GET', KEYS[7 + i])
+  if not raw then return -1 end
+  local ticket = cjson.decode(raw)
+  if ticket.committed or ticket.expiresAt <= now or ticket.key ~= record.key or
+     ticket.owner ~= record.owner or ticket.room ~= ARGV[5] then return -1 end
+end
+local typingCleared = 0
+if ARGV[7] == 'delete' then
+  redis.call('DEL', KEYS[2], KEYS[6], KEYS[7])
+  redis.call('HDEL', KEYS[3], ARGV[5])
+else
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+  redis.call('HSET', KEYS[3], ARGV[5], ARGV[4])
+  if ARGV[11] and ARGV[11] ~= '' then
+    typingCleared = redis.call('HDEL', KEYS[6], ARGV[11])
+  end
+end
+redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[3])
+for _, objectKey in ipairs(removed) do
+  local raw = redis.call('HGET', KEYS[5], objectKey)
+  if raw then
+    local entry = cjson.decode(raw)
+    entry.deleted = true
+    redis.call('HSET', KEYS[5], objectKey, cjson.encode(entry))
+  end
+end
+for i, record in ipairs(uploads) do
+  redis.call('DEL', KEYS[7 + i])
+  if KEYS[7 + #uploads + i] then redis.call('DEL', KEYS[7 + #uploads + i]) end
+  redis.call('HSET', KEYS[5], record.key, cjson.encode({key=record.key,
+    uploadUntil=record.uploadUntil, expiresAt=record.expiresAt, deleted=false}))
+end
+if ARGV[10] == '1' then
+  redis.call('DEL', KEYS[1])
+end
+if typingCleared == 1 then return 2 end
+return 1`;
+
+// Lock ownership and all durable room changes are checked/applied atomically.
+// A stale writer cannot commit after its lease has expired, even if it resumes.
+const COMMIT_ROOM_LUA = `-- shareli:room-commit:v1
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end` + COMMIT_BODY_LUA;
+
+// Optimistic 1-RTT commit: succeeds only when no lock is held and revision matches.
+// On conflict, returns {0, currentRoomRaw, currentRevision} so callers fall back cleanly.
+const COMMIT_ROOM_CAS_LUA = `-- shareli:room-cas:v1
+if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('GET', KEYS[4]) ~= ARGV[1] then
+  return {0, redis.call('GET', KEYS[2]), redis.call('GET', KEYS[4])}
+end` + COMMIT_BODY_LUA;
+
+const ACQUIRE_AND_LOAD_LUA = `-- shareli:acquire-load:v1
+if redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'NX') then
+  return {1, redis.call('GET', KEYS[2])}
+end
+return {0}`;
+
+const PREPARE_R2_TICKET_LUA = `-- shareli:r2-prepare:v1
+if redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+redis.call('HSET', KEYS[1], ARGV[4], ARGV[5])
+return 1`;
+
+const CLAIM_R2_VERIFY_LUA = `-- shareli:r2-verify:v1
+local raw = redis.call('GET', KEYS[1])
+if not raw then return {-1} end
+local ticket = cjson.decode(raw)
+local now = tonumber(ARGV[4])
+if not now then
+  local clock = redis.call('TIME')
+  now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+end
+if ticket.committed or ticket.expiresAt <= now or ticket.owner ~= ARGV[1] or ticket.room ~= ARGV[2] then
+  return {-1}
+end
+if not redis.call('SET', KEYS[2], '1', 'PX', ARGV[3], 'NX') then return {0} end
+return {1, raw}`;
+
 const UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 function detectClusterUrl(env = process.env) {
@@ -22,6 +105,7 @@ function detectClusterUrl(env = process.env) {
 function serializeRoom(room) {
   return JSON.stringify({
     id: room.id,
+    revision: room.revision || null,
     messages: (room.messages || []).map(m => ({ ...m, seenBy: m.seenBy instanceof Set ? [...m.seenBy] : (Array.isArray(m.seenBy) ? m.seenBy : []) })),
     processedCreates: room.processedCreates instanceof Map ? [...room.processedCreates.entries()] : [],
     pinnedMessageIds: Array.isArray(room.pinnedMessageIds) ? room.pinnedMessageIds : [],
@@ -38,6 +122,7 @@ function hydrateRoom(raw) {
   const data = JSON.parse(raw);
   return {
     id: data.id,
+    revision: data.revision || null,
     messages: (data.messages || []).map(m => ({
       ...m,
       seenBy: new Set(Array.isArray(m.seenBy) ? m.seenBy : (m.authorId ? [m.authorId] : []))
@@ -54,6 +139,16 @@ function hydrateRoom(raw) {
   };
 }
 
+const MAX_ROOM_CACHE = 256;
+const ROOM_CACHE_TTL_MS = 120000;
+
+function flatToObject(flat) {
+  const out = Object.create(null);
+  if (!Array.isArray(flat)) return out;
+  for (let i = 0; i + 1 < flat.length; i += 2) out[flat[i]] = flat[i + 1];
+  return out;
+}
+
 function createClusterState(env = process.env, options = {}) {
   const url = options.url || detectClusterUrl(env);
   if (!url) return null;
@@ -61,22 +156,93 @@ function createClusterState(env = process.env, options = {}) {
   const prefix = (options.prefix || env.SHARELI_CLUSTER_PREFIX || 'shareli:v1:').trim();
   const client = createRespClient(url);
   const localRoomQueues = new Map();
-  let evalSupported = true;
+  const roomCache = new Map();
+  const stats = { rejectedCommits: 0, casCommits: 0, casConflicts: 0, publishErrors: 0, unlockErrors: 0 };
 
   const key = suffix => `${prefix}${suffix}`;
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-  async function releaseLock(lockKey, token) {
-    if (evalSupported) {
-      try {
-        await client.command('EVAL', UNLOCK_LUA, '1', lockKey, token);
-        return;
-      } catch (err) {
-        if (/unknown command/i.test(err.message)) evalSupported = false;
-      }
+  function cacheRoomRaw(roomId, raw, revision) {
+    if (!raw || !revision) return;
+    roomCache.delete(roomId);
+    roomCache.set(roomId, { raw, revision, updatedAt: Date.now() });
+    while (roomCache.size > MAX_ROOM_CACHE) {
+      roomCache.delete(roomCache.keys().next().value);
     }
-    const current = await client.command('GET', lockKey).catch(() => null);
-    if (current === token) await client.command('DEL', lockKey).catch(() => {});
+  }
+
+  function invalidateRoom(roomId) {
+    roomCache.delete(roomId);
+  }
+
+  function getCachedRoom(roomId) {
+    const entry = roomCache.get(roomId);
+    if (!entry) return null;
+    if (Date.now() - entry.updatedAt > ROOM_CACHE_TTL_MS) {
+      roomCache.delete(roomId);
+      return null;
+    }
+    roomCache.delete(roomId);
+    roomCache.set(roomId, entry);
+    try {
+      const room = hydrateRoom(entry.raw);
+      room.revision = entry.revision;
+      return room;
+    } catch {
+      roomCache.delete(roomId);
+      return null;
+    }
+  }
+
+  function parsePresenceMap(all) {
+    const now = Date.now();
+    const merged = new Map();
+    const staleFields = [];
+    for (const [inst, raw] of Object.entries(all)) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.expiresAt <= now) { staleFields.push(inst); continue; }
+        for (const u of parsed.users || []) {
+          if (u && u.id && !merged.has(u.id)) merged.set(u.id, u);
+        }
+      } catch { staleFields.push(inst); }
+    }
+    return { users: Array.from(merged.values()), staleFields };
+  }
+
+  function parseTypingMap(all) {
+    const now = Date.now();
+    const drafts = [];
+    const stale = [];
+    for (const [cid, raw] of Object.entries(all)) {
+      try {
+        const d = JSON.parse(raw);
+        if (!d || now - d.updatedAt > TYPING_STALE_MS) stale.push(cid);
+        else drafts.push(d);
+      } catch { stale.push(cid); }
+    }
+    return { drafts, stale };
+  }
+
+  async function releaseLock(lockKey, token) {
+    // Never fall back to GET + DEL: another owner may acquire between them.
+    try { await client.command('EVAL', UNLOCK_LUA, '1', lockKey, token); }
+    catch { stats.unlockErrors++; } // The lease expires; never delete a new owner's lock.
+  }
+
+  async function acquireAndLoad(roomId, ttlMs = 4000, waitMs = 3500) {
+    const token = crypto.randomUUID();
+    const deadline = Date.now() + waitMs;
+    const lockKey = key(`lock:${roomId}`);
+    const roomKey = key(`room:${roomId}`);
+    while (Date.now() < deadline) {
+      const reply = await client.command('EVAL', ACQUIRE_AND_LOAD_LUA, '2', lockKey, roomKey, token, String(ttlMs));
+      if (Array.isArray(reply) && reply[0] === 1) {
+        return { token, initialRaw: typeof reply[1] === 'string' ? reply[1] : null };
+      }
+      await pause(10 + Math.floor(Math.random() * 20));
+    }
+    throw new Error('Room busy, please retry.');
   }
 
   async function acquireLock(lockKey, ttlMs = 4000, waitMs = 3500) {
@@ -85,51 +251,215 @@ function createClusterState(env = process.env, options = {}) {
     while (Date.now() < deadline) {
       const ok = await client.command('SET', lockKey, token, 'PX', String(ttlMs), 'NX');
       if (ok === 'OK') return token;
-      await pause(15 + Math.floor(Math.random() * 25));
+      await pause(10 + Math.floor(Math.random() * 20));
     }
     throw new Error('Room busy, please retry.');
   }
 
-  /** Serializes local operations first, then holds a distributed lock per room. */
-  function withRoomLock(roomId, fn) {
+  function enqueueRoom(roomId, task) {
     const prev = localRoomQueues.get(roomId) || Promise.resolve();
-    const run = prev.catch(() => {}).then(async () => {
-      const lockKey = key(`lock:${roomId}`);
-      const token = await acquireLock(lockKey);
-      try { return await fn(); }
-      finally { await releaseLock(lockKey, token); }
-    });
+    const run = prev.catch(() => {}).then(task);
     const settled = run.catch(() => {});
     localRoomQueues.set(roomId, settled);
     settled.then(() => { if (localRoomQueues.get(roomId) === settled) localRoomQueues.delete(roomId); });
     return run;
   }
 
+  /** Serializes local operations first, then holds a distributed lock per room. */
+  function withRoomLock(roomId, fn) {
+    return enqueueRoom(roomId, async () => {
+      const { token, initialRaw } = await acquireAndLoad(roomId);
+      const lease = { roomId, token, released: false, typingCleared: false, initialRaw };
+      try { return await fn(lease); }
+      finally { if (!lease.released) await releaseLock(key(`lock:${roomId}`), token); }
+    });
+  }
+
+  function buildCommitPayload(roomId, room, guardArg, { ttlSeconds = ROOM_TTL_SECONDS, deletedObjects = [], committedObjects = [], releaseLock: releaseInline = false, clearTypingClientId = '' } = {}) {
+    const revision = crypto.randomUUID();
+    const meta = room ? {
+      id: room.id, isPrivate: Boolean(room.adminToken), msgCount: room.messages.length,
+      sharingPausedUntil: room.sharingPausedUntil || 0, createdAt: room.createdAt || Date.now(),
+      lastActiveAt: room.lastActiveAt || Date.now()
+    } : {};
+    const serialized = room ? serializeRoom({ ...room, revision }) : '';
+    const keys = [
+      key(`lock:${roomId}`), key(`room:${roomId}`), key('rooms'),
+      key(`revision:${roomId}`), key('r2objects'), key(`typing:${roomId}`), key(`presence:${roomId}`),
+      ...committedObjects.map(record => key(`r2ticket:${record.token}`)),
+      ...committedObjects.map(record => key(`r2verify:${record.token}`))
+    ];
+    const argv = [
+      guardArg, serialized, String(ttlSeconds), JSON.stringify(meta), roomId, revision,
+      room ? 'save' : 'delete', JSON.stringify(deletedObjects.filter(Boolean).map(object => object.key)),
+      JSON.stringify(committedObjects), releaseInline ? '1' : '0', clearTypingClientId || ''
+    ];
+    return { revision, serialized, keys, argv };
+  }
+
+  async function commitRoom(roomId, room, options = {}) {
+    const { lease, releaseLock: releaseInline = false } = options;
+    if (!lease || lease.roomId !== roomId) throw new Error('Room write requires its lock lease.');
+    const { revision, serialized, keys, argv } = buildCommitPayload(roomId, room, lease.token, options);
+    const result = await client.command('EVAL', COMMIT_ROOM_LUA, String(keys.length), ...keys, ...argv);
+    if (result !== 1 && result !== 2) {
+      stats.rejectedCommits++;
+      invalidateRoom(roomId);
+      throw new Error(result === -1 ? 'Upload expired or already used. Please retry.' : 'Room lock expired. Please retry.');
+    }
+    if (releaseInline) lease.released = true;
+    lease.typingCleared = result === 2;
+    if (room) {
+      room.revision = revision;
+      cacheRoomRaw(roomId, serialized, revision);
+    } else {
+      invalidateRoom(roomId);
+    }
+    return revision;
+  }
+
+  async function commitRoomCas(roomId, room, expectedRevision, options = {}) {
+    const { revision, serialized, keys, argv } = buildCommitPayload(roomId, room, expectedRevision, options);
+    const reply = await client.command('EVAL', COMMIT_ROOM_CAS_LUA, String(keys.length), ...keys, ...argv);
+    const code = Array.isArray(reply) ? reply[0] : reply;
+    if (code === -1) {
+      stats.rejectedCommits++;
+      throw new Error('Upload expired or already used. Please retry.');
+    }
+    if (code === 1 || code === 2) {
+      stats.casCommits++;
+      if (room) {
+        room.revision = revision;
+        cacheRoomRaw(roomId, serialized, revision);
+      } else {
+        invalidateRoom(roomId);
+      }
+      return { committed: true, revision, typingCleared: code === 2 };
+    }
+    stats.casConflicts++;
+    const freshRaw = Array.isArray(reply) && typeof reply[1] === 'string' ? reply[1] : null;
+    const freshRevision = Array.isArray(reply) && typeof reply[2] === 'string' ? reply[2] : null;
+    if (freshRaw && freshRevision) cacheRoomRaw(roomId, freshRaw, freshRevision);
+    else invalidateRoom(roomId);
+    return { committed: false };
+  }
+
+  /** Executes a room mutation optimistically in 1 RTT via revision CAS, falling back to a 2-RTT lock+load. */
+  function runRoomTransaction(roomId, fn, { optimistic = true, ttlSeconds = ROOM_TTL_SECONDS } = {}) {
+    return enqueueRoom(roomId, async () => {
+      if (optimistic) {
+        const cached = getCachedRoom(roomId);
+        if (cached && cached.revision) {
+          const tx = await fn(cached, { optimistic: true });
+          if (!tx?.dirty && !tx?.deleteRoom) {
+            tx?.onCommit?.(false);
+            return tx?.result;
+          }
+          const cas = await commitRoomCas(roomId, tx.deleteRoom ? null : (tx.room || cached), cached.revision, {
+            ttlSeconds,
+            deletedObjects: tx.deletedObjects,
+            committedObjects: tx.committedObjects,
+            clearTypingClientId: tx.clearTypingClientId
+          });
+          if (cas.committed) {
+            tx.onCommit?.(cas.typingCleared);
+            return tx.result;
+          }
+        }
+      }
+
+      const { token, initialRaw } = await acquireAndLoad(roomId);
+      const lease = { roomId, token, released: false, typingCleared: false, initialRaw };
+      try {
+        let room = null;
+        if (initialRaw) {
+          room = hydrateRoom(initialRaw);
+          if (room?.revision) cacheRoomRaw(roomId, initialRaw, room.revision);
+        }
+        const tx = await fn(room, { optimistic: false, lease });
+        if (tx?.deleteRoom) {
+          await commitRoom(roomId, null, { lease, deletedObjects: tx.deletedObjects, releaseLock: true, ttlSeconds });
+          tx.onCommit?.(false);
+        } else if (tx?.dirty) {
+          await commitRoom(roomId, tx.room || room, {
+            lease,
+            deletedObjects: tx.deletedObjects,
+            committedObjects: tx.committedObjects,
+            releaseLock: true,
+            clearTypingClientId: tx.clearTypingClientId,
+            ttlSeconds
+          });
+          tx.onCommit?.(lease.typingCleared);
+        } else {
+          tx?.onCommit?.(false);
+        }
+        return tx?.result;
+      } finally {
+        if (!lease.released) await releaseLock(key(`lock:${roomId}`), token);
+      }
+    });
+  }
+
   return {
+    stats,
+    hydrateRoom,
     isReady: () => client.isReady(),
     close: () => client.close(),
+    getCachedRoom,
+    invalidateRoom,
+    runRoomTransaction,
 
     async loadRoom(roomId) {
       const raw = await client.command('GET', key(`room:${roomId}`));
-      return raw ? hydrateRoom(raw) : null;
+      if (!raw) {
+        invalidateRoom(roomId);
+        return null;
+      }
+      const room = hydrateRoom(raw);
+      if (room?.revision) cacheRoomRaw(roomId, raw, room.revision);
+      return room;
     },
 
-    async saveRoom(room, ttlSeconds = ROOM_TTL_SECONDS) {
-      await client.command('SET', key(`room:${room.id}`), serializeRoom(room), 'EX', String(ttlSeconds));
-      const meta = {
-        id: room.id,
-        isPrivate: Boolean(room.adminToken),
-        msgCount: room.messages.length,
-        sharingPausedUntil: room.sharingPausedUntil || 0,
-        createdAt: room.createdAt || Date.now(),
-        lastActiveAt: room.lastActiveAt || Date.now()
-      };
-      await client.command('HSET', key('rooms'), room.id, JSON.stringify(meta));
+    async loadUpgradeBundle(roomId, abuseKey, authKey, includePresence = false) {
+      const cmds = [
+        ['GET', key(`room:${roomId}`)],
+        ['HGETALL', key(`typing:${roomId}`)],
+        ['GET', key(`abuse:${abuseKey}`)],
+        ['GET', key(`fail:room:${authKey}`)]
+      ];
+      if (includePresence) cmds.push(['HGETALL', key(`presence:${roomId}`)],);
+      const [roomRaw, typingFlat, abuseRaw, failRaw, presenceFlat] = await client.pipeline(cmds);
+      const room = roomRaw ? hydrateRoom(roomRaw) : null;
+      if (room?.revision) cacheRoomRaw(roomId, roomRaw, room.revision);
+      const typingParsed = parseTypingMap(flatToObject(typingFlat));
+      if (typingParsed.stale.length) {
+        void client.command('HDEL', key(`typing:${roomId}`), ...typingParsed.stale).catch(() => {});
+      }
+      let abuse = null;
+      if (abuseRaw) { try { abuse = JSON.parse(abuseRaw); } catch {} }
+      let failedAttempt = null;
+      if (failRaw) { try { failedAttempt = JSON.parse(failRaw); } catch {} }
+      let presence = [];
+      if (includePresence && presenceFlat) {
+        const parsed = parsePresenceMap(flatToObject(presenceFlat));
+        if (parsed.staleFields.length) {
+          void client.command('HDEL', key(`presence:${roomId}`), ...parsed.staleFields).catch(() => {});
+        }
+        presence = parsed.users;
+      }
+      return { room, drafts: typingParsed.drafts, abuse, failedAttempt, presence };
     },
 
-    async deleteRoom(roomId) {
-      await client.command('DEL', key(`room:${roomId}`), key(`typing:${roomId}`), key(`presence:${roomId}`));
-      await client.command('HDEL', key('rooms'), roomId);
+    async saveRoom(room, options = {}) {
+      return commitRoom(room.id, room, options);
+    },
+
+    async deleteRoom(roomId, options = {}) {
+      return commitRoom(roomId, null, options);
+    },
+
+    async getRoomRevision(roomId) {
+      return client.command('GET', key(`revision:${roomId}`));
     },
 
     async listRoomSummaries() {
@@ -182,38 +512,38 @@ function createClusterState(env = process.env, options = {}) {
         return;
       }
       const entry = JSON.stringify({ expiresAt: Date.now() + PRESENCE_TTL_MS, users });
-      await client.command('HSET', pKey, instanceId, entry);
-      await client.command('EXPIRE', pKey, '60');
+      await client.pipeline([
+        ['HSET', pKey, instanceId, entry],
+        ['EXPIRE', pKey, '60']
+      ]);
     },
 
     async getMergedPresence(roomId) {
       const pKey = key(`presence:${roomId}`);
-      const all = await client.hgetall(pKey);
-      const now = Date.now();
-      const merged = new Map();
-      const staleFields = [];
-      for (const [inst, raw] of Object.entries(all)) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (!parsed || parsed.expiresAt <= now) { staleFields.push(inst); continue; }
-          for (const u of parsed.users || []) {
-            if (u && u.id && !merged.has(u.id)) merged.set(u.id, u);
-          }
-        } catch { staleFields.push(inst); }
-      }
+      const { users, staleFields } = parsePresenceMap(await client.hgetall(pKey));
       if (staleFields.length) await client.command('HDEL', pKey, ...staleFields).catch(() => {});
-      return Array.from(merged.values());
+      return users;
     },
 
     async setTypingDraft(roomId, clientId, draft) {
       const tKey = key(`typing:${roomId}`);
       if (!draft) {
-        await client.command('HDEL', tKey, clientId);
-      } else {
-        await client.command('HSET', tKey, clientId, JSON.stringify(draft));
-        await client.command('EXPIRE', tKey, '15');
+        const [, allFlat] = await client.pipeline([
+          ['HDEL', tKey, clientId],
+          ['HGETALL', tKey]
+        ]);
+        const { drafts, stale } = parseTypingMap(flatToObject(allFlat));
+        if (stale.length) void client.command('HDEL', tKey, ...stale).catch(() => {});
+        return drafts;
       }
-      return this.getActiveTypingDrafts(roomId);
+      const [, , allFlat] = await client.pipeline([
+        ['HSET', tKey, clientId, JSON.stringify(draft)],
+        ['EXPIRE', tKey, '15'],
+        ['HGETALL', tKey]
+      ]);
+      const { drafts, stale } = parseTypingMap(flatToObject(allFlat));
+      if (stale.length) void client.command('HDEL', tKey, ...stale).catch(() => {});
+      return drafts;
     },
 
     async clearTypingDrafts(roomId) {
@@ -222,17 +552,7 @@ function createClusterState(env = process.env, options = {}) {
 
     async getActiveTypingDrafts(roomId) {
       const tKey = key(`typing:${roomId}`);
-      const all = await client.hgetall(tKey);
-      const now = Date.now();
-      const drafts = [];
-      const stale = [];
-      for (const [cid, raw] of Object.entries(all)) {
-        try {
-          const d = JSON.parse(raw);
-          if (!d || now - d.updatedAt > TYPING_STALE_MS) stale.push(cid);
-          else drafts.push(d);
-        } catch { stale.push(cid); }
-      }
+      const { drafts, stale } = parseTypingMap(await client.hgetall(tKey));
       if (stale.length) await client.command('HDEL', tKey, ...stale).catch(() => {});
       return drafts;
     },
@@ -268,9 +588,26 @@ function createClusterState(env = process.env, options = {}) {
     },
 
     // R2 shared ticket & object tombstone primitives
+    async prepareR2Ticket(record, ttlSec = 140, maxObjects = 1000) {
+      const entry = { key: record.key, uploadUntil: record.uploadUntil, expiresAt: record.expiresAt, deleted: Boolean(record.deleted) };
+      const ok = await client.command('EVAL', PREPARE_R2_TICKET_LUA, '2',
+        key('r2objects'), key(`r2ticket:${record.token}`),
+        String(maxObjects), JSON.stringify(record), String(ttlSec), record.key, JSON.stringify(entry));
+      return ok === 1;
+    },
+    async claimR2Verify(token, owner, room, lockTtlMs = 15000, nowMs = Date.now()) {
+      const reply = await client.command('EVAL', CLAIM_R2_VERIFY_LUA, '2',
+        key(`r2ticket:${token}`), key(`r2verify:${token}`), owner, room, String(lockTtlMs), String(nowMs));
+      if (!Array.isArray(reply) || reply[0] === -1) return { status: 'expired' };
+      if (reply[0] === 0) return { status: 'busy' };
+      try { return { status: 'ok', record: JSON.parse(reply[1]) }; }
+      catch { return { status: 'expired' }; }
+    },
     async putR2Ticket(token, record, ttlSec = 140) {
-      await client.command('SET', key(`r2ticket:${token}`), JSON.stringify(record), 'EX', String(ttlSec));
-      await this.trackR2Object(record);
+      await Promise.all([
+        client.command('SET', key(`r2ticket:${token}`), JSON.stringify(record), 'EX', String(ttlSec)),
+        this.trackR2Object(record)
+      ]);
     },
     async getR2Ticket(token) {
       const raw = await client.command('GET', key(`r2ticket:${token}`));
@@ -307,6 +644,9 @@ function createClusterState(env = process.env, options = {}) {
       }
       return out;
     },
+    async countR2Objects() {
+      return Number(await client.command('HLEN', key('r2objects'))) || 0;
+    },
     async deleteR2ObjectRecord(objectKey) {
       await client.command('HDEL', key('r2objects'), objectKey);
     },
@@ -323,7 +663,8 @@ function createClusterState(env = process.env, options = {}) {
     },
 
     async publish(event) {
-      await client.command('PUBLISH', key('events'), JSON.stringify(event));
+      try { await client.command('PUBLISH', key('events'), JSON.stringify(event)); }
+      catch (error) { stats.publishErrors++; throw error; }
     },
 
     subscribe(handler) {

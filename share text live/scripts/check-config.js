@@ -10,6 +10,7 @@ function checkConfig(env, { nodeMajor = Number(process.versions.node.split('.')[
   if (nodeMajor < 22) errors.push('Use Node.js 22 or newer.');
   if (!['memory', 'r2'].includes(mode)) errors.push('ATTACHMENT_STORAGE must be memory or r2.');
   if (rawClusterUrl) {
+    warnings.push('Verify shared Redis/Valkey ACL access to EVAL and TIME; build 77 requires atomic room commits and a non-sharded endpoint.');
     if (/^['"]|['"]$/.test(rawClusterUrl) || /\s/.test(rawClusterUrl)) {
       errors.push('Cluster database URL contains surrounding quotes or whitespace; paste only the raw connection URL.');
     } else if (!/^(rediss?|valkeys?):\/\/[^\s]+$/i.test(rawClusterUrl)) {

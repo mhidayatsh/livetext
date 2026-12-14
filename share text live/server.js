@@ -25,7 +25,7 @@ if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Con
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "76";
+const BUILD_ID = "78";
 const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
@@ -160,6 +160,7 @@ function getAbuseState(key) {
   return state;
 }
 
+const ABUSE_CACHE_MS = 4000;
 async function loadClientAbuse(client) {
   if (!clusterStore || !client?.roomId || !client?.id) return client?.abuse;
   const key = `${client.roomId}:${client.id}`;
@@ -167,7 +168,16 @@ async function loadClientAbuse(client) {
   const state = stored ? { ...createDefaultAbuseState(), ...stored } : createDefaultAbuseState();
   abuseStates.set(key, state);
   client.abuse = state;
+  client.abuseLoadedAt = Date.now();
   return state;
+}
+
+function ensureClientAbuseFresh(client, maxAgeMs = ABUSE_CACHE_MS) {
+  if (!clusterStore || !client?.roomId || !client?.id) return Promise.resolve(client?.abuse);
+  if (client.abuse && client.abuseLoadedAt && (Date.now() - client.abuseLoadedAt) < maxAgeMs) {
+    return Promise.resolve(client.abuse);
+  }
+  return loadClientAbuse(client).catch(() => client.abuse);
 }
 
 async function saveClientAbuse(client) {
@@ -310,7 +320,100 @@ function encodeDataFrame(message, opcode) {
   return Buffer.concat([header, message]);
 }
 
-function writeJsonFrame(socket, frame, type) {
+// Track only delivered message versions, never another copy of attachment bodies.
+const socketClients = new WeakMap();
+const roomDeliveryEpochs = new Map();
+const reconciledRoomRevisions = new Map();
+const reconciliationStats = { runs: 0, recoveredMessages: 0, errors: 0 };
+function rememberDelivery(socket, payload) {
+  const client = socketClients.get(socket);
+  if (!client || !payload) return;
+  const { type, message } = payload;
+  let changed = true;
+  if (['newMessage', 'updateMessage', 'history', 'messageAck'].includes(type) && message) {
+    client.deliveredMessages.set(message.id, { updatedAt: message.updatedAt, seenCount: message.seenCount });
+  } else if (type === 'deleteMessage') {
+    client.deliveredMessages.delete(payload.messageId);
+    if (Array.isArray(payload.pinnedMessageIds)) client.deliveredPinnedKey = JSON.stringify(payload.pinnedMessageIds);
+  } else if (type === 'clearMessages') {
+    client.deliveredMessages.clear();
+    client.deliveredPinnedKey = '[]';
+  } else if (type === 'messagesSeen') {
+    for (const update of payload.updates || []) {
+      const known = client.deliveredMessages.get(update.id);
+      if (known) known.seenCount = update.seenCount;
+    }
+  } else if (['pinMessage', 'syncComplete', 'hello'].includes(type)) {
+    if (Array.isArray(payload.pinnedMessageIds)) client.deliveredPinnedKey = JSON.stringify(payload.pinnedMessageIds);
+  } else changed = false;
+  if (changed && type !== 'hello') {
+    roomDeliveryEpochs.set(client.roomId, (roomDeliveryEpochs.get(client.roomId) || 0) + 1);
+    reconciledRoomRevisions.delete(client.roomId);
+  }
+}
+
+let reconciliationBusy = false;
+async function reconcileClusterRooms() {
+  if (!clusterStore || reconciliationBusy || shuttingDown) return;
+  reconciliationBusy = true;
+  try {
+    for (const roomId of roomConnections.keys()) {
+      if (shuttingDown) break;
+      try {
+        const revision = await clusterStore.getRoomRevision(roomId);
+        if (revision && reconciledRoomRevisions.get(roomId) === revision) continue;
+        const epoch = roomDeliveryEpochs.get(roomId) || 0;
+        const room = await clusterStore.loadRoom(roomId);
+        // A live event arrived while the snapshot was in flight. Retry next tick.
+        if (epoch !== (roomDeliveryEpochs.get(roomId) || 0)) continue;
+        if (!room) {
+          applyRoomEventLocally({ type: 'closeRoom', roomId });
+          continue;
+        }
+        const now = Date.now();
+        const active = room.messages.filter(message => !message.expiresAt || message.expiresAt > now);
+        const ids = new Set(active.map(message => message.id));
+        const pinnedMessageIds = (Array.isArray(room.pinnedMessageIds) ? room.pinnedMessageIds : []).filter(id => ids.has(id));
+        const pinnedMessageId = pinnedMessageIds[0] || null;
+        const pinnedKey = JSON.stringify(pinnedMessageIds);
+        for (const client of clientsInRoom(roomId)) {
+          if (client.isAuthenticated === false || client.socket.destroyed) continue;
+          // A room deleted and recreated with the same name needs fresh authorization.
+          if (client.roomCreatedAt !== room.createdAt || client.roomAuthHash !== room.authHash) {
+            client.socket.destroy();
+            continue;
+          }
+          const missing = active.filter(message => client.deliveredMessages.get(message.id)?.updatedAt !== message.updatedAt);
+          if (client.protocolVersion < 3 && missing.some(message => message.object)) {
+            // Legacy R2 reads are asynchronous. Reconnect instead of interleaving
+            // an old downloaded snapshot with live room events.
+            client.socket.destroy();
+            continue;
+          }
+          const deletedIds = [...client.deliveredMessages.keys()].filter(id => !ids.has(id));
+          const updates = active.map(message => ({ id: message.id, seenCount: message.seenBy.size }))
+            .filter(update => client.deliveredMessages.get(update.id)?.seenCount !== update.seenCount);
+          const pinsChanged = client.deliveredPinnedKey !== pinnedKey;
+          if (!missing.length && !deletedIds.length && !updates.length && !pinsChanged) continue;
+          // Synchronous writes keep this snapshot contiguous with live events.
+          for (const message of missing) {
+            sendJson(client.socket, { type: 'history', message: messageForRecipient(message, client) });
+            reconciliationStats.recoveredMessages++;
+          }
+          for (const id of deletedIds) {
+            sendJson(client.socket, { type: 'deleteMessage', messageId: id, pinnedMessageIds, pinnedMessageId });
+          }
+          if (updates.length) sendJson(client.socket, { type: 'messagesSeen', roomId, updates });
+          sendJson(client.socket, { type: 'syncComplete', ids: [...ids], pinnedMessageIds, serverTime: Date.now() });
+        }
+        reconciliationStats.runs++;
+        reconciledRoomRevisions.set(roomId, room.revision);
+      } catch { reconciliationStats.errors++; }
+    }
+  } finally { reconciliationBusy = false; }
+}
+
+function writeJsonFrame(socket, frame, type, payload = null) {
   if (!socket || socket.destroyed || !socket.writable) return false;
   if (socket.writableLength + frame.length > MAX_OUTGOING_BYTES) {
     traffic.slowClients++;
@@ -319,6 +422,7 @@ function writeJsonFrame(socket, frame, type) {
   }
   try {
     socket.write(frame);
+    if (payload) rememberDelivery(socket, payload);
     traffic.outboundBytes += frame.length;
     traffic.byType[type] = (traffic.byType[type] || 0) + frame.length;
     return true;
@@ -326,7 +430,7 @@ function writeJsonFrame(socket, frame, type) {
 }
 
 function sendJson(socket, payload) {
-  return writeJsonFrame(socket, encodeJsonFrame(payload), payload.type);
+  return writeJsonFrame(socket, encodeJsonFrame(payload), payload.type, payload);
 }
 
 function normalizeRoomId(value) {
@@ -337,6 +441,7 @@ function normalizeRoomId(value) {
 const presenceQueues = new Map();
 const lastPresencePayloads = new Map();
 const nextExpiryAtByRoom = new Map();
+const roomPausedUntil = new Map();
 const activeTypingRooms = new Set();
 
 function noteMessageExpiry(roomId, expiresAt) {
@@ -407,7 +512,10 @@ async function loadRoomReadOnly(roomId) {
   const id = normalizeRoomId(roomId);
   if (!clusterStore) return rooms.get(id) || null;
   const room = await clusterStore.loadRoom(id);
-  if (room) updateRoomNextExpiry(room);
+  if (room) {
+    updateRoomNextExpiry(room);
+    roomPausedUntil.set(id, room.sharingPausedUntil || 0);
+  }
   return room;
 }
 
@@ -472,7 +580,7 @@ async function cleanupEmptyRoomOnLeave(roomId) {
       room.lastActiveAt = Date.now();
       ctx.dirty = true;
     }
-  }).catch(() => {});
+  }, { optimistic: false }).catch(() => {});
 }
 
 function cleanupClient(connectionId, client, room) {
@@ -481,7 +589,12 @@ function cleanupClient(connectionId, client, room) {
   const connections = roomConnections.get(client.roomId);
   if (connections) {
     connections.delete(client);
-    if (!connections.size) roomConnections.delete(client.roomId);
+    if (!connections.size) {
+      roomConnections.delete(client.roomId);
+      roomDeliveryEpochs.delete(client.roomId);
+      reconciledRoomRevisions.delete(client.roomId);
+      roomPausedUntil.delete(client.roomId);
+    }
   }
 
   const stillConnectedInRoom = clientsInRoom(client.roomId).some((c) => c.id === client.id);
@@ -522,7 +635,7 @@ function cleanupClient(connectionId, client, room) {
 
 function broadcastToRoom(roomId, payload) {
   const frame = encodeJsonFrame(payload);
-  for (const { socket } of clientsInRoom(roomId)) writeJsonFrame(socket, frame, payload.type);
+  for (const { socket } of clientsInRoom(roomId)) writeJsonFrame(socket, frame, payload.type, payload);
 }
 
 function broadcastToAll(payload) {
@@ -626,6 +739,7 @@ function applyRoomEventLocally(event) {
   }
   if (type === 'closeRoom') {
     nextExpiryAtByRoom.delete(roomId);
+    roomPausedUntil.delete(roomId);
     activeTypingRooms.delete(roomId);
     broadcastToRoom(roomId, { type: 'clearMessages' });
     broadcastToRoom(roomId, { type: 'error', message: 'This room has been closed by the administrator.' });
@@ -644,7 +758,7 @@ function applyRoomEventLocally(event) {
       } else {
         const mode = recipient.protocolVersion >= 3 ? 3 : 1;
         if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'newMessage', message: messageForRecipient(msg, recipient), clientMsgId: event.clientMsgId || null }));
-        writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage');
+        writeJsonFrame(recipient.socket, frames.get(mode), 'newMessage', { type: 'newMessage', message: formatMessageForClient(msg) });
       }
     }
     return;
@@ -660,7 +774,7 @@ function applyRoomEventLocally(event) {
       }
       const mode = client.protocolVersion >= 3 ? 3 : 1;
       if (!frames.has(mode)) frames.set(mode, encodeJsonFrame({ type: 'updateMessage', message: messageForRecipient(msg, client) }));
-      writeJsonFrame(client.socket, frames.get(mode), 'updateMessage');
+      writeJsonFrame(client.socket, frames.get(mode), 'updateMessage', { type: 'updateMessage', message: formatMessageForClient(msg) });
     }
     return;
   }
@@ -697,6 +811,7 @@ function applyRoomEventLocally(event) {
     return;
   }
   if (type === 'roomBroadcast') {
+    if (typeof event.sharingPausedUntil === 'number') roomPausedUntil.set(roomId, event.sharingPausedUntil);
     broadcastToRoom(roomId, { type: 'broadcast', message: event.message, timestamp: event.timestamp });
     return;
   }
@@ -708,71 +823,112 @@ function applyRoomEventLocally(event) {
 async function emitClusterEvents(events) {
   for (const event of events) {
     applyRoomEventLocally(event);
-    if (clusterStore && !event.localOnly) {
-      const { senderConnectionId, localOnly, ...pubEvent } = event;
-      await clusterStore.publish({ ...pubEvent, originInstanceId: INSTANCE_ID }).catch(() => {});
-    }
   }
+  if (!clusterStore) return;
+  const pubPromises = [];
+  for (const event of events) {
+    if (event.localOnly) continue;
+    const { senderConnectionId, localOnly, ...pubEvent } = event;
+    pubPromises.push(clusterStore.publish({ ...pubEvent, originInstanceId: INSTANCE_ID }).catch(() => {}));
+  }
+  if (pubPromises.length) await Promise.all(pubPromises);
 }
 
 function handleClusterEvent(event) {
   if (!event || event.originInstanceId === INSTANCE_ID) return;
+  if (event.roomId && ['newMessage', 'updateMessage', 'deleteMessage', 'pinMessage', 'clearMessages', 'messagesSeen', 'closeRoom', 'roomBroadcast'].includes(event.type)) {
+    clusterStore?.invalidateRoom?.(event.roomId);
+  }
   applyRoomEventLocally(event);
 }
 
-/** Runs a read-modify-save room mutation under a local/cluster lock and emits events after commit. */
+/** Runs a read-modify-save room mutation optimistically (1 RTT) or locked (2 RTTs) and emits events after commit. */
 async function withRoomState(roomId, fn, options = {}) {
   const id = normalizeRoomId(roomId);
-  const { createIfMissing = false, adminToken = null, authHash = null } = options;
+  const { createIfMissing = false, adminToken = null, authHash = null, optimistic = !createIfMissing } = options;
   const safeAdminToken = id === "public" ? null : (adminToken ? String(adminToken).slice(0, 128) : null);
   const safeAuthHash = id === "public" ? null : (authHash ? String(authHash).slice(0, 128) : null);
 
-  const runOnRoom = async () => {
-    const ctx = { dirty: false, deleteRoom: false, events: [], deletedObjects: [] };
-    let room;
-    if (!clusterStore) {
-      room = createIfMissing ? getRoom(id, safeAdminToken, safeAuthHash) : rooms.get(id);
-      if (!room) return { room: null, result: undefined, events: [] };
+  const runAttempt = async initialRoom => {
+    const ctx = {
+      dirty: false, deleteRoom: false, events: [],
+      deletedObjects: [], committedObjects: [], clearTypingClientId: '',
+      afterCommit: []
+    };
+    let room = initialRoom;
+    if (!room) {
+      if (!createIfMissing) return { room: null, result: undefined, dirty: false, deleteRoom: false, events: [], deletedObjects: [], committedObjects: [], clearTypingClientId: '', applySideEffects: () => {} };
+      room = createRoomRecord(id, safeAdminToken, safeAuthHash);
+      ctx.dirty = true;
     } else {
-      room = await clusterStore.loadRoom(id);
-      if (!room) {
-        if (!createIfMissing) return { room: null, result: undefined, events: [] };
-        room = createRoomRecord(id, safeAdminToken, safeAuthHash);
-        ctx.dirty = true;
-      } else if (createIfMissing && id !== "public" && ((!room.adminToken && safeAdminToken) || (!room.authHash && safeAuthHash)) && room.messages.length === 0) {
+      if (clusterStore && createIfMissing && id !== "public" && ((!room.adminToken && safeAdminToken) || (!room.authHash && safeAuthHash)) && room.messages.length === 0) {
         const mergedUsers = await clusterStore.getMergedPresence(id).catch(() => []);
         if (applySafeRoomCredentialUpgrade(room, safeAdminToken, safeAuthHash, mergedUsers.length)) {
           ctx.dirty = true;
         }
       }
+      if (clusterStore) roomPausedUntil.set(id, room.sharingPausedUntil || 0);
     }
 
     const result = await fn(room, ctx);
-
-    if (clusterStore) {
-      for (const obj of ctx.deletedObjects) {
-        if (obj) await r2Store?.markDeleted(obj);
-      }
+    const applySideEffects = () => {
       if (ctx.deleteRoom) {
-        await clusterStore.deleteRoom(id);
+        if (!clusterStore) rooms.delete(id);
         nextExpiryAtByRoom.delete(id);
+        roomPausedUntil.delete(id);
       } else if (ctx.dirty) {
-        await clusterStore.saveRoom(room);
+        if (clusterStore && r2Store) {
+          for (const object of ctx.committedObjects) r2Store.stats.uploadedBytes += object.bytes;
+        }
         updateRoomNextExpiry(room);
+        roomPausedUntil.set(id, room.sharingPausedUntil || 0);
       }
-    } else if (ctx.deleteRoom) {
-      rooms.delete(id);
-      nextExpiryAtByRoom.delete(id);
-    }
+      for (const cb of ctx.afterCommit) { try { cb(); } catch {} }
+    };
 
-    return { room, result, events: ctx.events };
+    return {
+      room, result, dirty: ctx.dirty, deleteRoom: ctx.deleteRoom,
+      deletedObjects: ctx.deletedObjects, committedObjects: ctx.committedObjects,
+      clearTypingClientId: ctx.clearTypingClientId, events: ctx.events, applySideEffects
+    };
   };
 
-  const outcome = clusterStore ? await clusterStore.withRoomLock(id, runOnRoom) : await runOnRoom();
-  if (outcome.events && outcome.events.length > 0) {
-    await emitClusterEvents(outcome.events);
+  if (!clusterStore) {
+    const initial = createIfMissing ? getRoom(id, safeAdminToken, safeAuthHash) : rooms.get(id);
+    const tx = await runAttempt(initial);
+    tx.applySideEffects();
+    if (tx.events.length > 0) await emitClusterEvents(tx.events);
+    return tx.result;
   }
-  return outcome.result;
+
+  let committedOutcome = null;
+  const result = await clusterStore.runRoomTransaction(id, async room => {
+    const tx = await runAttempt(room);
+    return {
+      room: tx.room,
+      dirty: tx.dirty,
+      deleteRoom: tx.deleteRoom,
+      deletedObjects: tx.deletedObjects,
+      committedObjects: tx.committedObjects,
+      clearTypingClientId: tx.clearTypingClientId,
+      result: tx.result,
+      onCommit: typingCleared => {
+        tx.applySideEffects();
+        committedOutcome = { events: tx.events, typingCleared };
+      }
+    };
+  }, { optimistic });
+
+  if (committedOutcome) {
+    if (committedOutcome.typingCleared) {
+      const drafts = await clusterStore.getActiveTypingDrafts(id).catch(() => []);
+      committedOutcome.events.push({ type: 'typing', roomId: id, drafts });
+    }
+    if (committedOutcome.events.length > 0) {
+      await emitClusterEvents(committedOutcome.events);
+    }
+  }
+  return result;
 }
 
 function formatMessageForClient(message) {
@@ -838,48 +994,59 @@ function sendStoredMessage(client, type, message, extra = {}, roomId = client.ro
 // owned by one signed identity + room, and only this function can attach a record.
 async function handleRemoteUpload(client, action) {
   const reply = body => sendJson(client.socket, { type: 'uploadTicket', requestId: action.requestId, ...body });
-  await loadClientAbuse(client).catch(() => {});
-  const room = await loadRoomReadOnly(client.roomId).catch(() => null);
+  const isPrepare = action.type === 'prepareUpload';
+  await ensureClientAbuseFresh(client);
   const valid = () => !client.socket.destroyed &&
     clients.get(client.connectionId) === client &&
-    Boolean(room && client.roomId === room.id) &&
     client.isAuthenticated !== false &&
-    (clusterStore ? true : rooms.get(client.roomId) === room);
-  if (!r2Store || !room || !valid() || client.protocolVersion < 3) { reply({ error: 'File storage unavailable. Reconnect to retry.' }); return; }
+    (clusterStore ? true : Boolean(rooms.get(client.roomId)));
+  if (!r2Store || !valid() || client.protocolVersion < 3) { reply({ error: 'File storage unavailable. Reconnect to retry.' }); return; }
   if (client.mutedUntil > Date.now()) { reply({ error: 'You are muted. Wait before sending files.' }); return; }
+  let verifiedRecord = null;
   try {
-    if (action.type === 'prepareUpload') {
+    if (isPrepare) {
       if (typeof action.requestId !== 'string' || action.requestId.length > 64) return;
       const allowed = allowAction(client, 'uploadTickets', 15, 30000);
-      await saveClientAbuse(client);
-      if (!allowed || !consumeIngress(`uploads:${client.id}`, Number.isSafeInteger(action.bytes) && action.bytes > 0 ? action.bytes : 0, 64 * 1024 * 1024)) throw new Error('Upload limit reached. Please wait a moment.');
+      if (!allowed || !consumeIngress(`uploads:${client.id}`, Number.isSafeInteger(action.bytes) && action.bytes > 0 ? action.bytes : 0, 64 * 1024 * 1024)) {
+        await saveClientAbuse(client);
+        throw new Error('Upload limit reached. Please wait a moment.');
+      }
+      void saveClientAbuse(client);
       const ticket = await r2Store.prepare(client.id, client.roomId, action.bytes);
       if (valid()) reply(ticket);
       return;
     }
     const commitAllowed = allowAction(client, 'uploadCommits', 20, 30000);
-    await saveClientAbuse(client);
-    if (!commitAllowed) throw new Error('Upload limit reached. Please wait a moment.');
+    if (!commitAllowed) {
+      await saveClientAbuse(client);
+      throw new Error('Upload limit reached. Please wait a moment.');
+    }
+    void saveClientAbuse(client);
     const id = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
     if (!id) throw new Error('Upload message ID required.');
-    if (room.processedCreates.has(`${client.id}:${id}`)) {
+    const cachedRoom = clusterStore?.getCachedRoom ? clusterStore.getCachedRoom(client.roomId) : rooms.get(client.roomId);
+    if (cachedRoom?.processedCreates.has(`${client.id}:${id}`)) {
       await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', text: 'remote', isFile: true }));
       return;
     }
-    const record = await r2Store.verify(action.uploadToken, client.id, client.roomId);
+    verifiedRecord = await r2Store.verify(action.uploadToken, client.id, client.roomId, { keepVerifyLock: true });
     if (!valid()) return;
-    await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', isFile: true, text: 'remote', [REMOTE_ATTACHMENT]: record }));
+    await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', isFile: true, text: 'remote', [REMOTE_ATTACHMENT]: verifiedRecord }));
   } catch (error) {
     const id = typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null;
-    if (action.type !== 'prepareUpload' && id) {
+    if (!isPrepare && id) {
       const freshRoom = await loadRoomReadOnly(client.roomId).catch(() => null);
       if (freshRoom?.processedCreates.has(`${client.id}:${id}`)) {
         await enqueueClientAction(client, () => handleClientAction(client, { ...action, type: 'create', text: 'remote', isFile: true }));
         return;
       }
     }
-    if (action.type === 'prepareUpload') reply({ error: error.message });
+    if (isPrepare) reply({ error: error.message });
     else sendJson(client.socket, { type: 'error', clientMsgId: action.clientMsgId, message: error.message });
+  } finally {
+    if (verifiedRecord && !verifiedRecord._consumed) {
+      void r2Store.releaseVerify?.(action.uploadToken);
+    }
   }
 }
 
@@ -900,28 +1067,51 @@ function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
 }
 
 async function syncRoom(client, known = []) {
+  let room;
   if (!clusterStore) {
-    const localRoom = rooms.get(client.roomId);
-    if (!localRoom) return;
-    removeExpiredMessages(localRoom);
+    room = rooms.get(client.roomId);
+    if (!room) return;
+    removeExpiredMessages(room);
   } else {
-    const nextExpiry = nextExpiryAtByRoom.get(client.roomId);
-    if (!nextExpiry || nextExpiry <= Date.now()) {
-      await withRoomState(client.roomId, (room, ctx) => {
-        removeExpiredMessages(room, ctx);
-      });
+    room = await loadRoomReadOnly(client.roomId);
+    if (!room) return;
+    const nowCheck = Date.now();
+    if (room.messages.some(m => m.expiresAt && m.expiresAt <= nowCheck)) {
+      room = await withRoomState(client.roomId, (lockedRoom, ctx) => {
+        if (!lockedRoom) return null;
+        removeExpiredMessages(lockedRoom, ctx);
+        return lockedRoom;
+      }) || room;
     }
   }
-  const room = await loadRoomReadOnly(client.roomId);
-  if (!room) return;
   const now = Date.now();
-  const versions = new Map(known.slice(0, 5000).filter(m => m && typeof m.id === 'string').map(m => [m.id, m.updatedAt]));
+  const knownMap = new Map(
+    known.slice(0, 5000)
+      .filter(m => m && typeof m.id === 'string')
+      .map(m => [m.id, { updatedAt: m.updatedAt, seenCount: typeof m.seenCount === 'number' ? m.seenCount : null }])
+  );
   const active = room.messages.filter(m => !m.expiresAt || m.expiresAt > now);
+  const activeIds = new Set(active.map(m => m.id));
+  const seenUpdates = [];
   for (const message of active) {
-    if (versions.get(message.id) === message.updatedAt) { traffic.resumedMessages++; continue; }
+    const entry = knownMap.get(message.id);
+    if (entry && entry.updatedAt === message.updatedAt) {
+      traffic.resumedMessages++;
+      const seenCount = message.seenBy instanceof Set ? message.seenBy.size : (typeof message.seenCount === 'number' ? message.seenCount : 1);
+      if (entry.seenCount !== seenCount) seenUpdates.push({ id: message.id, seenCount });
+      client.deliveredMessages.set(message.id, { updatedAt: message.updatedAt, seenCount });
+      continue;
+    }
     await sendStoredMessage(client, 'history', message, {}, room.id);
   }
-  sendJson(client.socket, { type: 'syncComplete', ids: active.map(m => m.id), pinnedMessageIds: room.pinnedMessageIds, serverTime: Date.now() });
+  for (const knownId of knownMap.keys()) {
+    if (!activeIds.has(knownId)) client.deliveredMessages.delete(knownId);
+  }
+  if (seenUpdates.length > 0) {
+    sendJson(client.socket, { type: 'messagesSeen', roomId: room.id, updates: seenUpdates });
+  }
+  const pinnedMessageIds = (Array.isArray(room.pinnedMessageIds) ? room.pinnedMessageIds : []).filter(id => activeIds.has(id));
+  sendJson(client.socket, { type: 'syncComplete', ids: [...activeIds], pinnedMessageIds, serverTime: Date.now() });
 }
 
 function broadcastUpdateMessage(room, message) {
@@ -1224,7 +1414,10 @@ function evictRoomMemoryIfNeeded(room, incomingBytes = 0, isIncomingMedia = fals
 }
 
 function handleClientAction(client, action) {
-  return processClientAction(client, action);
+  return processClientAction(client, action).catch(() => {
+    sendJson(client.socket, { type: 'error', message: 'Could not confirm this update. Please retry.',
+      ...(typeof action?.clientMsgId === 'string' ? { clientMsgId: action.clientMsgId.slice(0, 64) } : {}) });
+  });
 }
 
 async function processClientAction(client, action) {
@@ -1247,13 +1440,18 @@ async function processClientAction(client, action) {
     return;
   }
 
-  await loadClientAbuse(client).catch(() => {});
+  // Security Gate: Unauthenticated clients in private rooms CANNOT perform any action
+  if (client.roomId !== "public" && client.isAuthenticated === false) {
+    sendJson(client.socket, { type: "error", message: "Access denied. Valid room authentication required." });
+    return;
+  }
 
   // Refreshes share the anonymous identity's sync budget. Never silently drop
   // history requests: a new page has no retained messages to fall back to.
   if (action.type === 'sync') {
+    await ensureClientAbuseFresh(client);
     const allowed = allowAction(client, 'syncs', 6, 10000);
-    await saveClientAbuse(client);
+    void saveClientAbuse(client);
     if (allowed) {
       await syncRoom(client, Array.isArray(action.known) ? action.known : []);
     } else {
@@ -1266,29 +1464,31 @@ async function processClientAction(client, action) {
   if (!allowAction(client, 'allActions', 180, 10000)) return;
   if (action.type === 'update') {
     const allowed = allowAction(client, 'updates', 12, 10000);
-    await saveClientAbuse(client);
+    void saveClientAbuse(client);
     if (!allowed) {
       sendJson(client.socket, { type: 'error', message: 'Too many edits. Please wait a moment.' });
       return;
     }
   }
 
-  // Security Gate: Unauthenticated clients in private rooms CANNOT perform any action
-  const currentRoom = await loadRoomReadOnly(client.roomId);
-  if (!currentRoom) return;
-  if (currentRoom.id !== "public" && client.isAuthenticated === false) {
-    sendJson(client.socket, { type: "error", message: "Access denied. Valid room authentication required." });
-    return;
-  }
-
   if (action.type === 'fetchAttachment') {
     if (typeof action.id !== 'string' || action.id.length > 36 || !Number.isFinite(action.updatedAt)) return;
-    const now = Date.now();
-    const message = currentRoom.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000));
+    const findAttachment = roomObj => {
+      if (!roomObj) return null;
+      const now = Date.now();
+      return roomObj.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000)) || null;
+    };
+    let currentRoom = clusterStore?.getCachedRoom ? clusterStore.getCachedRoom(client.roomId) : null;
+    let message = findAttachment(currentRoom);
+    if (!message) {
+      currentRoom = await loadRoomReadOnly(client.roomId);
+      if (!currentRoom) return;
+      message = findAttachment(currentRoom);
+    }
     const reject = (message, retryAfterMs) => sendJson(client.socket, { type: 'attachmentError', id: action.id, updatedAt: action.updatedAt, message, ...(retryAfterMs ? { retryAfterMs } : {}) });
     if (!message) { reject('This attachment expired, changed or was removed.'); return; }
     const allowed = allowAction(client, 'attachmentReads', 20, 60000);
-    await saveClientAbuse(client);
+    void saveClientAbuse(client);
     if (!allowed || !consumeIngress(`download:${client.id}`, message.object?.bytes || Buffer.byteLength(message.text), 64 * 1024 * 1024)) {
       reject('Receiving will resume after the download cooldown.', 61000); return;
     }
@@ -1324,6 +1524,11 @@ async function processClientAction(client, action) {
   }
 
   if (action.type === 'report') {
+    const [, currentRoom] = await Promise.all([
+      loadClientAbuse(client).catch(() => {}),
+      loadRoomReadOnly(client.roomId)
+    ]);
+    if (!currentRoom) return;
     const now = Date.now();
     const target = currentRoom.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id);
     const reasons = ['spam', 'harassment', 'unsafe', 'other'];
@@ -1347,13 +1552,9 @@ async function processClientAction(client, action) {
   }
 
   const now = Date.now();
-  if (currentRoom.sharingPausedUntil > now && ['create', 'update', 'typing'].includes(action.type)) {
-    if (action.type !== 'typing') sendJson(client.socket, {
-      type: 'error',
-      clientMsgId: typeof action.clientMsgId === 'string' ? action.clientMsgId.slice(0, 64) : null,
-      message: `Sharing is temporarily paused by the administrator. Please retry in ${Math.ceil((currentRoom.sharingPausedUntil - now) / 1000)} seconds. Existing messages remain available.`
-    });
-    return;
+  if (action.type === 'typing') {
+    const pausedUntil = clusterStore ? (roomPausedUntil.get(client.roomId) || 0) : (rooms.get(client.roomId)?.sharingPausedUntil || 0);
+    if (pausedUntil > now) return;
   }
   if (action.type === "typing") {
     client.typingTimestamps = (client.typingTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
@@ -1393,6 +1594,8 @@ async function processClientAction(client, action) {
         await emitClusterEvents([{ type: 'typing', roomId: client.roomId, drafts }]);
       }
     } else {
+      const currentRoom = rooms.get(client.roomId);
+      if (!currentRoom) return;
       const draft = currentRoom.typingDrafts.get(client.id);
       if (draft) draft.authorName = client.name;
       broadcastPresence(currentRoom.id);
@@ -1409,6 +1612,8 @@ async function processClientAction(client, action) {
       await emitClusterEvents([{ type: 'typing', roomId: client.roomId, drafts }]);
       return;
     }
+    const currentRoom = rooms.get(client.roomId);
+    if (!currentRoom) return;
     if (!text) {
       currentRoom.typingDrafts.delete(client.id);
     } else {
@@ -1429,9 +1634,13 @@ async function processClientAction(client, action) {
   if (action.type === "create") {
     let directReply = null;
     let needsAbuseSave = false;
+    const abuseReady = action[REMOTE_ATTACHMENT]
+      ? Promise.resolve()
+      : ensureClientAbuseFresh(client);
 
     await withRoomState(client.roomId, async (room, ctx) => {
       if (!room) return;
+      await abuseReady;
       removeExpiredMessages(room, ctx);
 
       // Idempotency is scoped to the authenticated room and sender, never to a socket.
@@ -1448,6 +1657,16 @@ async function processClientAction(client, action) {
       }
 
       const actionNow = Date.now();
+      if (!action[REMOTE_ATTACHMENT] && client.mutedUntil > actionNow) {
+        const remainingSec = Math.ceil((client.mutedUntil - actionNow) / 1000);
+        directReply = () => sendJson(client.socket, {
+          type: 'muted',
+          message: `You are muted. ${remainingSec} seconds remaining.`,
+          mutedUntil: client.mutedUntil,
+          clientMsgId: reqClientMsgId
+        });
+        return;
+      }
       if (room.sharingPausedUntil > actionNow) {
         directReply = () => sendJson(client.socket, {
           type: 'error',
@@ -1463,8 +1682,9 @@ async function processClientAction(client, action) {
         const isFileMessage = action.isFile === true || safeText.length > 50000;
 
         if (isFileMessage) {
-          client.spamFileTimestamps = client.spamFileTimestamps.filter(t => actionNow - t < SPAM_FILE_WINDOW_MS);
-          if (client.spamFileTimestamps.length >= SPAM_FILE_MAX) {
+          const recentFiles = client.spamFileTimestamps.filter(t => actionNow - t < SPAM_FILE_WINDOW_MS);
+          if (recentFiles.length >= SPAM_FILE_MAX) {
+            ctx.afterCommit.push(() => { client.spamFileTimestamps = recentFiles; });
             needsAbuseSave = true;
             directReply = () => sendJson(client.socket, {
               type: 'error',
@@ -1473,20 +1693,23 @@ async function processClientAction(client, action) {
             });
             return;
           }
-          client.spamFileTimestamps.push(actionNow);
+          ctx.afterCommit.push(() => { client.spamFileTimestamps = [...recentFiles, actionNow]; });
           needsAbuseSave = true;
         } else {
-          client.spamTextTimestamps = client.spamTextTimestamps.filter(t => actionNow - t < SPAM_TEXT_WINDOW_MS);
-          if (client.spamTextTimestamps.length >= SPAM_TEXT_MAX) {
-            client.spamWarnings++;
+          const recentTexts = client.spamTextTimestamps.filter(t => actionNow - t < SPAM_TEXT_WINDOW_MS);
+          if (recentTexts.length >= SPAM_TEXT_MAX) {
+            const nextWarnings = client.spamWarnings + 1;
             needsAbuseSave = true;
 
-            if (client.spamWarnings >= 2) {
+            if (nextWarnings >= 2) {
               const muteDuration = SPAM_MUTE_DURATIONS[Math.min(client.muteCount, SPAM_MUTE_DURATIONS.length - 1)];
-              client.mutedUntil = actionNow + muteDuration;
-              client.muteCount++;
-              client.spamWarnings = 0;
-              client.spamTextTimestamps = [];
+              const nextMutedUntil = actionNow + muteDuration;
+              ctx.afterCommit.push(() => {
+                client.mutedUntil = nextMutedUntil;
+                client.muteCount++;
+                client.spamWarnings = 0;
+                client.spamTextTimestamps = [];
+              });
 
               const spammerMsgs = room.messages.filter(m => m.authorId === client.id);
               room.messages = room.messages.filter(m => m.authorId !== client.id);
@@ -1497,20 +1720,27 @@ async function processClientAction(client, action) {
               }
               ctx.events.push({ type: 'systemNotice', roomId: room.id, message: `${client.name} was muted for spamming.` });
               if (clusterStore) {
-                const drafts = await clusterStore.setTypingDraft(room.id, client.id, null).catch(() => []);
-                ctx.events.push({ type: 'typing', roomId: room.id, drafts });
+                if (ctx.dirty) ctx.clearTypingClientId = client.id;
+                else {
+                  const drafts = await clusterStore.setTypingDraft(room.id, client.id, null).catch(() => []);
+                  ctx.events.push({ type: 'typing', roomId: room.id, drafts });
+                }
               }
 
               const muteSec = Math.ceil(muteDuration / 1000);
               directReply = () => sendJson(client.socket, {
                 type: 'muted',
                 message: `You have been muted for ${muteSec} seconds. All your messages have been removed.`,
-                mutedUntil: client.mutedUntil,
+                mutedUntil: nextMutedUntil,
                 ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {})
               });
               return;
             }
 
+            ctx.afterCommit.push(() => {
+              client.spamTextTimestamps = recentTexts;
+              client.spamWarnings = nextWarnings;
+            });
             directReply = () => sendJson(client.socket, {
               type: 'error',
               message: '⚠️ Slow down! You are sending too fast.',
@@ -1518,7 +1748,7 @@ async function processClientAction(client, action) {
             });
             return;
           }
-          client.spamTextTimestamps.push(actionNow);
+          ctx.afterCommit.push(() => { client.spamTextTimestamps = [...recentTexts, actionNow]; });
           needsAbuseSave = true;
         }
       }
@@ -1595,7 +1825,14 @@ async function processClientAction(client, action) {
         return;
       }
 
-      if (message.object) await r2Store.commit(message.object, message.expiresAt);
+      if (message.object) {
+        if (clusterStore) {
+          message.object.committed = true;
+          message.object.expiresAt = message.expiresAt;
+          ctx.committedObjects.push(message.object);
+          ctx.afterCommit.push(() => { message.object._consumed = true; });
+        } else await r2Store.commit(message.object, message.expiresAt);
+      }
       room.messages.push(message);
       if (clientMsgId) {
         room.processedCreates.set(`${client.id}:${clientMsgId}`, { id: message.id, at: Date.now() });
@@ -1612,14 +1849,16 @@ async function processClientAction(client, action) {
         senderConnectionId: client.connectionId
       });
       if (clusterStore) {
-        const drafts = await clusterStore.setTypingDraft(room.id, client.id, null).catch(() => []);
-        ctx.events.push({ type: 'typing', roomId: room.id, drafts });
+        ctx.clearTypingClientId = client.id;
       } else {
         ctx.events.push({ type: 'typing', roomId: room.id, drafts: activeTypingDrafts(room) });
       }
     }, { createIfMissing: !clusterStore });
 
-    if (needsAbuseSave) await saveClientAbuse(client);
+    if (needsAbuseSave) {
+      if (client.mutedUntil > Date.now()) await saveClientAbuse(client);
+      else void saveClientAbuse(client);
+    }
     if (directReply) directReply();
     return;
   }
@@ -1671,7 +1910,7 @@ async function processClientAction(client, action) {
       ctx.dirty = true;
       ctx.events.push({ type: 'updateMessage', roomId: room.id, message: serializeMessageSnapshot(message) });
     });
-    if (directError) sendJson(client.socket, { type: 'error', message: directError });
+    if (directError) sendJson(client.socket, { type: 'error', message: directError, ...(reqClientMsgId ? { clientMsgId: reqClientMsgId } : {}) });
     return;
   }
 
@@ -1695,7 +1934,7 @@ async function processClientAction(client, action) {
     client.pinTimestamps = (client.pinTimestamps || []).filter(t => now - t < SPAM_TEXT_WINDOW_MS);
     if (client.pinTimestamps.length >= 15) return;
     client.pinTimestamps.push(now);
-    await saveClientAbuse(client);
+    void saveClientAbuse(client);
 
     await withRoomState(client.roomId, (room, ctx) => {
       if (!room) return;
@@ -1716,7 +1955,7 @@ async function processClientAction(client, action) {
   }
 
   if (action.type === "clear") {
-    if (currentRoom.id === "public" || !client.isAdmin) return;
+    if (client.roomId === "public" || !client.isAdmin) return;
     await withRoomState(client.roomId, (room, ctx) => {
       if (!room || room.id === "public" || room.messages.length === 0) return;
       for (const msg of room.messages) {
@@ -1740,7 +1979,7 @@ async function processClientAction(client, action) {
       return; // Silently drop excessive seen reports
     }
     client.seenTimestamps.push(now);
-    await saveClientAbuse(client);
+    void saveClientAbuse(client);
 
     const rawIds = Array.isArray(action.ids) ? action.ids : (action.id ? [action.id] : []);
     const cappedIds = rawIds.slice(0, 50).filter(id => typeof id === "string").map(id => id.slice(0, 36));
@@ -1898,7 +2137,7 @@ async function serveFile(req, res) {
       uptimeSeconds: process.uptime(),
       connections: clients.size,
       rooms: clusterRooms ? clusterRooms.length : rooms.size,
-      cluster: { mode: clusterStore ? 'valkey' : 'single', ready: clusterStore ? clusterStore.isReady() : true },
+      cluster: { mode: clusterStore ? 'valkey' : 'single', ready: clusterStore ? clusterStore.isReady() : true, ...(clusterStore ? { ...clusterStore.stats, reconciliation: reconciliationStats } : {}) },
       memory: process.memoryUsage(),
       traffic,
       adminActions,
@@ -2004,6 +2243,7 @@ async function serveFile(req, res) {
             ctx.events.push({
               type: 'roomBroadcast',
               roomId: room.id,
+              sharingPausedUntil: room.sharingPausedUntil,
               message: action === 'pauseSharing'
                 ? 'Sharing is paused for up to 10 minutes while the administrator handles an issue. Existing messages remain available.'
                 : 'Sharing has resumed. You can send messages and files again.',
@@ -2062,7 +2302,7 @@ async function serveFile(req, res) {
                   }
                   ctx.deleteRoom = true;
                   return true;
-                });
+                }, { optimistic: false });
                 if (ok) pruned++;
               }
             }
@@ -2494,7 +2734,7 @@ async function serveFile(req, res) {
     .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
     .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
   </style>
-  <link rel="stylesheet" href="/admin.css?v=76">
+  <link rel="stylesheet" href="/admin.css?v=78">
 </head>
 <body>
   <!-- Header Bar -->
@@ -2731,7 +2971,7 @@ async function serveFile(req, res) {
     </div>
   </footer>
 
-  <script src="/admin.js?v=76" defer></script>
+  <script src="/admin.js?v=78" defer></script>
 </body>
 </html>`;
 
@@ -2934,18 +3174,26 @@ server.on("upgrade", async (req, socket, head) => {
   const sessionId = requestUrl.searchParams.get("sessionId");
   const rawTabId = requestUrl.searchParams.get("tabId");
   const tabId = rawTabId ? String(rawTabId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
+  const rawInitName = requestUrl.searchParams.get("name");
+  const requestedName = rawInitName ? cleanText(rawInitName).slice(0, 28) : "";
   const id = verifiedIdentity || (sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID());
 
   let room = null;
   let isAuthenticated = true;
   let authRateLimited = false;
+  let initialDrafts = [];
+  let inheritedColor = null;
+  let abuse = null;
   const authKey = `${clientIp}:${normalizedRoomId}`;
 
   try {
-    await withRoomState(normalizedRoomId, async (loadedRoom) => {
+    const checkRoomAuth = async (loadedRoom, preloadedFailedAttempt = undefined) => {
       room = loadedRoom;
+      roomPausedUntil.set(room.id, room.sharingPausedUntil || 0);
       if (room.id !== 'public' && room.authHash) {
-        const authAttempt = await getFailedAttemptRecord('room', authKey, ROOM_AUTH_LOCKOUT_MS, roomAuthFailedAttempts);
+        const authAttempt = preloadedFailedAttempt !== undefined
+          ? (preloadedFailedAttempt && (Date.now() - preloadedFailedAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS ? preloadedFailedAttempt : null)
+          : await getFailedAttemptRecord('room', authKey, ROOM_AUTH_LOCKOUT_MS, roomAuthFailedAttempts);
         if (authAttempt && authAttempt.count >= ROOM_AUTH_MAX_FAILED && (Date.now() - authAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS) {
           isAuthenticated = false;
           authRateLimited = true;
@@ -2953,40 +3201,59 @@ server.on("upgrade", async (req, socket, head) => {
           isAuthenticated = Boolean(providedAuth && safeCompare(room.authHash, providedAuth));
           if (!isAuthenticated && providedAuth) {
             await recordFailedAttemptRecord('room', authKey, ROOM_AUTH_LOCKOUT_MS, roomAuthFailedAttempts);
-          } else if (isAuthenticated) {
-            await clearFailedAttemptRecord('room', authKey, roomAuthFailedAttempts);
+          } else if (isAuthenticated && authAttempt) {
+            void clearFailedAttemptRecord('room', authKey, roomAuthFailedAttempts).catch(() => {});
           }
         }
       }
       if (isAuthenticated && !clusterStore) {
         room.lastActiveAt = Date.now();
       }
-    }, { createIfMissing: true, adminToken: providedAdminToken, authHash: providedAuth });
+    };
+
+    if (clusterStore) {
+      const bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
+      const existing = bundle.room;
+      const canReadWithoutLock = Boolean(
+        existing &&
+        (normalizedRoomId === 'public' ||
+          existing.messages.length > 0 ||
+          ((!providedAdminToken || existing.adminToken) && (!providedAuth || existing.authHash)))
+      );
+      if (canReadWithoutLock) {
+        await checkRoomAuth(existing, bundle.failedAttempt || null);
+      } else {
+        await withRoomState(normalizedRoomId, r => checkRoomAuth(r, bundle.failedAttempt || null), {
+          createIfMissing: true,
+          adminToken: providedAdminToken,
+          authHash: providedAuth,
+          optimistic: false
+        });
+      }
+      if (isAuthenticated) {
+        initialDrafts = bundle.drafts || [];
+        inheritedColor = (bundle.presence || []).find(u => u.id === id)?.color || null;
+        abuse = bundle.abuse ? { ...createDefaultAbuseState(), ...bundle.abuse } : createDefaultAbuseState();
+        abuseStates.set(`${room.id}:${id}`, abuse);
+      }
+    } else {
+      await withRoomState(normalizedRoomId, checkRoomAuth, {
+        createIfMissing: true,
+        adminToken: providedAdminToken,
+        authHash: providedAuth
+      });
+      if (isAuthenticated) {
+        initialDrafts = activeTypingDrafts(room);
+        abuse = getAbuseState(`${room.id}:${id}`);
+      }
+    }
   } catch {
     if (!socket.destroyed) socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
     return;
   }
 
-  let initialDrafts = [];
-  let inheritedColor = null;
-  let abuse = null;
-  if (isAuthenticated) {
-    if (clusterStore) {
-      initialDrafts = await clusterStore.getActiveTypingDrafts(room.id).catch(() => []);
-      if (sessionId) {
-        const mergedUsers = await clusterStore.getMergedPresence(room.id).catch(() => []);
-        inheritedColor = mergedUsers.find(u => u.id === id)?.color || null;
-      }
-      const storedAbuse = await clusterStore.getAbuseState(`${room.id}:${id}`).catch(() => null);
-      abuse = storedAbuse ? { ...createDefaultAbuseState(), ...storedAbuse } : createDefaultAbuseState();
-      abuseStates.set(`${room.id}:${id}`, abuse);
-    } else {
-      initialDrafts = activeTypingDrafts(room);
-      abuse = getAbuseState(`${room.id}:${id}`);
-    }
-  }
-
   if (socket.destroyed || !socket.writable) return;
+  socket.setNoDelay(true);
 
   const acceptKey = crypto
     .createHash("sha1")
@@ -3059,8 +3326,13 @@ server.on("upgrade", async (req, socket, head) => {
     protocolVersion,
     ip: clientIp,
     roomId: room.id,
+    roomCreatedAt: room.createdAt,
+    roomAuthHash: room.authHash,
+    deliveredMessages: new Map(),
+    deliveredPinnedKey: '[]',
     isAuthenticated,
-    name: `Guest ${String(clients.size + 1).padStart(2, "0")}`,
+    name: requestedName || `Guest ${String(clients.size + 1).padStart(2, "0")}`,
+    abuseLoadedAt: Date.now(),
     color: inheritedColor || `hsl(${Math.floor(Math.random() * 360)} 70% 45%)`,
     messageBuffer: [],
     messageBufferBytes: 0,
@@ -3082,6 +3354,8 @@ server.on("upgrade", async (req, socket, head) => {
   }
   if (!clusterStore && !rooms.has(room.id)) rooms.set(room.id, room);
   clients.set(connectionId, client);
+  socketClients.set(socket, client);
+  reconciledRoomRevisions.delete(room.id);
   if (!roomConnections.has(room.id)) roomConnections.set(room.id, new Set());
   roomConnections.get(room.id).add(client);
 
@@ -3234,11 +3508,14 @@ server.on("upgrade", async (req, socket, head) => {
 
 let lastR2Sweep = 0;
 let lastPresenceRefresh = 0;
-let lastClusterRoomSweep = 0;
+let lastClusterRoomSweep = Date.now();
 let clusterMaintenanceBusy = false;
+let shuttingDown = false;
+const reconciliationInterval = setInterval(() => { void reconcileClusterRooms(); }, 5000);
+reconciliationInterval.unref();
 
 async function runClusterMaintenance(now) {
-  if (!clusterStore || clusterMaintenanceBusy) return;
+  if (!clusterStore || clusterMaintenanceBusy || shuttingDown) return;
   clusterMaintenanceBusy = true;
   try {
     const localRoomIds = Array.from(roomConnections.keys());
@@ -3250,7 +3527,7 @@ async function runClusterMaintenance(now) {
       if (nextExp && nextExp <= now) {
         await withRoomState(roomId, (room, ctx) => {
           if (room) removeExpiredMessages(room, ctx);
-        }).catch(() => {});
+        }, { optimistic: false }).catch(() => {});
       }
       if (refreshPresence) {
         await syncRoomPresence(roomId, { publish: false, refreshOnly: true });
@@ -3269,6 +3546,24 @@ async function runClusterMaintenance(now) {
       if (await clusterStore.acquireCleanupLock().catch(() => false)) {
         const summaries = await clusterStore.listRoomSummaries().catch(() => []);
         for (const s of summaries) {
+          if (roomConnections.has(s.id)) {
+            const nextExp = nextExpiryAtByRoom.get(s.id);
+            if (s.msgCount > 0 && (!nextExp || nextExp > now)) continue;
+          }
+          const preview = await clusterStore.loadRoom(s.id).catch(() => null);
+          if (!preview) continue;
+          const hasExpired = preview.messages.some(m => m.expiresAt && m.expiresAt <= now);
+          let hasStaleCreates = false;
+          for (const rec of preview.processedCreates.values()) {
+            if (now - rec.at > 6 * 60 * 60 * 1000) { hasStaleCreates = true; break; }
+          }
+          const emptyEligible = preview.id !== 'public' && preview.messages.length === 0 &&
+            (!preview.adminToken || now - (preview.lastActiveAt || preview.createdAt) >= PRIVATE_ROOM_GRACE_MS);
+          if (!hasExpired && !hasStaleCreates && !emptyEligible) continue;
+          if (emptyEligible) {
+            const mergedPreview = await clusterStore.getMergedPresence(preview.id).catch(() => []);
+            if (mergedPreview.length > 0 && !hasStaleCreates) continue;
+          }
           await withRoomState(s.id, async (room, ctx) => {
             if (!room) return;
             removeExpiredMessages(room, ctx);
@@ -3286,7 +3581,7 @@ async function runClusterMaintenance(now) {
                 }
               }
             }
-          }).catch(() => {});
+          }, { optimistic: false }).catch(() => {});
         }
       }
     }
@@ -3302,7 +3597,7 @@ const cleanupInterval = setInterval(() => {
     const liveKeys = clusterStore
       ? null
       : new Set([...rooms.values()].flatMap(room => room.messages.filter(m => m.object && m.expiresAt > now).map(m => m.object.key)));
-    void r2Store.sweep(liveKeys);
+    void r2Store.sweep(liveKeys).catch(() => { r2Store.stats.cleanupErrors++; });
   }
   for (const [key, state] of abuseStates) {
     if (now - state.lastActiveAt > ABUSE_TTL_MS && state.mutedUntil <= now) abuseStates.delete(key);
@@ -3330,7 +3625,7 @@ const cleanupInterval = setInterval(() => {
   }
 
   if (clusterStore) {
-    void runClusterMaintenance(now);
+    void runClusterMaintenance(now).catch(() => { reconciliationStats.errors++; });
     return;
   }
 
@@ -3381,7 +3676,14 @@ async function ensureClusterReady() {
 }
 
 async function shutdownGracefully(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   clearInterval(cleanupInterval);
+  clearInterval(reconciliationInterval);
+  // Start the deadline before any Redis await: shutdown must also finish offline.
+  const deadline = setTimeout(() => process.exit(0), 2000);
+  deadline.unref();
+  server.close(() => {});
   const activeRooms = Array.from(roomConnections.keys());
   for (const c of clients.values()) {
     try {
@@ -3397,12 +3699,10 @@ async function shutdownGracefully(signal) {
       await clusterStore.updatePresence(roomId, INSTANCE_ID, []).catch(() => {});
       await clusterStore.publish({ type: 'presence', roomId, originInstanceId: INSTANCE_ID }).catch(() => {});
     })).catch(() => {});
-    await clusterStore.close().catch(() => {});
+    clusterStore.close();
   }
-  server.close(() => {
-    process.exit(0);
-  });
-  setTimeout(() => process.exit(0), 2000).unref();
+  clearTimeout(deadline);
+  process.exit(0);
 }
 
 process.on("SIGTERM", () => void shutdownGracefully("SIGTERM"));

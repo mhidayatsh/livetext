@@ -53,9 +53,9 @@ When password protection is enabled, the encryption key is derived client-side u
 - **Salt:** Cryptographically bound to the unique room ID
 
 ### 4. Temporary room state and optional encrypted file storage
-- All room state and active connections live purely in the Node.js process memory (RAM).
-- Text and room history remain in RAM. Optional private R2 storage holds encrypted file bodies, with timer-based access and asynchronous cleanup; recipients can keep copies. See [deployment and retention details](deploy/README.md).
-- When message timers expire or the server restarts, server-held messages are removed. Recipients may retain downloads or screenshots, and unsent browser drafts have a separate lifetime.
+- Without a cluster URL, room state lives in process RAM. With `VALKEY_URL` / `REDIS_URL`, room history and coordination live in the shared cache; active sockets remain local to each Node process.
+- Optional private R2 storage holds encrypted file bodies, with timer-based access and asynchronous cleanup; recipients can keep copies. See [deployment and retention details](deploy/README.md).
+- Message timers limit access and trigger cleanup. A restart loses single-process RAM history; shared-cache history can survive a runner restart until expiry, eviction or deletion. Recipients may retain downloads or screenshots, and unsent browser drafts have a separate lifetime.
 
 ---
 
@@ -160,10 +160,34 @@ Configure secrets through the hosting provider's environment settings, never in 
 {"operator":{"role":"owner","secret":"REPLACE_WITH_UNIQUE_RANDOM_SECRET"},"support":{"role":"moderator","secret":"REPLACE_WITH_ANOTHER_RANDOM_SECRET"},"observer":{"role":"viewer","secret":"REPLACE_WITH_THIRD_RANDOM_SECRET"}}
 ```
 
-Without `ADMIN_USERS`, the existing `ADMIN_SECRET` owner login continues to work. Named users sign in at `/admin`; role permissions are enforced by the server. To revoke an account, remove it or rotate its secret and restart the service. Keep at least one owner. Durable audit storage is optional and is not available merely by setting a path on an ephemeral filesystem. The report queue and room history remain in memory.
+Without `ADMIN_USERS`, the existing `ADMIN_SECRET` owner login continues to work. Named users sign in at `/admin`; role permissions are enforced by the server. To revoke an account, remove it or rotate its secret and restart the service. Keep at least one owner. Durable audit storage is optional and is not available merely by setting a path on an ephemeral filesystem. The report queue and room history use process memory or the configured shared Valkey/Redis cache.
 
 The [v74 code and file preview fix](audits/shareli-v74-code-preview.md) keeps pasted code readable on receipt and refresh, adds encrypted UTF-8 file previews, and retains the v73 image/cache bandwidth protections. Deploy the full source and restart the Node service; core assets and the service worker are versioned together as v74.
 
 ## Deployment setup
 
 Already using Enzonic, Render and Cloudflare DNS? Follow [the step-by-step setup guide](deploy/SETUP-HINDI.md). Deployment files are in `deploy/`. `npm run check:config` validates local environment settings without network access or secret output; use `-- --production` for hosted configuration checks.
+
+
+## Cluster reliability (build 77)
+
+Use one shared, non-sharded Redis/Valkey endpoint for all application nodes, with the same `SHARELI_CLUSTER_PREFIX` (default `shareli:v1:`) and session/admin secrets. This is application clustering; native Redis Cluster sharding is not supported. The Redis ACL must permit `EVAL` and the commands used by the room-commit script, including `GET`, `SET`, `DEL`, `HGET`, `HSET`, `HDEL`, and `TIME`, as well as existing Pub/Sub/presence operations. There is deliberately no unsafe fallback if scripting is unavailable.
+
+Room state, its revision, upload-ticket consumption and file-deletion tombstones commit atomically only while the writer owns its lease. An operation that outlives the four-second lease is rejected for retry instead of overwriting newer state. A Redis command timeout invalidates that connection and fails its pending commands; writes are not automatically replayed.
+
+Pub/Sub remains the fast delivery path. Every five seconds, each node checks revisions for its active rooms and reconciles changed snapshots, repairing missed creates, edits, deletions, pins and seen receipts without a manual refresh. Checks can take longer during outages or heavy load. Typing and transient announcements remain best effort; this is state convergence, not a durable event archive. Protocol 1/2 clients that missed an R2 file update reconnect for recovery. Modern protocol 3 clients keep their socket and receive metadata/deltas.
+
+`/admin/metrics` includes cluster publish/unlock errors, rejected commits and reconciliation counters. R2 maintenance records failures and retries with capped backoff. Shutdown has a two-second deadline even when Redis is unavailable.
+
+Validation:
+
+```sh
+npm test
+REDIS_SERVER_BIN=/absolute/path/to/redis-server npm run test:redis
+```
+
+The second command starts an isolated authenticated local Redis process with persistence disabled and uses OpenSSL for a temporary TLS test proxy. It never connects to production Redis. It tests real Lua execution, concurrent writers, lease expiry, upload ticket atomicity, reconnects, two Node processes, certificate validation and TLS Pub/Sub.
+
+For deployment, validate build 77 in staging first and update **all application instances**. Drain old build 76 writers during cutover: their writes do not enforce the new atomic ownership checks. Keep storage mode unchanged for this reliability rollout, verify build IDs and routing, and then evaluate storage/performance changes separately. Existing cache keys remain compatible; do not flush Redis or delete the R2 bucket.
+
+Design references: [Redis atomic scripting](https://redis.io/docs/latest/develop/programmability/eval-intro/) and [Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/pubsub/).
