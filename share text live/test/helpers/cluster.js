@@ -189,6 +189,10 @@ async function startMockRespServer({ onCommand = null } = {}) {
             }
           }
           socket.write(encodeResp(removed));
+        } else if (cmd === 'HLEN') {
+          const key = args[0];
+          pruneIfExpired(key);
+          socket.write(encodeResp(hashes.get(key)?.size || 0));
         } else if (cmd === 'HGETALL') {
           const key = args[0];
           pruneIfExpired(key);
@@ -216,12 +220,14 @@ async function startMockRespServer({ onCommand = null } = {}) {
             });
             if (!valid) { socket.write(encodeResp(-1)); continue; }
             if (!hashes.has(keys[2])) hashes.set(keys[2], new Map());
+            let typingCleared = 0;
             if (argv[6] === 'delete') {
               for (const key of [keys[1], keys[5], keys[6]]) { kv.delete(key); hashes.delete(key); expiries.delete(key); }
               hashes.get(keys[2]).delete(argv[4]);
             } else {
               kv.set(keys[1], argv[1]); expiries.set(keys[1], Date.now() + Number(argv[2]) * 1000);
               hashes.get(keys[2]).set(argv[4], argv[3]);
+              if (argv[10] && hashes.get(keys[5])?.delete(argv[10])) typingCleared = 1;
             }
             kv.set(keys[3], argv[5]); expiries.set(keys[3], Date.now() + Number(argv[2]) * 1000);
             if (!hashes.has(keys[4])) hashes.set(keys[4], new Map());
@@ -233,7 +239,8 @@ async function startMockRespServer({ onCommand = null } = {}) {
               kv.delete(keys[7 + index]); expiries.delete(keys[7 + index]);
               objects.set(record.key, JSON.stringify({ key: record.key, uploadUntil: record.uploadUntil, expiresAt: record.expiresAt, deleted: false }));
             });
-            socket.write(encodeResp(1));
+            if (argv[9] === '1') { kv.delete(keys[0]); expiries.delete(keys[0]); }
+            socket.write(encodeResp(typingCleared ? 2 : 1));
           } else if (Number(count) === 1 && script.includes("redis.call('del', KEYS[1])")) {
             kv.delete(keys[0]); expiries.delete(keys[0]); socket.write(encodeResp(1));
           } else socket.write(encodeResp(new Error('unsupported mock script')));

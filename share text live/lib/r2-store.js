@@ -53,8 +53,8 @@ function createR2Store(env = process.env, options = {}) {
     async prepare(owner, room, bytes) {
       if (!Number.isSafeInteger(bytes) || bytes < 28 || bytes > MAX_BYTES) throw new Error('Encrypted file exceeds the upload limit.');
       if (cluster) {
-        const tracked = await cluster.listR2Objects();
-        if (tracked.length >= 1000) throw new Error('Upload capacity reached. Please retry shortly.');
+        const trackedCount = cluster.countR2Objects ? await cluster.countR2Objects() : (await cluster.listR2Objects()).length;
+        if (trackedCount >= 1000) throw new Error('Upload capacity reached. Please retry shortly.');
       } else {
         const entries = [...records.values()];
         if (entries.length >= 1000 || entries.reduce((sum, r) => sum + r.bytes, 0) + bytes > 512 * 1024 * 1024 ||
@@ -87,7 +87,8 @@ function createR2Store(env = process.env, options = {}) {
         try {
           const response = await request('HEAD', record.key);
           if (!response.ok || Number(response.headers.get('content-length')) !== record.bytes) throw new Error('Upload could not be verified. Please retry.');
-          return assertTicketOwner(await cluster.getR2Ticket(token), owner, room);
+          if (record.expiresAt <= now()) throw new Error('Upload expired. Please retry sending.');
+          return record;
         } finally { await cluster.releaseR2VerifyLock(token); }
       }
       const record = assertTicketOwner(records.get(token), owner, room);

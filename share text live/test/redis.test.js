@@ -167,4 +167,24 @@ test('real Redis atomic commits and transport', async t => {
     });
     assert.match(stdout, /TLS PASS/);
   });
+
+  await t.test('inline lock release, typing draft clear, and HLEN count work atomically', async () => {
+    await a.setTypingDraft('fast-room', 'user-1', { id: 'user-1', text: 'draft', updatedAt: Date.now() });
+    await a.withRoomLock('fast-room', async lease => {
+      await a.saveRoom({ id: 'fast-room', messages: [{ text: 'first' }] }, { lease, releaseLock: true, clearTypingClientId: 'user-1' });
+      assert.equal(lease.released, true);
+      assert.equal(lease.typingCleared, true);
+      assert.equal(await direct.command('GET', 'shareli:v1:lock:fast-room'), null);
+      assert.equal((await b.getActiveTypingDrafts('fast-room')).length, 0);
+    });
+    await b.withRoomLock('fast-room', async lease => {
+      await b.saveRoom({ id: 'fast-room', messages: [{ text: 'second' }] }, { lease, releaseLock: true, clearTypingClientId: 'user-1' });
+      assert.equal(lease.typingCleared, false);
+    });
+    const r2CountBefore = await a.countR2Objects();
+    await a.trackR2Object({ key: 'shareli/count-probe', uploadUntil: Date.now() + 1000, expiresAt: Date.now() + 1000 });
+    assert.equal(await a.countR2Objects(), r2CountBefore + 1);
+    await a.deleteR2ObjectRecord('shareli/count-probe');
+    assert.equal(await a.countR2Objects(), r2CountBefore);
+  });
 });

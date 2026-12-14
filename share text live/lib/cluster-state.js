@@ -22,12 +22,16 @@ for i, record in ipairs(uploads) do
   if ticket.committed or ticket.expiresAt <= now or ticket.key ~= record.key or
      ticket.owner ~= record.owner or ticket.room ~= ARGV[5] then return -1 end
 end
+local typingCleared = 0
 if ARGV[7] == 'delete' then
   redis.call('DEL', KEYS[2], KEYS[6], KEYS[7])
   redis.call('HDEL', KEYS[3], ARGV[5])
 else
   redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
   redis.call('HSET', KEYS[3], ARGV[5], ARGV[4])
+  if ARGV[11] and ARGV[11] ~= '' then
+    typingCleared = redis.call('HDEL', KEYS[6], ARGV[11])
+  end
 end
 redis.call('SET', KEYS[4], ARGV[6], 'EX', ARGV[3])
 for _, objectKey in ipairs(removed) do
@@ -43,6 +47,10 @@ for i, record in ipairs(uploads) do
   redis.call('HSET', KEYS[5], record.key, cjson.encode({key=record.key,
     uploadUntil=record.uploadUntil, expiresAt=record.expiresAt, deleted=false}))
 end
+if ARGV[10] == '1' then
+  redis.call('DEL', KEYS[1])
+end
+if typingCleared == 1 then return 2 end
 return 1`;
 
 const UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
@@ -129,8 +137,9 @@ function createClusterState(env = process.env, options = {}) {
     const run = prev.catch(() => {}).then(async () => {
       const lockKey = key(`lock:${roomId}`);
       const token = await acquireLock(lockKey);
-      try { return await fn({ roomId, token }); }
-      finally { await releaseLock(lockKey, token); }
+      const lease = { roomId, token, released: false, typingCleared: false };
+      try { return await fn(lease); }
+      finally { if (!lease.released) await releaseLock(lockKey, token); }
     });
     const settled = run.catch(() => {});
     localRoomQueues.set(roomId, settled);
@@ -138,7 +147,7 @@ function createClusterState(env = process.env, options = {}) {
     return run;
   }
 
-  async function commitRoom(roomId, room, { lease, ttlSeconds = ROOM_TTL_SECONDS, deletedObjects = [], committedObjects = [] } = {}) {
+  async function commitRoom(roomId, room, { lease, ttlSeconds = ROOM_TTL_SECONDS, deletedObjects = [], committedObjects = [], releaseLock: releaseInline = false, clearTypingClientId = '' } = {}) {
     if (!lease || lease.roomId !== roomId) throw new Error('Room write requires its lock lease.');
     const revision = crypto.randomUUID();
     const meta = room ? {
@@ -152,11 +161,14 @@ function createClusterState(env = process.env, options = {}) {
     const result = await client.command('EVAL', COMMIT_ROOM_LUA, String(keys.length), ...keys,
       lease.token, room ? serializeRoom({ ...room, revision }) : '', String(ttlSeconds),
       JSON.stringify(meta), roomId, revision, room ? 'save' : 'delete',
-      JSON.stringify(deletedObjects.filter(Boolean).map(object => object.key)), JSON.stringify(committedObjects));
-    if (result !== 1) {
+      JSON.stringify(deletedObjects.filter(Boolean).map(object => object.key)), JSON.stringify(committedObjects),
+      releaseInline ? '1' : '0', clearTypingClientId || '');
+    if (result !== 1 && result !== 2) {
       stats.rejectedCommits++;
       throw new Error(result === -1 ? 'Upload expired or already used. Please retry.' : 'Room lock expired. Please retry.');
     }
+    if (releaseInline) lease.released = true;
+    lease.typingCleared = result === 2;
     if (room) room.revision = revision;
     return revision;
   }
@@ -320,8 +332,10 @@ function createClusterState(env = process.env, options = {}) {
 
     // R2 shared ticket & object tombstone primitives
     async putR2Ticket(token, record, ttlSec = 140) {
-      await client.command('SET', key(`r2ticket:${token}`), JSON.stringify(record), 'EX', String(ttlSec));
-      await this.trackR2Object(record);
+      await Promise.all([
+        client.command('SET', key(`r2ticket:${token}`), JSON.stringify(record), 'EX', String(ttlSec)),
+        this.trackR2Object(record)
+      ]);
     },
     async getR2Ticket(token) {
       const raw = await client.command('GET', key(`r2ticket:${token}`));
@@ -357,6 +371,9 @@ function createClusterState(env = process.env, options = {}) {
         try { out.push(JSON.parse(raw)); } catch {}
       }
       return out;
+    },
+    async countR2Objects() {
+      return Number(await client.command('HLEN', key('r2objects'))) || 0;
     },
     async deleteR2ObjectRecord(objectKey) {
       await client.command('HDEL', key('r2objects'), objectKey);
