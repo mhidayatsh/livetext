@@ -375,3 +375,95 @@ test('upgrade bundle, cached attachment metadata, and query-param nickname prese
   const metrics = JSON.parse((await httpRequest(node.port, { path: '/admin/metrics', headers: { Cookie: cookie } })).body);
   assert.ok(metrics.cluster.casCommits >= 2, JSON.stringify(metrics.cluster));
 });
+
+test('RESP pipeline survives active multi-chunk responses longer than commandTimeoutMs without falsely dropping queued commands', async t => {
+  let streamedDone = false;
+  let queuedPong = null;
+  const resp = await startMockRespServer({
+    onCommand({ cmd, args, socket }) {
+      if (cmd === 'GET' && args[0] === 'streamed') {
+        const body = 'abcdefghij';
+        socket.write(`$${body.length}\r\n`);
+        setTimeout(() => { if (!socket.destroyed) socket.write(body.slice(0, 5)); }, 70);
+        setTimeout(() => {
+          if (!socket.destroyed) {
+            socket.write(body.slice(5) + '\r\n');
+            streamedDone = true;
+            if (queuedPong) queuedPong();
+          }
+        }, 140);
+        return true;
+      }
+      if (cmd === 'PING') {
+        const reply = () => { if (!socket.destroyed) socket.write('+PONG\r\n'); };
+        if (streamedDone) reply();
+        else queuedPong = reply;
+        return true;
+      }
+      return false;
+    }
+  });
+  const client = createRespClient(resp.url, { commandTimeoutMs: 110 });
+  t.after(async () => { client.close(); await resp.close(); });
+  const slow = client.command('GET', 'streamed');
+  const fast = (async () => { await pause(50); return client.command('PING'); })();
+  const [slowVal, fastVal] = await Promise.all([slow, fast]);
+  assert.equal(slowVal, 'abcdefghij');
+  assert.equal(fastVal, 'PONG');
+});
+
+test('120 concurrent Memory-mode joins and syncs onto a 1.5 MiB room coalesce without 503 or Redis timeout', async t => {
+  let fullRoomGets = 0;
+  let acquireCalls = 0;
+  const room = `college-big-${crypto.randomUUID()}`;
+  const resp = await startMockRespServer({
+    onCommand({ cmd, args }) {
+      if (cmd === 'GET' && args[0] === `shareli:v1:room:${room}`) fullRoomGets++;
+      if (cmd === 'EVAL' && String(args[0]).startsWith('-- shareli:acquire-load:v1')) acquireCalls++;
+      return false;
+    }
+  });
+  const adminSecret = 'synthetic-admin-for-tests-long-enough';
+  const node = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: adminSecret, ATTACHMENT_STORAGE: 'memory' });
+  const clients = [];
+  t.after(async () => { clients.forEach(c => c.close()); await node.stop(); await resp.close(); });
+
+  const seed = await connectWs(node.port, `/ws?protocol=3&bootstrap=1&room=${room}&tabId=seed`);
+  clients.push(seed);
+  await seed.waitForMessage(m => m.type === 'hello');
+  const payload = 'A'.repeat(1500000);
+  seed.sendJson({ type: 'create', text: payload, isFile: true, clientMsgId: 'seed-big', expiresInMs: 120000 });
+  await seed.waitForMessage(m => m.type === 'messageAck' && m.clientMsgId === 'seed-big');
+  fullRoomGets = 0;
+
+  // Cold-cache 120 simultaneous joins + syncs from one node against shared Redis
+  const nodeFresh = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: adminSecret, ATTACHMENT_STORAGE: 'memory' });
+  t.after(async () => { await nodeFresh.stop(); });
+  const joined = await Promise.all(Array.from({ length: 120 }, async (_, i) => {
+    const c = await connectWs(nodeFresh.port, `/ws?protocol=3&bootstrap=1&room=${room}&tabId=pc-${i}`);
+    clients.push(c);
+    await c.waitForMessage(m => m.type === 'hello', 10000);
+    c.sendJson({ type: 'sync', known: [] });
+    await c.waitForMessage(m => m.type === 'syncComplete', 10000);
+    return c;
+  }));
+  assert.equal(joined.length, 120);
+  assert.ok(fullRoomGets <= 4, `Expected coalesced/cached room loads, saw ${fullRoomGets} GETs`);
+
+  const login = await httpRequest(nodeFresh.port, { method: 'POST', path: '/admin/login', body: `key=${encodeURIComponent(adminSecret)}` });
+  const cookie = login.headers['set-cookie'][0].split(';')[0];
+  const metrics = JSON.parse((await httpRequest(nodeFresh.port, { path: '/admin/metrics', headers: { Cookie: cookie } })).body);
+  assert.ok((metrics.cluster.coalescedLoads + metrics.cluster.cacheHits) >= 120, JSON.stringify(metrics.cluster));
+
+  // Concurrent joins to a brand-new empty room coalesce onto minimal lock acquisitions.
+  acquireCalls = 0;
+  const freshRoom = `college-new-${crypto.randomUUID()}`;
+  const freshJoined = await Promise.all(Array.from({ length: 40 }, async (_, i) => {
+    const c = await connectWs(nodeFresh.port, `/ws?protocol=3&bootstrap=1&room=${freshRoom}&tabId=n-${i}`);
+    clients.push(c);
+    await c.waitForMessage(m => m.type === 'hello', 10000);
+    return c;
+  }));
+  assert.equal(freshJoined.length, 40);
+  assert.ok(acquireCalls <= 2, `Expected single-flight new-room creation, saw ${acquireCalls} lock acquisitions`);
+});

@@ -25,7 +25,7 @@ if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Con
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "78";
+const BUILD_ID = "79";
 const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
@@ -39,8 +39,8 @@ const SPAM_TEXT_MAX = 12;                   // Max text messages per 10s window
 const SPAM_FILE_WINDOW_MS = 30000;          // 30-second sliding window for file messages
 const SPAM_FILE_MAX = 15;                   // Max file messages per 30s window
 const SPAM_MUTE_DURATIONS = [60000, 120000]; // Escalating: 1st mute = 60s, 2nd+ mute = 120s
-const MAX_CONNECTIONS_PER_IP = 200; // High limit to allow college/office NAT networks and multiple tabs
-const MAX_TOTAL_CONNECTIONS = 2000;
+const MAX_CONNECTIONS_PER_IP = Infinity; // Unlimited connections per IP (college labs, shared Wi-Fi NAT)
+const MAX_TOTAL_CONNECTIONS = 10000; // Display capacity baseline on /admin metrics; public/room joins are uncapped
 const PRIVATE_ROOM_GRACE_MS = 10 * 60 * 1000; // 10 min grace period before deleting empty private rooms
 
 // Memory Safety & Dual-Pool Retention Architecture
@@ -60,6 +60,10 @@ function isTrustedProxyAddress(addr) {
   if (clean.startsWith('172.')) {
     const secondOctet = parseInt(clean.split('.')[1], 10);
     return secondOctet >= 16 && secondOctet <= 31;
+  }
+  if (clean.startsWith('100.')) {
+    const secondOctet = parseInt(clean.split('.')[1], 10);
+    return secondOctet >= 64 && secondOctet <= 127;
   }
   return clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80');
 }
@@ -130,8 +134,8 @@ function signedSessionId(req) {
   return safeCompare(signature, expected) ? `signed-${id}` : null;
 }
 // Anonymous identity only: private-room authorization is checked separately.
+// Stateless HMAC issuance never throttles shared-NAT classrooms or concurrent room joins.
 function issueSession(req) {
-  if (!consumeIngress(`sessionIssue:${getRequestIp(req)}`, 1, 60)) return null;
   const id = crypto.randomBytes(16).toString('hex');
   const value = `${id}.${Date.now() + 30 * 86400000}`;
   const signature = crypto.createHmac('sha256', activeSessionSecret).update(value).digest('hex');
@@ -148,11 +152,26 @@ function createDefaultAbuseState() {
   return { spamTextTimestamps: [], spamFileTimestamps: [], spamWarnings: 0, muteCount: 0, mutedUntil: 0, lastActiveAt: Date.now() };
 }
 
+function trimAbuseStatesIfNeeded(now = Date.now()) {
+  if (abuseStates.size < MAX_ABUSE_RECORDS) return;
+  for (const [k, s] of abuseStates) {
+    if (now - s.lastActiveAt > ABUSE_TTL_MS && s.mutedUntil <= now) {
+      abuseStates.delete(k);
+      if (abuseStates.size < MAX_ABUSE_RECORDS) return;
+    }
+  }
+  for (const [k, s] of abuseStates) {
+    if (s.mutedUntil <= now) {
+      abuseStates.delete(k);
+      if (abuseStates.size < MAX_ABUSE_RECORDS) return;
+    }
+  }
+}
+
 function getAbuseState(key) {
   let state = abuseStates.get(key);
   if (!state) {
-    // Never evict an active mute to admit an attacker-created identity.
-    if (abuseStates.size >= MAX_ABUSE_RECORDS) return null;
+    trimAbuseStatesIfNeeded();
     state = createDefaultAbuseState();
     abuseStates.set(key, state);
   }
@@ -166,6 +185,7 @@ async function loadClientAbuse(client) {
   const key = `${client.roomId}:${client.id}`;
   const stored = await clusterStore.getAbuseState(key);
   const state = stored ? { ...createDefaultAbuseState(), ...stored } : createDefaultAbuseState();
+  if (!abuseStates.has(key)) trimAbuseStatesIfNeeded();
   abuseStates.set(key, state);
   client.abuse = state;
   client.abuseLoadedAt = Date.now();
@@ -212,8 +232,22 @@ function consumeIngress(key, bytes, limit) {
   const now = Date.now();
   let budget = ingressBudgets.get(key);
   if (!budget) {
-    if (ingressBudgets.size >= MAX_ABUSE_RECORDS) return false;
+    if (ingressBudgets.size >= MAX_ABUSE_RECORDS) {
+      for (const [k, b] of ingressBudgets) {
+        if (now - b.updatedAt > ABUSE_TTL_MS) {
+          ingressBudgets.delete(k);
+          if (ingressBudgets.size < MAX_ABUSE_RECORDS) break;
+        }
+      }
+      if (ingressBudgets.size >= MAX_ABUSE_RECORDS) {
+        const oldest = ingressBudgets.keys().next().value;
+        if (oldest !== undefined) ingressBudgets.delete(oldest);
+      }
+    }
     budget = { tokens: limit, updatedAt: now };
+    ingressBudgets.set(key, budget);
+  } else {
+    ingressBudgets.delete(key);
     ingressBudgets.set(key, budget);
   }
   budget.tokens = Math.min(limit, budget.tokens + (now - budget.updatedAt) * limit / 60000);
@@ -363,7 +397,7 @@ async function reconcileClusterRooms() {
         const revision = await clusterStore.getRoomRevision(roomId);
         if (revision && reconciledRoomRevisions.get(roomId) === revision) continue;
         const epoch = roomDeliveryEpochs.get(roomId) || 0;
-        const room = await clusterStore.loadRoom(roomId);
+        const room = await (clusterStore.loadRoomSnapshot ? clusterStore.loadRoomSnapshot(roomId) : clusterStore.loadRoom(roomId));
         // A live event arrived while the snapshot was in flight. Retry next tick.
         if (epoch !== (roomDeliveryEpochs.get(roomId) || 0)) continue;
         if (!room) {
@@ -438,8 +472,10 @@ function normalizeRoomId(value) {
   return roomId || "public";
 }
 
-const presenceQueues = new Map();
+const presenceSyncStates = new Map();
 const lastPresencePayloads = new Map();
+const inflightUpgradeRooms = new Map();
+const inflightExpiryPrunes = new Map();
 const nextExpiryAtByRoom = new Map();
 const roomPausedUntil = new Map();
 const activeTypingRooms = new Set();
@@ -511,7 +547,7 @@ function getRoom(roomId, adminToken = null, authHash = null) {
 async function loadRoomReadOnly(roomId) {
   const id = normalizeRoomId(roomId);
   if (!clusterStore) return rooms.get(id) || null;
-  const room = await clusterStore.loadRoom(id);
+  const room = await (clusterStore.loadRoomSnapshot ? clusterStore.loadRoomSnapshot(id) : clusterStore.loadRoom(id));
   if (room) {
     updateRoomNextExpiry(room);
     roomPausedUntil.set(id, room.sharingPausedUntil || 0);
@@ -673,32 +709,62 @@ function broadcastPresence(roomId, explicitUsers = null) {
   broadcastToRoom(roomId, payload);
 }
 
-/** Synchronizes this instance's room presence to Valkey and fans out merged room presence. */
+/** Synchronizes this instance's room presence to Valkey and coalesces join/leave bursts. */
 function syncRoomPresence(roomId, options = {}) {
   const { publish = true, refreshOnly = false } = options;
   if (!clusterStore) {
     if (!refreshOnly) broadcastPresence(roomId);
     return Promise.resolve();
   }
-  const prev = presenceQueues.get(roomId) || Promise.resolve();
-  const run = prev.catch(() => {}).then(async () => {
-    const localUsers = localUniquePresenceUsers(roomId);
-    await clusterStore.updatePresence(roomId, INSTANCE_ID, localUsers);
-    if (clientsInRoom(roomId).length > 0) {
-      const merged = await clusterStore.getMergedPresence(roomId);
-      const serialized = JSON.stringify(merged);
-      if (!refreshOnly || serialized !== lastPresencePayloads.get(roomId)) {
-        broadcastPresence(roomId, merged);
-      }
+  let state = presenceSyncStates.get(roomId);
+  if (!state) {
+    state = { running: false, dirty: false, publish: false, force: false, timer: null, promise: null };
+    presenceSyncStates.set(roomId, state);
+  }
+  if (publish) state.publish = true;
+  if (!refreshOnly) state.force = true;
+  if (state.running) {
+    state.dirty = true;
+    return state.promise;
+  }
+
+  state.running = true;
+  state.promise = (async () => {
+    try {
+      do {
+        state.dirty = false;
+        const doPublish = state.publish;
+        const doRefreshOnly = !state.force;
+        state.publish = false;
+        state.force = false;
+        try {
+          const localUsers = localUniquePresenceUsers(roomId);
+          await clusterStore.updatePresence(roomId, INSTANCE_ID, localUsers);
+          if (clientsInRoom(roomId).length > 0) {
+            const merged = await clusterStore.getMergedPresence(roomId);
+            const serialized = JSON.stringify(merged);
+            if (!doRefreshOnly || serialized !== lastPresencePayloads.get(roomId)) {
+              broadcastPresence(roomId, merged);
+            }
+          }
+          if (doPublish) {
+            await clusterStore.publish({ type: 'presence', roomId, originInstanceId: INSTANCE_ID });
+          }
+        } catch {}
+        if (state.dirty && !shuttingDown) {
+          await new Promise(resolve => {
+            state.timer = setTimeout(() => { state.timer = null; resolve(); }, 50);
+            state.timer.unref?.();
+          });
+        }
+      } while (state.dirty && !shuttingDown);
+    } finally {
+      state.running = false;
+      state.promise = null;
+      if (!state.dirty && !state.timer) presenceSyncStates.delete(roomId);
     }
-    if (publish) {
-      await clusterStore.publish({ type: 'presence', roomId, originInstanceId: INSTANCE_ID });
-    }
-  }).catch(() => {});
-  const settled = run.catch(() => {});
-  presenceQueues.set(roomId, settled);
-  settled.then(() => { if (presenceQueues.get(roomId) === settled) presenceQueues.delete(roomId); });
-  return run;
+  })();
+  return state.promise;
 }
 
 function applyRoomEventLocally(event) {
@@ -1077,11 +1143,18 @@ async function syncRoom(client, known = []) {
     if (!room) return;
     const nowCheck = Date.now();
     if (room.messages.some(m => m.expiresAt && m.expiresAt <= nowCheck)) {
-      room = await withRoomState(client.roomId, (lockedRoom, ctx) => {
-        if (!lockedRoom) return null;
-        removeExpiredMessages(lockedRoom, ctx);
-        return lockedRoom;
-      }) || room;
+      let prune = inflightExpiryPrunes.get(client.roomId);
+      if (!prune) {
+        prune = withRoomState(client.roomId, (lockedRoom, ctx) => {
+          if (!lockedRoom) return null;
+          removeExpiredMessages(lockedRoom, ctx);
+          return lockedRoom;
+        }).finally(() => {
+          if (inflightExpiryPrunes.get(client.roomId) === prune) inflightExpiryPrunes.delete(client.roomId);
+        });
+        inflightExpiryPrunes.set(client.roomId, prune);
+      }
+      room = (await prune.catch(() => null)) || room;
     }
   }
   const now = Date.now();
@@ -2734,7 +2807,7 @@ async function serveFile(req, res) {
     .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
     .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
   </style>
-  <link rel="stylesheet" href="/admin.css?v=78">
+  <link rel="stylesheet" href="/admin.css?v=79">
 </head>
 <body>
   <!-- Header Bar -->
@@ -2971,7 +3044,7 @@ async function serveFile(req, res) {
     </div>
   </footer>
 
-  <script src="/admin.js?v=78" defer></script>
+  <script src="/admin.js?v=79" defer></script>
 </body>
 </html>`;
 
@@ -3127,28 +3200,8 @@ server.on("upgrade", async (req, socket, head) => {
     return;
   }
 
-  // Connection limits
   const clientIp = getRequestIp(req);
-  if (!consumeIngress(`connections:${clientIp}`, 1, 300)) {
-    socket.end('HTTP/1.1 429 Too Many Requests\r\n\r\n');
-    return;
-  }
   trackVisitor(clientIp);
-  if (clients.size >= MAX_TOTAL_CONNECTIONS) {
-    socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-    return;
-  }
-
-  // Whitelist internal/private IPs from per-IP limits (Render proxy router, localhost, 10.x, etc.)
-  const isPrivateOrProxy = isTrustedProxyAddress(clientIp);
-
-  if (!isPrivateOrProxy) {
-    const ipCount = Array.from(clients.values()).filter(c => c.ip === clientIp).length;
-    if (ipCount >= MAX_CONNECTIONS_PER_IP) {
-      socket.end('HTTP/1.1 429 Too Many Requests\r\n\r\n');
-      return;
-    }
-  }
 
   await ensureClusterReady();
   if (socket.destroyed || !socket.writable) return;
@@ -3161,7 +3214,6 @@ server.on("upgrade", async (req, socket, head) => {
   if (protocolVersion >= 3 && !verifiedIdentity && requestUrl.searchParams.get('bootstrap') === '1') {
     if (req.headers['sec-fetch-site'] === 'cross-site') { socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
     const issued = issueSession(req);
-    if (!issued) { socket.end('HTTP/1.1 429 Too Many Requests\r\n\r\n'); return; }
     verifiedIdentity = issued.id;
     sessionCookie = issued.cookie;
   }
@@ -3185,6 +3237,13 @@ server.on("upgrade", async (req, socket, head) => {
   let inheritedColor = null;
   let abuse = null;
   const authKey = `${clientIp}:${normalizedRoomId}`;
+
+  const canReadUpgradeRoom = candidate => Boolean(
+    candidate &&
+    (normalizedRoomId === 'public' ||
+      candidate.messages.length > 0 ||
+      ((!providedAdminToken || candidate.adminToken) && (!providedAuth || candidate.authHash)))
+  );
 
   try {
     const checkRoomAuth = async (loadedRoom, preloadedFailedAttempt = undefined) => {
@@ -3214,27 +3273,45 @@ server.on("upgrade", async (req, socket, head) => {
     if (clusterStore) {
       const bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
       const existing = bundle.room;
-      const canReadWithoutLock = Boolean(
-        existing &&
-        (normalizedRoomId === 'public' ||
-          existing.messages.length > 0 ||
-          ((!providedAdminToken || existing.adminToken) && (!providedAuth || existing.authHash)))
-      );
-      if (canReadWithoutLock) {
+      if (canReadUpgradeRoom(existing)) {
         await checkRoomAuth(existing, bundle.failedAttempt || null);
       } else {
-        await withRoomState(normalizedRoomId, r => checkRoomAuth(r, bundle.failedAttempt || null), {
-          createIfMissing: true,
-          adminToken: providedAdminToken,
-          authHash: providedAuth,
-          optimistic: false
-        });
+        // Coalesce concurrent initial room creations on this node so N simultaneous joiners wait on 1 lock.
+        let ensured = null;
+        if (inflightUpgradeRooms.has(normalizedRoomId)) {
+          ensured = await inflightUpgradeRooms.get(normalizedRoomId).catch(() => null);
+        }
+        if (canReadUpgradeRoom(ensured)) {
+          await checkRoomAuth(ensured, bundle.failedAttempt || null);
+        } else {
+          let createPromise;
+          createPromise = withRoomState(normalizedRoomId, r => {
+            room = r;
+            return r;
+          }, {
+            createIfMissing: true,
+            adminToken: providedAdminToken,
+            authHash: providedAuth,
+            optimistic: false
+          }).finally(() => {
+            if (inflightUpgradeRooms.get(normalizedRoomId) === createPromise) {
+              inflightUpgradeRooms.delete(normalizedRoomId);
+            }
+          });
+          if (!inflightUpgradeRooms.has(normalizedRoomId)) {
+            inflightUpgradeRooms.set(normalizedRoomId, createPromise);
+          }
+          const createdRoom = await createPromise;
+          await checkRoomAuth(createdRoom, bundle.failedAttempt || null);
+        }
       }
       if (isAuthenticated) {
         initialDrafts = bundle.drafts || [];
         inheritedColor = (bundle.presence || []).find(u => u.id === id)?.color || null;
         abuse = bundle.abuse ? { ...createDefaultAbuseState(), ...bundle.abuse } : createDefaultAbuseState();
-        abuseStates.set(`${room.id}:${id}`, abuse);
+        const abuseMapKey = `${room.id}:${id}`;
+        if (!abuseStates.has(abuseMapKey)) trimAbuseStatesIfNeeded();
+        abuseStates.set(abuseMapKey, abuse);
       }
     } else {
       await withRoomState(normalizedRoomId, checkRoomAuth, {
@@ -3680,6 +3757,9 @@ async function shutdownGracefully(signal) {
   shuttingDown = true;
   clearInterval(cleanupInterval);
   clearInterval(reconciliationInterval);
+  for (const state of presenceSyncStates.values()) {
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  }
   // Start the deadline before any Redis await: shutdown must also finish offline.
   const deadline = setTimeout(() => process.exit(0), 2000);
   deadline.unref();

@@ -291,8 +291,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=78/);
-  assert.match(html, /\/styles\.css\?v=78/);
+  assert.match(html, /\/app\.js\?v=79/);
+  assert.match(html, /\/styles\.css\?v=79/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -307,7 +307,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const status = await httpRequest({ path: '/api/status' });
   assert.equal(status.status, 200);
   assert.equal(status.headers['cache-control'], 'no-store');
-  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '78', protocol: 3, websocketPath: '/ws' });
+  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '79', protocol: 3, websocketPath: '/ws' });
   const normal = await httpRequest({ path: '/ws' });
   assert.equal(normal.status, 426);
   assert.equal(normal.headers['cache-control'], 'no-store');
@@ -317,7 +317,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
   t.after(() => client.close());
   const hello = await client.waitForMessage(m => m.type === 'hello');
-  assert.equal(hello.buildId, '78');
+  assert.equal(hello.buildId, '79');
   assert.match(hello.instanceId, /^[a-f0-9]{12}$/);
   const client2 = await connectWs('/ws?protocol=3&tabId=deployment-check-2', { Cookie });
   t.after(() => client2.close());
@@ -826,9 +826,9 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('v75 cache validation and admin-only bandwidth metrics', async () => {
-  const asset = await httpRequest({ path: '/app.js?v=78' });
+  const asset = await httpRequest({ path: '/app.js?v=79' });
   assert.match(asset.headers['cache-control'], /immutable/);
-  const unchanged = await httpRequest({ path: '/app.js?v=78', headers: { 'If-None-Match': asset.headers.etag } });
+  const unchanged = await httpRequest({ path: '/app.js?v=79', headers: { 'If-None-Match': asset.headers.etag } });
   assert.equal(unchanged.status, 304);
   assert.equal(unchanged.body.length, 0);
   const unversioned = await httpRequest({ path: '/app.js' });
@@ -839,7 +839,7 @@ test('v75 cache validation and admin-only bandwidth metrics', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.headers['cache-control'], 'no-store');
   const data = JSON.parse(metrics.body);
-  assert.equal(data.buildId, '78');
+  assert.equal(data.buildId, '79');
   assert.ok(data.traffic.outboundBytes > 0);
   assert.ok(data.memory.rss > 0);
 });
@@ -1138,13 +1138,13 @@ test('Service worker bypasses privileged endpoints and reuses immutable app asse
   for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
     const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
   }
-  const core = event('/app.js?v=78'); handler(core);
+  const core = event('/app.js?v=79'); handler(core);
   assert.equal(await (await core.result).text(), 'cached bundle');
   assert.equal(fetches, 0);
   const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
   assert.deepEqual(writes, ['/']);
   ctx.self.location.hostname = 'localhost';
-  const development = event('/app.js?v=78'); handler(development); await development.result;
+  const development = event('/app.js?v=79'); handler(development); await development.result;
   assert.equal(lastFetchOptions.cache, 'no-store');
 });
 
@@ -1770,4 +1770,63 @@ test('Offline reconnect syncs new messages, edits, deletions, pins, and updated 
   await a3.waitForMessage(m => m.type === 'syncComplete');
   assert.equal(a3.messages.some(m => m.type === 'history'), false);
   assert.equal(a3.messages.some(m => m.type === 'messagesSeen'), false);
+});
+
+test('Shared college NAT burst admits 220 concurrent connections without 429 or 503 and trusts CGNAT proxies', async t => {
+  const proxySource = fs.readFileSync(path.join(ROOT_DIR, 'server.js'), 'utf8');
+  const fnStart = proxySource.indexOf('function isTrustedProxyAddress(');
+  const fnEnd = proxySource.indexOf('// Developer admin secret', fnStart);
+  const proxyCtx = vm.createContext({});
+  vm.runInContext(proxySource.slice(fnStart, fnEnd), proxyCtx);
+  assert.equal(proxyCtx.isTrustedProxyAddress('100.64.12.5'), true);
+  assert.equal(proxyCtx.isTrustedProxyAddress('8.8.8.8'), false);
+  assert.equal(proxyCtx.getRequestIp({ socket: { remoteAddress: '100.64.12.5' }, headers: { 'cf-connecting-ip': '203.0.113.42' } }), '203.0.113.42');
+
+  const sockets = await Promise.all(Array.from({ length: 220 }, async (_, i) => {
+    const client = await connectWs(`/ws?protocol=3&bootstrap=1&room=public&tabId=clg-${i}`, {
+      'X-Forwarded-For': '198.51.100.10'
+    });
+    t.after(() => client.close());
+    await client.waitForMessage(m => m.type === 'hello');
+    client.sendJson({ type: 'sync', known: [] });
+    await client.waitForMessage(m => m.type === 'syncComplete');
+    return client;
+  }));
+  assert.equal(sockets.length, 220);
+});
+
+test('Client periodic watchdog ignores CONNECTING sockets and resets reconnectTimer cleanly', () => {
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'public/app.js'), 'utf8');
+  assert.match(source, /if\s*\(\s*isConnecting\s*\|\|\s*\(\s*socket\s*&&\s*socket\.readyState\s*===\s*WebSocket\.CONNECTING\s*\)\s*\)\s*return;/);
+  assert.match(source, /clearReconnectTimer\(\)/);
+  assert.match(source, /peopleList\.replaceChildren\(fragment\)/);
+
+  let intervalCb = null;
+  let closedCount = 0;
+  let reconnectCalls = 0;
+  const ctx = vm.createContext({
+    isAwaitingPassword: false,
+    intentionalDisconnect: false,
+    isConnecting: false,
+    isConnected: false,
+    reconnectTimer: null,
+    navigator: { onLine: true },
+    WebSocket: { CONNECTING: 0, OPEN: 1 },
+    socket: { readyState: 0, close() { closedCount++; } },
+    setInterval(fn) { intervalCb = fn; },
+    forceReconnect() { reconnectCalls++; },
+    console: { log() {} },
+    document: { addEventListener() {} },
+    window: { addEventListener() {} }
+  });
+  const blockStart = source.indexOf('// Periodic background watchdog:');
+  const blockEnd = source.indexOf('// Register Service Worker', blockStart);
+  vm.runInContext(source.slice(blockStart, blockEnd), ctx);
+  assert.equal(typeof intervalCb, 'function');
+  intervalCb();
+  assert.equal(reconnectCalls, 0);
+  assert.equal(closedCount, 0);
+  ctx.socket = null;
+  intervalCb();
+  assert.equal(reconnectCalls, 1);
 });
