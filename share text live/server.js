@@ -25,7 +25,7 @@ if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Con
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "79";
+const BUILD_ID = "80";
 const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
@@ -49,6 +49,9 @@ const MAX_MEDIA_POOL_BYTES  = 45 * 1024 * 1024;  // 45MB dedicated file/media po
 const MAX_TEXT_POOL_BYTES   = 5 * 1024 * 1024;   // 5MB dedicated chat/text reserve pool
 const MAX_ROOM_MESSAGES     = 200;               // Max 200 active text messages per room (rolling chat)
 const SERVER_CRITICAL_HEAP_BYTES = 450 * 1024 * 1024; // 450MB emergency circuit breaker
+const WS_PING_IDLE_MS = Math.max(20, Number(process.env.WS_PING_IDLE_MS || 45000));
+const WS_EVICT_IDLE_MS = Math.max(WS_PING_IDLE_MS + 20, Number(process.env.WS_EVICT_IDLE_MS || 75000));
+const CLEANUP_TICK_MS = Math.min(1000, Math.max(25, Math.floor(WS_PING_IDLE_MS / 2)));
 
 const MAX_WS_BUFFER_BYTES = 15 * 1024 * 1024; // 15MB max WebSocket frame/message buffer
 
@@ -119,7 +122,7 @@ const MAX_ABUSE_RECORDS = 10000;
 const ABUSE_TTL_MS = 15 * 60 * 1000;
 const MAX_TYPING_BYTES = 2048;
 const MAX_OUTGOING_BYTES = 64 * 1024 * 1024;
-const traffic = { inboundBytes: 0, outboundBytes: 0, byType: Object.create(null), throttled: 0, slowClients: 0, resumedMessages: 0 };
+const traffic = { inboundBytes: 0, outboundBytes: 0, byType: Object.create(null), throttled: 0, slowClients: 0, staleClients: 0, resumedMessages: 0 };
 // Bounded operational history: no message bodies, credentials or IP addresses.
 const adminActions = adminAudit.entries;
 const moderationReports = [];
@@ -145,7 +148,12 @@ function issueSession(req) {
   };
 }
 function recordAdminAction(action, room, outcome, actor = 'owner') {
-  adminAudit.record({ at: new Date().toISOString(), actor, action, room: String(room || '').slice(0, 128), outcome });
+  const entry = { at: new Date().toISOString(), actor, action, room: String(room || '').slice(0, 128), outcome };
+  adminAudit.record(entry);
+  if (clusterStore) {
+    return clusterStore.recordAuditEntry(entry).catch(() => {});
+  }
+  return Promise.resolve();
 }
 
 function createDefaultAbuseState() {
@@ -268,17 +276,27 @@ function allowAction(client, name, limit, windowMs) {
 }
 
 
-// Daily unique visitor tracking (resets each day)
+// Daily unique visitor tracking (UTC reset; salted HMAC hash, zero raw IPs stored)
 let dailyVisitors = new Set();
-let dailyVisitorDate = new Date().toDateString();
+let dailyVisitorDate = new Date().toISOString().slice(0, 10);
+
+function hashVisitorIp(ip, dateKey) {
+  const secret = `${activeSessionSecret}:${dateKey}`;
+  return crypto.createHmac('sha256', secret).update(String(ip || 'unknown')).digest('hex').slice(0, 32);
+}
 
 function trackVisitor(ip) {
-  const today = new Date().toDateString();
+  const today = new Date().toISOString().slice(0, 10);
   if (today !== dailyVisitorDate) {
     dailyVisitors = new Set();
     dailyVisitorDate = today;
   }
-  dailyVisitors.add(ip);
+  const visitorHash = hashVisitorIp(ip, today);
+  const isNewLocal = !dailyVisitors.has(visitorHash);
+  dailyVisitors.add(visitorHash);
+  if (clusterStore && isNewLocal) {
+    void clusterStore.trackDailyVisitor(today, visitorHash).catch(() => {});
+  }
 }
 
 const mimeTypes = {
@@ -1363,6 +1381,8 @@ function tryParseFrame(buffer) {
     frame = { type: "close" };
   } else if (opcode === 9) {
     frame = { type: "ping", payload };
+  } else if (opcode === 10) {
+    frame = { type: "pong" };
   } else if (opcode === 1 || opcode === 2 || opcode === 0) {
     frame = { type: "data", opcode, payload, fin };
   } else {
@@ -2153,6 +2173,227 @@ function verifyAdminToken(token) {
   return adminAuth.verify(token);
 }
 
+function computeRoomContentStats(messages) {
+  let fileCount = 0;
+  let totalBytes = 0;
+  for (const m of messages || []) {
+    const isFile = typeof m.isFile === 'boolean' ? m.isFile : Boolean(m.object || (m.text && m.text.length > 40000));
+    if (isFile) fileCount++;
+    totalBytes += m.object?.bytes || (m.text ? Buffer.byteLength(String(m.text), 'utf8') : 0);
+  }
+  return { fileCount, totalBytes };
+}
+
+async function getMergedAuditEntries() {
+  if (!clusterStore) return adminAudit.entries;
+  const clusterEntries = await clusterStore.listAuditEntries().catch(() => []);
+  const seen = new Set();
+  const merged = [];
+  for (const entry of [...adminAudit.entries, ...clusterEntries]) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sig = `${entry.at || ''}|${entry.actor || ''}|${entry.action || ''}|${entry.room || ''}|${entry.outcome || ''}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    merged.push(entry);
+  }
+  merged.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  return merged.slice(0, 100);
+}
+
+async function buildAdminSnapshot(actor = null) {
+  const now = Date.now();
+  const todayKey = new Date(now).toISOString().slice(0, 10);
+  const [reportsList, clusterRooms, clusterVisitorCount, auditEntries, clusterLatencyMs, r2ObjectsCount] = await Promise.all([
+    clusterStore ? clusterStore.listReports().catch(() => []) : Promise.resolve(moderationReports),
+    clusterStore ? clusterStore.listAdminRoomDetails().catch(() => []) : Promise.resolve(null),
+    clusterStore ? clusterStore.getDailyVisitorCount(todayKey).catch(() => dailyVisitors.size) : Promise.resolve(dailyVisitors.size),
+    getMergedAuditEntries(),
+    clusterStore ? clusterStore.pingLatencyMs().catch(() => null) : Promise.resolve(null),
+    clusterStore ? clusterStore.countR2Objects().catch(() => null) : Promise.resolve(null)
+  ]);
+
+  const rowsData = [];
+  let totalUsers = 0;
+  let publicUsers = 0;
+  let privateUsers = 0;
+  let publicRoomsCount = 0;
+  let privateRoomsCount = 0;
+  let idleRoomsCount = 0;
+  let totalMessages = 0;
+  let totalFiles = 0;
+  let totalContentBytes = 0;
+
+  if (clusterStore && Array.isArray(clusterRooms)) {
+    for (const s of clusterRooms) {
+      if (!s.exists && s.userCount === 0) continue;
+      const userCount = Number(s.userCount) || 0;
+      const msgCount = Number(s.msgCount) || 0;
+      const fileCount = Number(s.fileCount) || 0;
+      const totalBytes = Number(s.totalBytes) || 0;
+      const isPrivate = Boolean(s.isPrivate);
+      totalUsers += userCount;
+      if (isPrivate) {
+        privateRoomsCount++;
+        privateUsers += userCount;
+      } else {
+        publicRoomsCount++;
+        publicUsers += userCount;
+      }
+      if (userCount === 0) idleRoomsCount++;
+      totalMessages += msgCount;
+      totalFiles += fileCount;
+      totalContentBytes += totalBytes;
+      rowsData.push({
+        id: s.id,
+        isPrivate,
+        userCount,
+        msgCount,
+        fileCount,
+        totalBytes,
+        createdAt: s.createdAt || now,
+        lastActiveAt: s.lastActiveAt || s.createdAt || now,
+        sharingPausedUntil: s.sharingPausedUntil || 0
+      });
+    }
+  } else {
+    for (const [id, room] of rooms.entries()) {
+      const isPrivate = Boolean(room.adminToken);
+      const userCount = clientsInRoom(id).length;
+      const msgCount = room.messages ? room.messages.length : 0;
+      const { fileCount, totalBytes } = computeRoomContentStats(room.messages);
+      totalUsers += userCount;
+      if (isPrivate) {
+        privateRoomsCount++;
+        privateUsers += userCount;
+      } else {
+        publicRoomsCount++;
+        publicUsers += userCount;
+      }
+      if (userCount === 0) idleRoomsCount++;
+      totalMessages += msgCount;
+      totalFiles += fileCount;
+      totalContentBytes += totalBytes;
+      rowsData.push({
+        id,
+        isPrivate,
+        userCount,
+        msgCount,
+        fileCount,
+        totalBytes,
+        createdAt: room.createdAt || now,
+        lastActiveAt: room.lastActiveAt || room.createdAt || now,
+        sharingPausedUntil: room.sharingPausedUntil || 0
+      });
+    }
+  }
+
+  rowsData.sort((a, b) => (b.userCount - a.userCount) || ((b.lastActiveAt || 0) - (a.lastActiveAt || 0)) || a.id.localeCompare(b.id));
+
+  const memUsage = process.memoryUsage();
+  const heapLimitMB = Math.round(SERVER_CRITICAL_HEAP_BYTES / 1048576);
+  const heapLimitPercent = Math.min(100, Math.max(0, Math.round((memUsage.heapUsed / SERVER_CRITICAL_HEAP_BYTES) * 100)));
+  const rssMB = Number((memUsage.rss / 1048576).toFixed(1));
+  const heapUsedMB = Number((memUsage.heapUsed / 1048576).toFixed(1));
+  const heapTotalMB = Number((memUsage.heapTotal / 1048576).toFixed(1));
+
+  let failedLogins = 0;
+  for (const attempt of adminFailedAttempts.values()) {
+    failedLogins += (attempt.count || 0);
+  }
+  let activeMutes = 0;
+  for (const state of abuseStates.values()) {
+    if (state.mutedUntil > now) activeMutes++;
+  }
+  const openReports = reportsList.filter(r => r.status === 'open').length;
+  const todayVisitors = clusterStore ? Math.max(dailyVisitors.size, Number(clusterVisitorCount) || 0) : dailyVisitors.size;
+
+  const clusterStatsSnapshot = clusterStore
+    ? {
+        mode: 'valkey',
+        ready: clusterStore.isReady(),
+        prefix: clusterStore.prefix,
+        latencyMs: clusterLatencyMs,
+        ...clusterStore.stats,
+        reconciliation: reconciliationStats
+      }
+    : { mode: 'single', ready: true, prefix: null, latencyMs: null };
+
+  return {
+    buildId: BUILD_ID,
+    instanceId: INSTANCE_ID,
+    timestamp: now,
+    uptimeSeconds: process.uptime(),
+    connections: clients.size,
+    rooms: rowsData.length,
+    summary: {
+      totalUsers,
+      publicUsers,
+      privateUsers,
+      totalRooms: rowsData.length,
+      publicRooms: publicRoomsCount,
+      privateRooms: privateRoomsCount,
+      idleRooms: idleRoomsCount,
+      totalMessages,
+      totalFiles,
+      totalContentBytes,
+      openReports,
+      activeMutes,
+      failedLogins
+    },
+    visitors: {
+      today: todayVisitors,
+      date: todayKey,
+      source: clusterStore ? 'cluster' : 'memory'
+    },
+    roomList: rowsData,
+    reports: reportsList,
+    cluster: clusterStatsSnapshot,
+    memory: {
+      ...memUsage,
+      rssMB,
+      heapUsedMB,
+      heapTotalMB,
+      heapLimitBytes: SERVER_CRITICAL_HEAP_BYTES,
+      heapLimitMB,
+      heapLimitPercent
+    },
+    traffic: {
+      ...traffic,
+      byType: { ...traffic.byType }
+    },
+    security: {
+      antiSpamThreshold: '12 msg / 10s',
+      fileRateLimit: '15 file / 30s',
+      bufferFloodCap: '15MB',
+      wsPingIdleSec: Math.round(WS_PING_IDLE_MS / 1000),
+      wsEvictIdleSec: Math.round(WS_EVICT_IDLE_MS / 1000),
+      activeMutes,
+      failedLogins
+    },
+    adminActions: auditEntries,
+    auditPersistence: {
+      ...adminAudit.status(),
+      clusterShared: Boolean(clusterStore)
+    },
+    fileStorage: {
+      mode: r2Store ? 'r2' : 'memory',
+      objectsCount: r2ObjectsCount !== null ? r2ObjectsCount : totalFiles,
+      ...(r2Store ? r2Store.stats : {})
+    },
+    permissions: actor ? {
+      name: actor.name,
+      role: actor.role,
+      canBroadcast: adminAuth.can(actor, 'broadcast'),
+      canPause: adminAuth.can(actor, 'pauseSharing'),
+      canClear: adminAuth.can(actor, 'clearChat'),
+      canDelete: adminAuth.can(actor, 'deleteRoom'),
+      canEnter: adminAuth.can(actor, 'enterRoom'),
+      canResolve: adminAuth.can(actor, 'resolveReport'),
+      canPrune: adminAuth.can(actor, 'pruneRooms')
+    } : null
+  };
+}
+
 async function serveFile(req, res) {
   const pathname = (req.url || "/").split("?")[0] || "/";
   const requestedPath = pathname === "/" ? "/index.html" : pathname;
@@ -2199,24 +2440,13 @@ async function serveFile(req, res) {
 
   if (requestedPath === '/admin/metrics') {
     const cookies = parseCookies(req);
-    if (!verifyAdminToken(cookies.shareli_admin)) {
+    const actor = verifyAdminToken(cookies.shareli_admin);
+    if (!actor) {
       res.writeHead(403, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' }); res.end('Forbidden'); return;
     }
-    const clusterRooms = clusterStore ? await clusterStore.listRoomSummaries().catch(() => []) : null;
+    const snapshot = await buildAdminSnapshot(actor);
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({
-      buildId: BUILD_ID,
-      instanceId: INSTANCE_ID,
-      uptimeSeconds: process.uptime(),
-      connections: clients.size,
-      rooms: clusterRooms ? clusterRooms.length : rooms.size,
-      cluster: { mode: clusterStore ? 'valkey' : 'single', ready: clusterStore ? clusterStore.isReady() : true, ...(clusterStore ? { ...clusterStore.stats, reconciliation: reconciliationStats } : {}) },
-      memory: process.memoryUsage(),
-      traffic,
-      adminActions,
-      auditPersistence: adminAudit.status(),
-      fileStorage: { mode: r2Store ? 'r2' : 'memory', ...(r2Store ? r2Store.stats : {}) }
-    }));
+    res.end(JSON.stringify(snapshot));
     return;
   }
 
@@ -2361,11 +2591,17 @@ async function serveFile(req, res) {
         } else if (action === "pruneRooms") {
           let pruned = 0;
           if (clusterStore) {
-            const summaries = await clusterStore.listRoomSummaries();
-            for (const s of summaries) {
+            const details = await clusterStore.listAdminRoomDetails();
+            for (const s of details) {
+              if (!s.exists) {
+                if (!roomConnections.has(s.id) && s.userCount === 0) {
+                  await clusterStore.removeOrphanedRoom(s.id).catch(() => {});
+                  pruned++;
+                }
+                continue;
+              }
               if (s.id === "public") continue;
-              const users = await clusterStore.getMergedPresence(s.id).catch(() => []);
-              if (users.length === 0) {
+              if (s.userCount === 0) {
                 const ok = await withRoomState(s.id, async (room, ctx) => {
                   if (!room) return false;
                   const freshUsers = await clusterStore.getMergedPresence(s.id).catch(() => []);
@@ -2396,7 +2632,7 @@ async function serveFile(req, res) {
           }
         }
 
-        recordAdminAction(action, formData.get('room'), successMsg, actor.name);
+        await recordAdminAction(action, formData.get('room'), successMsg, actor.name);
         res.writeHead(302, { 'Location': `/admin?success=${encodeURIComponent(successMsg)}`, ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
         res.end();
       } catch {
@@ -2552,137 +2788,169 @@ async function serveFile(req, res) {
       return;
     }
     // Authenticated — show dashboard
-    const reportsList = clusterStore ? await clusterStore.listReports().catch(() => []) : moderationReports;
-    const rowsData = [];
-    let totalUsers = clusterStore ? 0 : clients.size;
-    let publicRoomsCount = 0;
-    let privateRoomsCount = 0;
-    let totalMessages = 0;
+    const snapshot = await buildAdminSnapshot(isAuthenticated);
+    const {
+      reports: reportsList,
+      roomList: rowsData,
+      summary,
+      visitors,
+      cluster: clusterInfo,
+      memory: memInfo,
+      traffic: trafficInfo,
+      security: secInfo,
+      adminActions: auditEntries,
+      auditPersistence,
+      fileStorage,
+      permissions: perms
+    } = snapshot;
 
-    if (clusterStore) {
-      const summaries = await clusterStore.listRoomSummaries().catch(() => []);
-      for (const s of summaries) {
-        const mergedUsers = await clusterStore.getMergedPresence(s.id).catch(() => []);
-        const userCount = mergedUsers.length;
-        const msgCount = s.msgCount || 0;
-        const isPrivate = Boolean(s.isPrivate);
-        totalUsers += userCount;
-        if (isPrivate) privateRoomsCount++;
-        else publicRoomsCount++;
-        totalMessages += msgCount;
-        rowsData.push({ id: s.id, isPrivate, userCount, msgCount, createdAt: s.createdAt, sharingPausedUntil: s.sharingPausedUntil || 0 });
-      }
-    } else {
-      for (const [id, room] of rooms.entries()) {
-        const isPrivate = Boolean(room.adminToken);
-        const userCount = clientsInRoom(id).length;
-        const msgCount = room.messages ? room.messages.length : 0;
-        if (isPrivate) privateRoomsCount++;
-        else publicRoomsCount++;
-        totalMessages += msgCount;
-        rowsData.push({ id, isPrivate, userCount, msgCount, createdAt: room.createdAt, sharingPausedUntil: room.sharingPausedUntil || 0 });
-      }
-    }
-    const totalRooms = rowsData.length;
+    const { totalUsers, publicUsers, privateUsers, totalRooms, publicRooms: publicRoomsCount, privateRooms: privateRoomsCount, idleRooms: idleRoomsCount, totalMessages, totalFiles, totalContentBytes, openReports, activeMutes, failedLogins } = summary;
+    const { rssMB, heapUsedMB, heapLimitMB, heapLimitPercent } = memInfo;
+    const todayVisitors = visitors.today;
 
-    const todayVisitors = dailyVisitors.size;
-    const uptime = process.uptime();
+    const uptime = snapshot.uptimeSeconds;
     const days = Math.floor(uptime / 86400);
     const hours = Math.floor((uptime % 86400) / 3600);
     const minutes = Math.floor((uptime % 3600) / 60);
     const uptimeStr = days > 0 ? `${days}d ${hours}h ${minutes}m` : `${hours}h ${minutes}m`;
-    const memUsage = process.memoryUsage();
-    const memMB = (memUsage.rss / 1024 / 1024).toFixed(1);
-    const heapUsedMB = (memUsage.heapUsed / 1024 / 1024).toFixed(1);
-    const heapTotalMB = (memUsage.heapTotal / 1024 / 1024).toFixed(1);
-    const heapPercent = Math.min(100, Math.round((memUsage.heapUsed / memUsage.heapTotal) * 100));
-    const userPercent = Math.min(100, Math.round((totalUsers / MAX_TOTAL_CONNECTIONS) * 100));
 
-    let failedLogins = 0;
-    for (const attempt of adminFailedAttempts.values()) {
-      failedLogins += (attempt.count || 0);
-    }
-
-    const now = Date.now();
-    let activeMutes = 0;
-    for (const state of abuseStates.values()) {
-      if (state.mutedUntil > now) activeMutes++;
-    }
-
-    const successParam = urlParams.searchParams.get("success");
-    let successBanner = "";
-    if (successParam === 'paused' || successParam === 'resumed') {
-      successBanner = `<div class="alert-success">Sharing ${successParam === 'paused' ? 'paused for 10 minutes. Existing messages are preserved.' : 'resumed.'}</div>`;
-    } else if (successParam === "broadcasted") {
-      successBanner = '<div class="alert-success">📢 Global announcement has been broadcasted to all active rooms!</div>';
-    } else if (successParam === "deleted") {
-      successBanner = '<div class="alert-success">🗑️ The room was successfully terminated and closed.</div>';
-    } else if (successParam === "cleared") {
-      successBanner = '<div class="alert-success">🧹 All messages in the room were successfully cleared.</div>';
-    } else if (successParam && successParam.startsWith("pruned_")) {
-      const count = Number.parseInt(successParam.split("_")[1], 10) || 0;
-      successBanner = `<div class="alert-success">✂️ Successfully pruned ${count} inactive empty rooms.</div>`;
-    } else if (successParam) {
-      successBanner = '<div class="alert-success">✅ Action executed successfully.</div>';
-    }
-
-    // Escape HTML to prevent XSS in admin dashboard
     const escHtml = (str) => String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     const csrfToken = escHtml(generateAdminCsrfToken(cookies.shareli_admin));
 
-    // Relative time helper
-    function timeAgo(ts) {
+    const formatBytes = (bytes) => {
+      const n = Number(bytes) || 0;
+      if (n < 1024) return `${n} B`;
+      if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+      if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
+      return `${(n / 1073741824).toFixed(2)} GB`;
+    };
+    const timeAgo = (ts) => {
       if (!ts) return '—';
-      const diff = Date.now() - ts;
-      const sec = Math.floor(diff / 1000);
+      const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
       if (sec < 60) return `${sec}s ago`;
       const min = Math.floor(sec / 60);
       if (min < 60) return `${min}m ago`;
       const hr = Math.floor(min / 60);
       if (hr < 24) return `${hr}h ago`;
-      const d = Math.floor(hr / 24);
-      return `${d}d ago`;
+      return `${Math.floor(hr / 24)}d ago`;
+    };
+    const displayRoomId = (id) => {
+      const s = String(id || '');
+      return s.length > 22 ? `${s.slice(0, 12)}…${s.slice(-6)}` : s;
+    };
+
+    const SVG = {
+      external: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+      refresh: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+      logout: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>',
+      users: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+      rooms: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>',
+      storage: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
+      globe: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+      activity: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+      cpu: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>',
+      copy: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+      search: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+      shield: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+      megaphone: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>',
+      wrench: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+      check: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>'
+    };
+
+    const successParam = urlParams.searchParams.get("success");
+    let successBanner = "";
+    if (successParam) {
+      let bannerText = "Action executed successfully.";
+      if (successParam === 'paused') bannerText = 'Sharing paused for 10 minutes. Existing messages remain intact.';
+      else if (successParam === 'resumed') bannerText = 'Room sharing resumed.';
+      else if (successParam === 'broadcasted') bannerText = 'Global announcement delivered to all connected sessions.';
+      else if (successParam === 'deleted') bannerText = 'Room terminated and removed from active storage.';
+      else if (successParam === 'cleared') bannerText = 'Room history cleared.';
+      else if (successParam === 'resolved') bannerText = 'Report marked resolved.';
+      else if (successParam === 'muted') bannerText = 'Reported sender restricted for 10 minutes.';
+      else if (successParam === 'already_reviewed') bannerText = 'Report was already reviewed.';
+      else if (successParam.startsWith('pruned_')) {
+        const count = Number.parseInt(successParam.split('_')[1], 10) || 0;
+        bannerText = `Pruned ${count} inactive empty or orphaned room${count === 1 ? '' : 's'}.`;
+      }
+      successBanner = `<div class="alert-success" role="status">${SVG.check}<span>${escHtml(bannerText)}</span></div>`;
     }
 
-    const roomRows = rowsData.map(({ id, isPrivate, userCount, msgCount, createdAt, sharingPausedUntil }) => {
-      const created = timeAgo(createdAt);
-      const typeLabel = isPrivate ? 'private' : 'public';
-      const typeBadge = isPrivate 
-        ? '<span class="badge-pill pill-private">🔒 Private E2EE</span>'
-        : '<span class="badge-pill pill-public">🌐 Public</span>';
+    const heapBarClass = heapLimitPercent >= 85 ? 'bar-crit' : heapLimitPercent >= 65 ? 'bar-warn' : 'bar-ok';
+    const clusterCacheTotal = clusterStore ? ((clusterInfo.cacheHits || 0) + (clusterInfo.cacheMisses || 0)) : 0;
+    const cacheHitPct = clusterCacheTotal > 0 ? Math.round(((clusterInfo.cacheHits || 0) / clusterCacheTotal) * 100) : 100;
 
+    const roomRows = rowsData.map(({ id, isPrivate, userCount, msgCount, fileCount, totalBytes, createdAt, lastActiveAt, sharingPausedUntil }) => {
+      const created = timeAgo(createdAt);
+      const lastActive = timeAgo(lastActiveAt);
+      const typeLabel = isPrivate ? 'private' : 'public';
+      const paused = sharingPausedUntil > Date.now();
+      const typeBadge = isPrivate
+        ? '<span class="badge-pill pill-private">Private E2EE</span>'
+        : '<span class="badge-pill pill-public">Public</span>';
+      const pausedBadge = paused ? '<span class="badge-pill pill-warn">Paused</span>' : '';
       const userBadge = userCount > 0
         ? `<span class="badge-pill pill-online"><span class="dot-online"></span>${userCount} online</span>`
-        : `<span class="badge-pill pill-muted">0 users</span>`;
+        : '<span class="badge-pill pill-muted">0 idle</span>';
 
       const enterBtn = !isPrivate
-        ? `<a href="/admin/enter?room=${encodeURIComponent(id)}" class="btn-table-action btn-enter" title="Enter room as Dev Admin">▶ Enter</a>`
+        ? `<a href="/admin/enter?room=${encodeURIComponent(id)}" class="btn-table-action btn-enter" title="Enter room as Dev Admin">Enter</a>`
         : '';
+      const pauseBtn = `<form method="POST" action="/admin/action" class="inline-form"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${paused ? 'resumeSharing' : 'pauseSharing'}"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" class="btn-table-action btn-clear" data-confirm="${paused ? 'Resume sharing in this room?' : 'Pause new messages, files and edits for 10 minutes? Existing messages remain readable.'}">${paused ? 'Resume' : 'Pause 10m'}</button></form>`;
       const clearBtn = msgCount > 0
-        ? `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="clearChat"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Clear all ${msgCount} messages in room '${escHtml(id)}'?" class="btn-table-action btn-clear" title="Clear messages">⟳ Clear</button></form>`
+        ? `<form method="POST" action="/admin/action" class="inline-form"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="clearChat"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Clear all ${msgCount} messages in room '${escHtml(id)}'?" class="btn-table-action btn-clear">Clear</button></form>`
         : '';
       const deleteBtn = id !== 'public'
-        ? `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="deleteRoom"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Terminate room '${escHtml(id)}'? All connected users will be disconnected." class="btn-table-action btn-delete" title="Terminate room">✕ Delete</button></form>`
+        ? `<form method="POST" action="/admin/action" class="inline-form"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="deleteRoom"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" data-confirm="Terminate room '${escHtml(id)}'? All connected users will be disconnected." class="btn-table-action btn-delete">Delete</button></form>`
         : '';
+      const actions = [perms.canEnter && enterBtn, perms.canPause && pauseBtn, perms.canClear && clearBtn, perms.canDelete && deleteBtn].filter(Boolean).join('');
 
-      const paused = sharingPausedUntil > Date.now();
-      const pauseBtn = `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${paused ? 'resumeSharing' : 'pauseSharing'}"><input type="hidden" name="room" value="${escHtml(id)}"><button type="submit" class="btn-table-action btn-clear" data-confirm="${paused ? 'Resume sharing in this room?' : 'Pause new messages, files and edits for 10 minutes? Existing messages will remain available.'}">${paused ? 'Resume sharing' : 'Pause 10 min'}</button></form>`;
-      const actions = [adminAuth.can(isAuthenticated, 'enterRoom') && enterBtn, adminAuth.can(isAuthenticated, 'pauseSharing') && pauseBtn, adminAuth.can(isAuthenticated, 'clearChat') && clearBtn, adminAuth.can(isAuthenticated, 'deleteRoom') && deleteBtn].filter(Boolean).join(' ');
-
-      return `<tr data-room-id="${escHtml(id)}" data-room-type="${typeLabel}">
+      return `<tr data-room-id="${escHtml(id)}" data-room-type="${typeLabel}" data-users="${userCount}" data-messages="${msgCount}" data-files="${fileCount}" data-bytes="${totalBytes}" data-created="${createdAt}" data-active="${lastActiveAt}" data-paused="${paused ? '1' : '0'}">
         <td>
           <div class="room-id-cell">
-            <code class="room-id-text">${escHtml(id)}</code>
-            <button type="button" class="copy-room-id" data-room="${escHtml(id)}" title="Copy Room ID">📋</button>
+            <code class="room-id-text" title="${escHtml(id)}">${escHtml(displayRoomId(id))}</code>
+            <button type="button" class="copy-room-id" data-room="${escHtml(id)}" title="Copy full Room ID (${escHtml(id)})" aria-label="Copy room ID ${escHtml(id)}">${SVG.copy}</button>
           </div>
         </td>
-        <td>${typeBadge}${paused ? '<span class="badge-pill pill-muted">Sharing paused</span>' : ''}</td>
-        <td style="text-align:center">${userBadge}</td>
-        <td style="text-align:center"><span class="badge-count">${msgCount}</span></td>
-        <td style="text-align:center;color:#9ba1a6;font-size:0.8rem">${created}</td>
-        <td style="text-align:center">${actions || '<span style="color:#6b7280;font-size:0.8rem">—</span>'}</td>
+        <td><div class="type-cell">${typeBadge}${pausedBadge}</div></td>
+        <td class="num-cell">${userBadge}</td>
+        <td class="content-cell"><strong>${msgCount}</strong> <span class="muted-sub">msgs · ${fileCount} files · ${formatBytes(totalBytes)}</span></td>
+        <td class="activity-cell"><div>${lastActive}</div><div class="muted-sub">Created ${created}</div></td>
+        <td class="actions-cell"><div class="row-actions">${actions || '<span class="muted-sub">Read-only</span>'}</div></td>
       </tr>`;
-    }).join("");
+    }).join('');
+
+    const trafficRowsHtml = Object.entries(trafficInfo.byType)
+      .sort((a, b) => b[1] - a[1])
+      .map(([type, bytes]) => {
+        const pct = trafficInfo.outboundBytes ? Math.min(100, (100 * bytes / trafficInfo.outboundBytes)) : 0;
+        return `<tr>
+          <td><code>${escHtml(type)}</code></td>
+          <td class="num-cell">${(bytes / 1048576).toFixed(2)} MiB</td>
+          <td><div class="share-cell"><div class="share-bar-bg"><div class="share-bar-fill" style="width:${pct.toFixed(1)}%"></div></div><span>${pct.toFixed(1)}%</span></div></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="3" class="empty-cell">No WebSocket outbound traffic recorded since boot.</td></tr>';
+
+    const reportsRowsHtml = reportsList.map(r => {
+      const actionForms = r.status === 'open' && perms.canResolve
+        ? ['resolveReport', 'muteReportedUser'].map(action => `<form method="POST" action="/admin/action" class="inline-form"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="report" value="${escHtml(r.id)}"><button class="btn-table-action btn-clear" data-confirm="${action === 'muteReportedUser' ? 'Restrict this sender in this room for 10 minutes? Reports are unverified.' : 'Mark this report resolved?'}">${action === 'muteReportedUser' ? 'Mute 10m' : 'Resolve'}</button></form>`).join('')
+        : `<span class="muted-sub">${escHtml(r.status === 'open' ? 'Read-only access' : 'Reviewed')}</span>`;
+      return `<tr>
+        <td>${escHtml(r.at)}</td>
+        <td><code>${escHtml(r.room)}</code><div class="muted-sub">${escHtml(r.messageId)}</div></td>
+        <td>${escHtml(r.reason)}</td>
+        <td><span class="badge-pill ${r.status === 'open' ? 'pill-warn' : 'pill-muted'}">${escHtml(r.status)}</span></td>
+        <td><div class="row-actions">${actionForms}</div></td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="5" class="empty-cell">No reports received.</td></tr>';
+
+    const auditRowsHtml = auditEntries.map(entry => `<tr>
+      <td>${escHtml(entry.at)}</td>
+      <td><span class="badge-pill pill-muted">${escHtml(entry.actor)}</span></td>
+      <td><code>${escHtml(entry.action)}</code></td>
+      <td><code>${escHtml(entry.room || 'All rooms')}</code></td>
+      <td>${escHtml(entry.outcome)}</td>
+    </tr>`).join('') || '<tr><td colspan="5" class="empty-cell">No admin actions recorded yet.</td></tr>';
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -2690,361 +2958,276 @@ async function serveFile(req, res) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Shareli — Admin Control Center</title>
-  <noscript><meta http-equiv="refresh" content="30"></noscript>
-  <style>
-    *{box-sizing:border-box;margin:0;padding:0}
-    body{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#0c0d14;color:#f3f4f8;padding:24px 28px;min-height:100vh;-webkit-font-smoothing:antialiased}
-    
-    /* Top Header Bar */
-    .admin-navbar{display:flex;align-items:center;justify-content:space-between;padding-bottom:20px;border-bottom:1px solid rgba(255,255,255,0.08);margin-bottom:24px;flex-wrap:wrap;gap:16px}
-    .brand-group{display:flex;align-items:center;gap:12px}
-    .logo-badge{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:1.1rem;box-shadow:0 4px 16px rgba(99,102,241,0.35)}
-    .brand-title{font-size:1.3rem;font-weight:800;letter-spacing:-0.02em;display:flex;align-items:center;gap:8px}
-    .dev-badge{background:rgba(99,102,241,0.18);border:1px solid rgba(99,102,241,0.35);color:#a5b4fc;font-size:0.68rem;font-weight:800;padding:2px 8px;border-radius:6px;letter-spacing:0.04em}
-    .live-status{display:inline-flex;align-items:center;gap:6px;font-size:0.75rem;font-weight:600;color:#10b981;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.25);padding:3px 10px;border-radius:20px}
-    .live-dot{width:7px;height:7px;border-radius:50%;background:#10b981;box-shadow:0 0 8px #10b981;animation:pulse 2s infinite}
-    @keyframes pulse{0%{opacity:1;transform:scale(1)}50%{opacity:0.4;transform:scale(0.85)}100%{opacity:1;transform:scale(1)}}
-    
-    .nav-actions{display:flex;align-items:center;gap:10px}
-    .btn-nav{display:inline-flex;align-items:center;gap:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);color:#e2e8f0;font-size:0.8rem;font-weight:600;padding:7px 14px;border-radius:8px;text-decoration:none;transition:all 0.15s}
-    .btn-nav:hover{background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2)}
-    .btn-nav.danger{color:#fca5a5;border-color:rgba(239,68,68,0.3);background:rgba(239,68,68,0.08)}
-    .btn-nav.danger:hover{background:rgba(239,68,68,0.18);border-color:rgba(239,68,68,0.5)}
-
-    /* Alert Success Banner */
-    .alert-success{background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.3);color:#6ee7b7;padding:12px 18px;border-radius:10px;margin-bottom:24px;font-size:0.88rem;font-weight:600;display:flex;align-items:center;gap:8px}
-
-    /* KPI Metrics Grid */
-    .metrics-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:28px}
-    .metric-card{background:#151622;border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;gap:6px;position:relative;overflow:hidden;transition:border-color 0.2s}
-    .metric-card:hover{border-color:rgba(99,102,241,0.4)}
-    .metric-header{display:flex;justify-content:space-between;align-items:center}
-    .metric-label{font-size:0.72rem;font-weight:700;color:#9ba1a6;text-transform:uppercase;letter-spacing:0.05em}
-    .metric-icon{font-size:1.1rem;opacity:0.8}
-    .metric-value{font-size:1.9rem;font-weight:800;color:#f3f4f8;letter-spacing:-0.03em}
-    .metric-sub{font-size:0.75rem;color:#818cf8;font-weight:500}
-    .progress-bar-bg{width:100%;height:4px;background:rgba(255,255,255,0.08);border-radius:2px;margin-top:6px;overflow:hidden}
-    .progress-bar-fill{height:100%;background:linear-gradient(90deg,#6366f1,#10b981);border-radius:2px}
-
-    /* Two-Column Dashboard Layout */
-    .dashboard-layout{display:grid;grid-template-columns:1fr 340px;gap:24px;align-items:start}
-    @media (max-width: 992px){.dashboard-layout{grid-template-columns:1fr}}
-
-    /* Main Section: Active Rooms Table */
-    .rooms-card{background:#151622;border:1px solid rgba(255,255,255,0.07);border-radius:14px;overflow:hidden}
-    .rooms-header{padding:18px 20px;border-bottom:1px solid rgba(255,255,255,0.07);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
-    .rooms-title{font-size:1.05rem;font-weight:700}
-    .filter-tabs{display:flex;background:#0e0f18;padding:3px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);gap:2px}
-    .filter-tab{background:transparent;border:none;color:#9ba1a6;font-size:0.75rem;font-weight:600;padding:5px 12px;border-radius:6px;cursor:pointer;transition:all 0.15s}
-    .filter-tab.active{background:#6366f1;color:#fff}
-    
-    .search-row{padding:12px 20px;background:rgba(0,0,0,0.15);border-bottom:1px solid rgba(255,255,255,0.05)}
-    .search-input{width:100%;background:#0e0f18;border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px 14px;color:#f3f4f8;font-size:0.85rem;outline:none;transition:border-color 0.15s}
-    .search-input:focus{border-color:#6366f1}
-
-    .table-container{overflow-x:auto}
-    table{width:100%;border-collapse:collapse;text-align:left}
-    thead{background:#11121c}
-    th{padding:12px 16px;font-size:0.72rem;font-weight:700;color:#9ba1a6;text-transform:uppercase;letter-spacing:0.05em;border-bottom:1px solid rgba(255,255,255,0.06)}
-    td{padding:12px 16px;border-bottom:1px solid rgba(255,255,255,0.04);font-size:0.85rem}
-    tr:hover td{background:rgba(255,255,255,0.02)}
-    
-    .room-id-cell{display:flex;align-items:center;gap:8px}
-    .room-id-text{font-family:ui-monospace,SFMono-Regular,monospace;color:#e0e7ff;font-weight:600;font-size:0.82rem}
-    .copy-room-id{background:transparent;border:none;cursor:pointer;font-size:0.85rem;opacity:0.6;transition:opacity 0.15s;padding:2px 4px;border-radius:4px}
-    .copy-room-id:hover{opacity:1;background:rgba(255,255,255,0.08)}
-    .copy-room-id.copied{color:#10b981;opacity:1;font-size:0.75rem;font-weight:700}
-
-    /* Badges */
-    .badge-pill{display:inline-flex;align-items:center;gap:5px;font-size:0.72rem;font-weight:700;padding:2px 8px;border-radius:20px;white-space:nowrap}
-    .pill-public{background:rgba(14,165,233,0.12);color:#38bdf8;border:1px solid rgba(14,165,233,0.25)}
-    .pill-private{background:rgba(168,85,247,0.12);color:#c084fc;border:1px solid rgba(168,85,247,0.25)}
-    .pill-online{background:rgba(16,185,129,0.12);color:#34d399;border:1px solid rgba(16,185,129,0.25)}
-    .dot-online{width:5px;height:5px;border-radius:50%;background:#34d399;box-shadow:0 0 5px #34d399}
-    .pill-muted{background:rgba(255,255,255,0.04);color:#9ba1a6;border:1px solid rgba(255,255,255,0.08)}
-    .badge-count{font-weight:700;color:#f3f4f8;background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:10px;font-size:0.75rem}
-
-    /* Action Buttons in Table */
-    .btn-table-action{display:inline-block;padding:3px 8px;border-radius:6px;font-size:0.74rem;font-weight:600;text-decoration:none;transition:all 0.15s;margin:0 2px;cursor:pointer;font-family:inherit;line-height:1.3}
-    .btn-enter{color:#34d399;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.25)}
-    .btn-enter:hover{background:rgba(16,185,129,0.2)}
-    .btn-clear{color:#fbbf24;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.25)}
-    .btn-clear:hover{background:rgba(245,158,11,0.2)}
-    .btn-delete{color:#f87171;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25)}
-    .btn-delete:hover{background:rgba(239,68,68,0.2)}
-
-    /* Side Column Cards */
-    .side-stack{display:flex;flex-direction:column;gap:20px}
-    .tool-card{background:#151622;border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:20px}
-    .tool-title{font-size:0.92rem;font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:8px}
-    .tool-desc{font-size:0.76rem;color:#9ba1a6;line-height:1.4;margin-bottom:14px}
-    
-    /* Broadcast Form */
-    .broadcast-textarea{width:100%;padding:10px 12px;background:#0e0f18;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#f3f4f8;font-size:0.82rem;font-family:inherit;resize:vertical;outline:none;transition:border-color 0.15s}
-    .broadcast-textarea:focus{border-color:#6366f1}
-    .broadcast-row{display:flex;justify-content:space-between;align-items:center;margin-top:8px}
-    .counter{font-size:0.72rem;color:#9ba1a6}
-    .btn-broadcast{background:linear-gradient(135deg,#6366f1,#8b5cf6);border:none;color:#fff;font-size:0.78rem;font-weight:700;padding:7px 14px;border-radius:8px;cursor:pointer;transition:opacity 0.15s}
-    .btn-broadcast:hover{opacity:0.9}
-
-    /* Maintenance Actions */
-    .quick-actions{display:flex;flex-direction:column;gap:8px}
-    .btn-quick{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);color:#e2e8f0;font-size:0.78rem;font-weight:600;padding:9px;border-radius:8px;text-decoration:none;transition:all 0.15s;cursor:pointer;font-family:inherit}
-    .btn-quick:hover{background:rgba(255,255,255,0.07);border-color:rgba(255,255,255,0.15)}
-    .btn-quick.danger{color:#fca5a5;border-color:rgba(239,68,68,0.25);background:rgba(239,68,68,0.06)}
-    .btn-quick.danger:hover{background:rgba(239,68,68,0.15);border-color:rgba(239,68,68,0.4)}
-
-    /* Telemetry List */
-    .telemetry-list{display:flex;flex-direction:column;gap:10px}
-    .telemetry-item{display:flex;justify-content:space-between;align-items:center;font-size:0.76rem}
-    .telemetry-label{color:#9ba1a6}
-    .telemetry-val{color:#f3f4f8;font-weight:600;font-family:ui-monospace,SFMono-Regular,monospace}
-
-    /* Footer & Auto-Refresh */
-    .admin-footer{margin-top:32px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.06);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;font-size:0.78rem;color:#9ba1a6}
-    .refresh-ctrl{display:inline-flex;align-items:center;gap:8px}
-    .btn-ghost-sm{background:transparent;border:1px solid rgba(255,255,255,0.1);color:#9ba1a6;font-size:0.72rem;padding:3px 8px;border-radius:6px;cursor:pointer;transition:all 0.15s}
-    .btn-ghost-sm:hover{background:rgba(255,255,255,0.06);color:#f3f4f8}
-    .btn-ghost-sm.paused{background:rgba(245,158,11,0.15);color:#fbbf24;border-color:rgba(245,158,11,0.3)}
-  </style>
-  <link rel="stylesheet" href="/admin.css?v=79">
+  <link rel="stylesheet" href="/admin.css?v=${BUILD_ID}">
+  <noscript>
+    <meta http-equiv="refresh" content="30">
+    <style>.tab-panel{display:block!important}.js-only{display:none!important}</style>
+  </noscript>
 </head>
 <body>
-  <!-- Header Bar -->
   <header class="admin-navbar">
     <div class="brand-group">
       <div class="logo-badge">S</div>
-      <div>
+      <div class="brand-meta">
         <div class="brand-title">
-          SHARELI <span class="dev-badge">DEV ADMIN</span>
+          <span>Shareli Control Center</span>
+          <span class="role-badge">${escHtml(isAuthenticated.role)}</span>
+          <span class="build-badge">v${BUILD_ID}</span>
         </div>
+        <div class="brand-sub">Signed in as ${escHtml(isAuthenticated.name)} · Instance <code>${escHtml(INSTANCE_ID)}</code></div>
       </div>
-      <span class="live-status"><span class="live-dot"></span> SERVER ONLINE</span>
     </div>
     <div class="nav-actions">
-      <a href="/" target="_blank" class="btn-nav" title="Open Public App">🌐 Public App</a>
-      <a href="/admin" class="btn-nav" title="Refresh Dashboard">⟳ Refresh</a>
-      <a href="/admin/logout" class="btn-nav danger" title="Sign Out">🚪 Sign Out</a>
+      <span id="live-pill" class="live-status"><span class="live-dot"></span><span id="live-label">Live · 15s sync</span></span>
+      <button type="button" id="sync-now-btn" class="btn-nav js-only">${SVG.refresh}<span>Sync</span></button>
+      <a href="/" target="_blank" rel="noopener" class="btn-nav">${SVG.external}<span>Public App</span></a>
+      <a href="/admin/logout" class="btn-nav danger">${SVG.logout}<span>Sign Out</span></a>
     </div>
   </header>
 
-  <section class="overview-heading">
-    <div><p class="eyebrow">OPERATIONS / OVERVIEW</p><h1>Control center</h1><p>Monitor delivery, review reports and manage your service.</p></div>
-    <div class="account-label">Signed in as ${escHtml(isAuthenticated.name)}<span>${escHtml(isAuthenticated.role)} access · Build ${BUILD_ID}</span></div>
-  </section>
-  <section class="deployment-strip" aria-label="Deployment status">
-    <div><strong>Backend v${BUILD_ID}</strong><span>Protocol 3 · /ws · ${r2Store ? 'R2 files' : 'Memory files'} · ${clusterStore ? 'Cluster: Valkey/Redis' : 'Single process'}</span></div>
-    <div><strong>${reportsList.filter(r => r.status === 'open').length} open reports</strong><span>Metadata only · review required</span></div>
-    <div><strong>${adminAudit.status().error ? 'Audit needs attention' : adminAudit.status().configured ? 'Audit file configured' : 'Audit in memory'}</strong><span>${adminAudit.status().configured ? 'Check persistent disk retention' : 'History resets on restart'}</span></div>
-    <a class="btn-nav" href="/api/status" target="_blank" rel="noopener">Check backend status ↗</a>
-  </section>
-  <nav class="section-nav" aria-label="Dashboard sections"><a href="#traffic">Traffic</a><a href="#reports">Reports</a><a href="#rooms">Rooms</a><a href="#operations">Operations</a></nav>
-  ${successBanner}
+  <main class="admin-shell" id="admin-root"
+    data-csrf="${csrfToken}"
+    data-can-broadcast="${perms.canBroadcast ? '1' : '0'}"
+    data-can-pause="${perms.canPause ? '1' : '0'}"
+    data-can-clear="${perms.canClear ? '1' : '0'}"
+    data-can-delete="${perms.canDelete ? '1' : '0'}"
+    data-can-enter="${perms.canEnter ? '1' : '0'}"
+    data-can-resolve="${perms.canResolve ? '1' : '0'}"
+    data-can-prune="${perms.canPrune ? '1' : '0'}">
 
-  <!-- 6 Metrics Cards -->
-  <section class="metrics-grid">
-    <div class="metric-card">
-      <div class="metric-header">
-        <span class="metric-label">Active Users</span>
-        <span class="metric-icon">👥</span>
+    ${successBanner}
+
+    <section class="env-strip" aria-label="System health and cluster status">
+      <div class="env-item">
+        <span class="env-label">Runtime</span>
+        <strong id="env-runtime-title">Backend v${BUILD_ID} · Proto 3</strong>
+        <span class="env-sub" id="env-runtime-sub">${clusterStore ? `Cluster: Valkey/Redis (${escHtml(clusterInfo.prefix)}) · ${clusterInfo.latencyMs !== null ? `${clusterInfo.latencyMs}ms RTT` : 'Connected'}` : 'Single process'} · Node ${escHtml(process.version)}</span>
       </div>
-      <div class="metric-value">${totalUsers}</div>
-      <div class="metric-sub">${userPercent}% of ${MAX_TOTAL_CONNECTIONS} limit</div>
-      <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${userPercent}%"></div></div>
-    </div>
-
-    <div class="metric-card">
-      <div class="metric-header">
-        <span class="metric-label">Active Rooms</span>
-        <span class="metric-icon">🚪</span>
+      <div class="env-item">
+        <span class="env-label">Storage &amp; Files</span>
+        <strong id="env-storage-title">${r2Store ? 'Cloudflare R2 + Valkey' : 'Memory Ephemeral'}</strong>
+        <span class="env-sub" id="env-storage-sub">${fileStorage.objectsCount} tracked objects · ${formatBytes(totalContentBytes)}</span>
       </div>
-      <div class="metric-value">${totalRooms}</div>
-      <div class="metric-sub">${publicRoomsCount} Public · ${privateRoomsCount} Private</div>
-    </div>
-
-    <div class="metric-card">
-      <div class="metric-header">
-        <span class="metric-label">Messages in Memory</span>
-        <span class="metric-icon">💬</span>
+      <div class="env-item">
+        <span class="env-label">Cache &amp; Audit</span>
+        <strong id="env-cache-title">${clusterStore ? `${cacheHitPct}% cluster cache hit` : 'Local memory store'}</strong>
+        <span class="env-sub" id="env-cache-sub">${clusterStore ? `Shared Valkey audit · ${reconciliationStats.runs} sync runs` : (auditPersistence.configured ? 'File + memory audit' : 'In-memory audit (resets on boot)')}</span>
       </div>
-      <div class="metric-value">${totalMessages}</div>
-      <div class="metric-sub">Temporary ephemeral storage</div>
-    </div>
-
-    <div class="metric-card">
-      <div class="metric-header">
-        <span class="metric-label">Today's Visitors</span>
-        <span class="metric-icon">📅</span>
-      </div>
-      <div class="metric-value">${todayVisitors}</div>
-      <div class="metric-sub">Unique daily IPs (UTC reset)</div>
-    </div>
-
-    <div class="metric-card">
-      <div class="metric-header">
-        <span class="metric-label">Server Uptime</span>
-        <span class="metric-icon">⏱️</span>
-      </div>
-      <div class="metric-value" style="font-size:1.5rem;padding-top:4px">${uptimeStr}</div>
-      <div class="metric-sub">Continuous running time</div>
-    </div>
-
-    <div class="metric-card">
-      <div class="metric-header"><span class="metric-label">WebSocket traffic</span><span class="metric-icon">↗</span></div>
-      <div class="metric-value">${(traffic.outboundBytes / 1024 / 1024).toFixed(1)}<span style="font-size:1rem;color:#9ba1a6"> MiB out</span></div>
-      <div class="metric-sub">${(traffic.inboundBytes / 1024 / 1024).toFixed(1)} MiB in · since server start</div>
-      <div class="metric-sub"><a href="/admin/metrics" style="color:#a5b4fc">Traffic breakdown</a></div>
-    </div>
-
-    <div class="metric-card">
-      <div class="metric-header">
-        <span class="metric-label">RAM Usage</span>
-        <span class="metric-icon">⚡</span>
-      </div>
-      <div class="metric-value">${memMB}<span style="font-size:1rem;color:#9ba1a6">MB</span></div>
-      <div class="metric-sub">Heap: ${heapUsedMB} / ${heapTotalMB} MB (${heapPercent}%)</div>
-      <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${heapPercent}%"></div></div>
-    </div>
-  </section>
-
-  <!-- Two Column Layout -->
-  <section class="rooms-card" style="padding:20px;margin-bottom:20px">
-    <h2 id="traffic" class="rooms-title">Traffic and moderation</h2>
-    <p style="color:#9ba1a6;margin:10px 0">WebSocket bytes since restart; excludes HTTP and provider overhead. Compare with hosting-provider billing. Pausing sharing does not stop history downloads.</p>
-    <div class="table-container"><table><thead><tr><th>Event</th><th>Outbound MiB</th><th>Share</th></tr></thead><tbody>
-      ${Object.entries(traffic.byType).sort((a,b) => b[1]-a[1]).map(([type, bytes]) => `<tr><td>${escHtml(type)}</td><td>${(bytes / 1048576).toFixed(2)}</td><td>${traffic.outboundBytes ? (100 * bytes / traffic.outboundBytes).toFixed(1) : '0'}%</td></tr>`).join('') || '<tr><td colspan="3">No traffic recorded yet.</td></tr>'}
-    </tbody></table></div>
-    <p style="color:#9ba1a6;margin:12px 0">${traffic.throttled} throttled events · ${traffic.slowClients} slow connections closed. Private message content is not available to this dashboard.</p>
-    <details><summary style="cursor:pointer">Recent admin actions (${adminActions.length})</summary>
-      <p style="color:#9ba1a6;margin:10px 0">Last 100 actions. ${adminAudit.status().configured ? 'Persistence configured; stored on the operator-provided disk.' : 'In memory only; cleared on restart.'} ${adminAudit.status().error ? 'WARNING: audit file could not be read or written.' : ''} This is not a tamper-proof audit log.</p>
-      <div class="table-container"><table><thead><tr><th>Time (UTC)</th><th>Account</th><th>Action</th><th>Room</th><th>Outcome</th></tr></thead><tbody>
-      ${adminActions.map(entry => `<tr><td>${escHtml(entry.at)}</td><td>${escHtml(entry.actor)}</td><td>${escHtml(entry.action)}</td><td>${escHtml(entry.room || 'All rooms')}</td><td>${escHtml(entry.outcome)}</td></tr>`).join('') || '<tr><td colspan="5">No admin actions recorded.</td></tr>'}
-      </tbody></table></div>
-    </details>
-  </section>
-  <section class="rooms-card" style="padding:20px;margin-bottom:20px">
-    <h2 id="reports" class="rooms-title">User reports</h2>
-    <p style="color:#9ba1a6;margin:10px 0">Up to 200 reports in memory, cleared on restart. Reports contain metadata only, not evidence of message content. Review patterns before restricting a user.</p>
-    <div class="table-container"><table><thead><tr><th>Time</th><th>Room / message</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead><tbody>
-    ${reportsList.map(r => `<tr><td>${escHtml(r.at)}</td><td>${escHtml(r.room)}<br>${escHtml(r.messageId)}</td><td>${escHtml(r.reason)}</td><td>${escHtml(r.status)}</td><td>${r.status === 'open' && adminAuth.can(isAuthenticated, 'resolveReport') ? ['resolveReport', 'muteReportedUser'].map(action => `<form method="POST" action="/admin/action" style="display:inline"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="report" value="${escHtml(r.id)}"><button class="btn-table-action btn-clear" data-confirm="${action === 'muteReportedUser' ? 'Restrict this sender in this room for 10 minutes? Reports are unverified.' : 'Mark this report resolved?'}">${action === 'muteReportedUser' ? 'Mute 10 min' : 'Resolve'}</button></form>`).join(' ') : escHtml(r.status === 'open' ? 'Read-only access' : 'Reviewed')}</td></tr>`).join('') || '<tr><td colspan="5">No reports received.</td></tr>'}
-    </tbody></table></div>
-  </section>
-  <main class="dashboard-layout">
-    <!-- Active Rooms Table -->
-    <section class="rooms-card">
-      <div class="rooms-header">
-        <h2 id="rooms" class="rooms-title">Active Rooms (${totalRooms})</h2>
-        <div class="filter-tabs">
-          <button type="button" class="filter-tab active" data-filter="all">All (${totalRooms})</button>
-          <button type="button" class="filter-tab" data-filter="public">Public (${publicRoomsCount})</button>
-          <button type="button" class="filter-tab" data-filter="private">Private (${privateRoomsCount})</button>
-        </div>
-      </div>
-
-      <div class="search-row">
-        <input type="text" id="room-search" class="search-input" placeholder="🔍 Search room by ID or status..." />
-      </div>
-
-      <div class="table-container">
-        <table>
-          <thead>
-            <tr>
-              <th>Room ID</th>
-              <th>Type</th>
-              <th style="text-align:center">Connected</th>
-              <th style="text-align:center">Messages</th>
-              <th style="text-align:center">Created</th>
-              <th style="text-align:center">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="rooms-tbody">
-            ${totalRooms === 0 ? `<tr><td colspan="6" style="text-align:center;padding:32px;color:#9ba1a6">No active rooms right now.</td></tr>` : roomRows}
-            <tr id="no-search-results" style="display:none"><td colspan="6" style="text-align:center;padding:24px;color:#9ba1a6">No rooms matching your search.</td></tr>
-          </tbody>
-        </table>
+      <div class="env-probe">
+        <button type="button" id="check-status-btn" class="btn-nav js-only">${SVG.activity}<span>Check status</span></button>
+        <span id="health-probe-result" class="probe-result" hidden></span>
+        <noscript><a class="btn-nav" href="/api/status" target="_blank" rel="noopener">Check /api/status</a></noscript>
       </div>
     </section>
 
-    <!-- Side Tools & Telemetry -->
-    <aside id="operations" class="side-stack">
-      <!-- Broadcast Tool -->
-      <div class="tool-card" ${adminAuth.can(isAuthenticated, 'broadcast') ? '' : 'hidden'}>
-        <div class="tool-title">📢 Global Announcement</div>
-        <p class="tool-desc">Broadcast an instant popup toast notification to every user currently online in all rooms.</p>
-        <form method="POST" action="/admin/action">
-          <input type="hidden" name="csrf" value="${csrfToken}">
-          <input type="hidden" name="action" value="broadcast">
-          <textarea id="broadcast-msg" name="message" class="broadcast-textarea" placeholder="Type announcement message..." rows="3" maxlength="300" required></textarea>
-          <div class="broadcast-row">
-            <span id="broadcast-counter" class="counter">0/300</span>
-            <button type="submit" class="btn-broadcast">Broadcast</button>
-          </div>
-        </form>
-      </div>
+    <section class="metrics-grid" aria-label="Key operational metrics">
+      <article class="metric-card">
+        <div class="metric-header"><span class="metric-label">Connected Users</span><span class="metric-icon">${SVG.users}</span></div>
+        <div class="metric-value" id="kpi-users">${totalUsers}</div>
+        <div class="metric-sub" id="kpi-users-sub">${publicUsers} Public · ${privateUsers} Private · ${trafficInfo.staleClients} stale evicted</div>
+      </article>
 
-      <!-- Quick Maintenance Actions -->
-      <div class="tool-card" ${adminAuth.can(isAuthenticated, 'pruneRooms') ? '' : 'hidden'}>
-        <div class="tool-title">⚡ Quick Server Actions</div>
-        <p class="tool-desc">Execute immediate room cleanup or maintenance routines.</p>
-        <div class="quick-actions">
-          <form method="POST" action="/admin/action">
-            <input type="hidden" name="csrf" value="${csrfToken}">
-            <input type="hidden" name="action" value="pruneRooms">
-            <button type="submit" data-confirm="Prune all inactive empty rooms with 0 users?" class="btn-quick">✂️ Prune Empty Rooms</button>
-          </form>
-          <form method="POST" action="/admin/action">
-            <input type="hidden" name="csrf" value="${csrfToken}">
-            <input type="hidden" name="action" value="clearChat">
-            <input type="hidden" name="room" value="public">
-            <button type="submit" data-confirm="Clear all messages in the public room?" class="btn-quick danger">🧹 Clear Public Chat</button>
-          </form>
+      <article class="metric-card">
+        <div class="metric-header"><span class="metric-label">Active Rooms</span><span class="metric-icon">${SVG.rooms}</span></div>
+        <div class="metric-value" id="kpi-rooms">${totalRooms}</div>
+        <div class="metric-sub" id="kpi-rooms-sub">${publicRoomsCount} Public · ${privateRoomsCount} Private · ${idleRoomsCount} idle</div>
+      </article>
+
+      <article class="metric-card">
+        <div class="metric-header"><span class="metric-label">Stored Content</span><span class="metric-icon">${SVG.storage}</span></div>
+        <div class="metric-value" id="kpi-content">${totalMessages} <span class="metric-unit">msgs</span></div>
+        <div class="metric-sub" id="kpi-content-sub">${totalFiles} files · ${formatBytes(totalContentBytes)} · ${r2Store ? 'R2 + Valkey' : 'RAM'}</div>
+      </article>
+
+      <article class="metric-card">
+        <div class="metric-header"><span class="metric-label">Today's Visitors</span><span class="metric-icon">${SVG.globe}</span></div>
+        <div class="metric-value" id="kpi-visitors">${todayVisitors}</div>
+        <div class="metric-sub" id="kpi-visitors-sub">Daily HMAC hashes (${visitors.source}) · UTC ${escHtml(visitors.date)}</div>
+      </article>
+
+      <article class="metric-card">
+        <div class="metric-header"><span class="metric-label">WebSocket Bandwidth</span><span class="metric-icon">${SVG.activity}</span></div>
+        <div class="metric-value" id="kpi-traffic">${(trafficInfo.outboundBytes / 1048576).toFixed(1)} <span class="metric-unit">MiB out</span></div>
+        <div class="metric-sub" id="kpi-traffic-sub">${(trafficInfo.inboundBytes / 1048576).toFixed(1)} MiB in · ${trafficInfo.throttled} throttled · ${trafficInfo.slowClients} slow</div>
+      </article>
+
+      <article class="metric-card">
+        <div class="metric-header"><span class="metric-label">Memory &amp; Uptime</span><span class="metric-icon">${SVG.cpu}</span></div>
+        <div class="metric-value" id="kpi-memory">${rssMB} <span class="metric-unit">MB RSS</span></div>
+        <div class="metric-sub" id="kpi-memory-sub">Heap ${heapUsedMB} / ${heapLimitMB} MB cap (${heapLimitPercent}%) · Up ${uptimeStr}</div>
+        <div class="progress-bar-bg"><div id="kpi-memory-bar" class="progress-bar-fill ${heapBarClass}" style="width:${heapLimitPercent}%"></div></div>
+      </article>
+    </section>
+
+    <div class="tabs-bar js-only" role="tablist" aria-label="Control center views">
+      <button type="button" role="tab" aria-selected="true" aria-controls="panel-rooms" class="tab-btn active" data-tab="rooms">Rooms &amp; Operations <span class="tab-badge" id="tab-badge-rooms">${totalRooms}</span></button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-traffic" class="tab-btn" data-tab="traffic">Traffic &amp; Cluster</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-reports" class="tab-btn" data-tab="reports">User Reports <span class="tab-badge ${openReports > 0 ? 'badge-warn' : ''}" id="tab-badge-reports">${openReports > 0 ? openReports : reportsList.length}</span></button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-audit" class="tab-btn" data-tab="audit">Audit Log <span class="tab-badge" id="tab-badge-audit">${auditEntries.length}</span></button>
+    </div>
+
+    <section id="panel-rooms" class="tab-panel active" role="tabpanel">
+      <div class="ops-grid">
+        <section class="panel-card rooms-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Rooms (<span id="rooms-count-title">${totalRooms}</span>)</h2>
+            <div class="filter-tabs" role="group" aria-label="Filter rooms">
+              <button type="button" class="filter-tab active" data-filter="all" id="filter-all">All (${totalRooms})</button>
+              <button type="button" class="filter-tab" data-filter="public" id="filter-public">Public (${publicRoomsCount})</button>
+              <button type="button" class="filter-tab" data-filter="private" id="filter-private">Private (${privateRoomsCount})</button>
+              <button type="button" class="filter-tab" data-filter="idle" id="filter-idle">Idle (${idleRoomsCount})</button>
+            </div>
+          </div>
+
+          <div class="toolbar-row">
+            <div class="search-wrap">
+              ${SVG.search}
+              <input type="text" id="room-search" class="search-input" placeholder="Filter rooms by ID or state..." aria-label="Filter rooms" />
+            </div>
+            <label class="sort-wrap">
+              <span>Sort</span>
+              <select id="room-sort" class="sort-select" aria-label="Sort rooms">
+                <option value="users">Most users</option>
+                <option value="active">Recently active</option>
+                <option value="messages">Most messages</option>
+                <option value="bytes">Largest size</option>
+                <option value="created">Newest created</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="table-container">
+            <table id="rooms-table">
+              <thead>
+                <tr>
+                  <th>Room</th>
+                  <th>Type</th>
+                  <th class="num-cell">Users</th>
+                  <th>Content</th>
+                  <th>Activity</th>
+                  <th class="num-cell">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="rooms-tbody">
+                ${totalRooms === 0 ? '<tr><td colspan="6" class="empty-cell">No active rooms right now.</td></tr>' : roomRows}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <aside id="operations" class="side-stack">
+          <div class="tool-card" ${perms.canBroadcast ? '' : 'hidden'}>
+            <div class="tool-title">${SVG.megaphone}<span>Global Announcement</span></div>
+            <p class="tool-desc">Send an immediate toast notification to every active session across all rooms.</p>
+            <form method="POST" action="/admin/action">
+              <input type="hidden" name="csrf" value="${csrfToken}">
+              <input type="hidden" name="action" value="broadcast">
+              <textarea id="broadcast-msg" name="message" class="broadcast-textarea" placeholder="Announcement message..." rows="3" maxlength="300" required></textarea>
+              <div class="broadcast-row">
+                <span id="broadcast-counter" class="counter">0/300</span>
+                <button type="submit" class="btn-primary">Broadcast</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="tool-card" ${perms.canPrune || perms.canClear ? '' : 'hidden'}>
+            <div class="tool-title">${SVG.wrench}<span>Maintenance</span></div>
+            <p class="tool-desc">Remove orphaned room entries or wipe ephemeral messages from public chat.</p>
+            <div class="quick-actions">
+              ${perms.canPrune ? `<form method="POST" action="/admin/action"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="pruneRooms"><button type="submit" data-confirm="Prune all inactive empty rooms and orphaned index entries?" class="btn-quick">Prune Idle &amp; Orphan Rooms</button></form>` : ''}
+              ${perms.canClear ? `<form method="POST" action="/admin/action"><input type="hidden" name="csrf" value="${csrfToken}"><input type="hidden" name="action" value="clearChat"><input type="hidden" name="room" value="public"><button type="submit" data-confirm="Clear all messages in the public room?" class="btn-quick danger">Clear Public Chat</button></form>` : ''}
+            </div>
+          </div>
+
+          <div class="tool-card">
+            <div class="tool-title">${SVG.shield}<span>Guardrails &amp; Liveness</span></div>
+            <div class="telemetry-list">
+              <div class="telemetry-item"><span class="telemetry-label">Anti-Spam Limit</span><span class="telemetry-val">${escHtml(secInfo.antiSpamThreshold)}</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">File Upload Rate</span><span class="telemetry-val">${escHtml(secInfo.fileRateLimit)}</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">Buffer Flood Cap</span><span class="telemetry-val">${escHtml(secInfo.bufferFloodCap)}</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">WS Heartbeat / Evict</span><span class="telemetry-val">${secInfo.wsPingIdleSec}s / ${secInfo.wsEvictIdleSec}s</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">Stale Sockets Evicted</span><span class="telemetry-val" id="tel-stale">${trafficInfo.staleClients}</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">Active Mutes</span><span class="telemetry-val ${activeMutes > 0 ? 'val-warn' : 'val-ok'}" id="tel-mutes">${activeMutes}</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">Failed Logins</span><span class="telemetry-val ${failedLogins > 0 ? 'val-crit' : 'val-ok'}" id="tel-failed">${failedLogins}</span></div>
+              <div class="telemetry-item"><span class="telemetry-label">Node Runtime</span><span class="telemetry-val">${escHtml(process.version)}</span></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="panel-traffic" class="tab-panel" role="tabpanel">
+      <div class="stats-pair-grid">
+        <div class="panel-card">
+          <div class="panel-header"><h2 class="panel-title">Cluster &amp; Storage Telemetry</h2><span class="badge-pill pill-public" id="cl-mode-badge">${clusterInfo.mode === 'valkey' ? 'Valkey Cluster' : 'Single Process'}</span></div>
+          <div class="telemetry-grid">
+            <div class="tel-box"><span>Key Prefix</span><strong id="cl-prefix">${escHtml(clusterInfo.prefix || 'local')}</strong></div>
+            <div class="tel-box"><span>Valkey Ping RTT</span><strong id="cl-latency">${clusterInfo.latencyMs !== null ? `${clusterInfo.latencyMs} ms` : '—'}</strong></div>
+            <div class="tel-box"><span>Cache Hit Rate</span><strong id="cl-cache">${clusterStore ? `${cacheHitPct}% (${clusterInfo.cacheHits || 0}/${clusterCacheTotal})` : '—'}</strong></div>
+            <div class="tel-box"><span>CAS Commits / Retries</span><strong id="cl-cas">${clusterStore ? `${clusterInfo.casCommits || 0} / ${clusterInfo.casRetries || 0}` : '—'}</strong></div>
+            <div class="tel-box"><span>Coalesced Loads</span><strong id="cl-coalesced">${clusterStore ? (clusterInfo.coalescedLoads || 0) : '—'}</strong></div>
+            <div class="tel-box"><span>Reconciliation Runs</span><strong id="cl-recon">${clusterStore ? `${reconciliationStats.runs} (${reconciliationStats.recoveredMessages} rec)` : '—'}</strong></div>
+            <div class="tel-box"><span>R2 Objects / Storage</span><strong id="cl-r2">${fileStorage.mode === 'r2' ? `${fileStorage.objectsCount} objects` : 'Memory only'}</strong></div>
+            <div class="tel-box"><span>Throttled / Slow / Stale</span><strong id="cl-drops">${trafficInfo.throttled} / ${trafficInfo.slowClients} / ${trafficInfo.staleClients}</strong></div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Outbound WebSocket Breakdown</h2>
+            <span class="muted-sub" id="traffic-totals">${(trafficInfo.outboundBytes / 1048576).toFixed(2)} MiB out · ${(trafficInfo.inboundBytes / 1048576).toFixed(2)} MiB in</span>
+          </div>
+          <div class="table-container">
+            <table>
+              <thead><tr><th>Event Type</th><th class="num-cell">Outbound MiB</th><th>Share</th></tr></thead>
+              <tbody id="traffic-tbody">${trafficRowsHtml}</tbody>
+            </table>
+          </div>
         </div>
       </div>
+    </section>
 
-      <!-- Telemetry & Security -->
-      <div class="tool-card">
-        <div class="tool-title">🛡️ Security & Telemetry</div>
-        <div class="telemetry-list">
-          <div class="telemetry-item">
-            <span class="telemetry-label">Anti-Spam Threshold</span>
-            <span class="telemetry-val">12 msg / 10s</span>
-          </div>
-          <div class="telemetry-item">
-            <span class="telemetry-label">File Rate Limit</span>
-            <span class="telemetry-val">15 file / 30s</span>
-          </div>
-          <div class="telemetry-item">
-            <span class="telemetry-label">Buffer Flood Cap</span>
-            <span class="telemetry-val">15MB (Anti-OOM)</span>
-          </div>
-          <div class="telemetry-item">
-            <span class="telemetry-label">Active muted identities</span>
-            <span class="telemetry-val" style="color:${activeMutes > 0 ? '#f59e0b' : '#34d399'}">${activeMutes}</span>
-          </div>
-          <div class="telemetry-item">
-            <span class="telemetry-label">Failed Admin Logins</span>
-            <span class="telemetry-val" style="color:${failedLogins > 0 ? '#ef4444' : '#34d399'}">${failedLogins}</span>
-          </div>
-          <div class="telemetry-item">
-            <span class="telemetry-label">Runtime Environment</span>
-            <span class="telemetry-val">Node ${process.version}</span>
-          </div>
+    <section id="panel-reports" class="tab-panel" role="tabpanel">
+      <div class="panel-card">
+        <div class="panel-header">
+          <h2 class="panel-title">User Reports</h2>
+          <span class="muted-sub">Metadata only — encrypted message contents and media remain private.</span>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead><tr><th>Time</th><th>Room / Message</th><th>Reason</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="reports-tbody">${reportsRowsHtml}</tbody>
+          </table>
         </div>
       </div>
-    </aside>
+    </section>
+
+    <section id="panel-audit" class="tab-panel" role="tabpanel">
+      <div class="panel-card">
+        <div class="panel-header">
+          <h2 class="panel-title">Admin Audit Log</h2>
+          <span class="muted-sub" id="audit-mode-note">${clusterStore ? 'Shared in Valkey across replicas (last 100 actions)' : (auditPersistence.configured ? 'Persisted to operator disk + memory (last 100)' : 'In-memory log (resets on restart)')}</span>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead><tr><th>Time (UTC)</th><th>Account</th><th>Action</th><th>Room</th><th>Outcome</th></tr></thead>
+            <tbody id="audit-tbody">${auditRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <!-- Footer / Auto-Refresh Indicator -->
   <footer class="admin-footer">
-    <div>Shareli Control Center · Private message contents are not accessible</div>
-    <div class="refresh-ctrl">
-      Auto-refreshing in <strong id="refresh-timer">30s</strong>
-      <button type="button" id="pause-refresh-btn" class="btn-ghost-sm">⏸ Pause</button>
-      <a href="/admin" class="btn-ghost-sm" style="text-decoration:none">⟳ Refresh Now</a>
+    <div>Shareli Control Center · Zero-knowledge admin: message contents, keys &amp; raw IPs excluded · <span id="last-synced">Synced at load</span></div>
+    <div class="refresh-ctrl js-only">
+      Next sync in <strong id="refresh-timer">15s</strong>
+      <button type="button" id="pause-refresh-btn" class="btn-ghost-sm">Pause Sync</button>
+      <button type="button" id="sync-footer-btn" class="btn-ghost-sm">Sync Now</button>
     </div>
   </footer>
 
-  <script src="/admin.js?v=79" defer></script>
+  <script src="/admin.js?v=${BUILD_ID}" defer></script>
 </body>
 </html>`;
 
@@ -3422,7 +3605,9 @@ server.on("upgrade", async (req, socket, head) => {
     isAdmin,
     isRoomAdmin,
     devToken,
-    isDevAdmin
+    isDevAdmin,
+    lastFrameAt: Date.now(),
+    pingSentAt: 0
   };
 
   client.abuse = abuse;
@@ -3531,8 +3716,15 @@ server.on("upgrade", async (req, socket, head) => {
           return;
         }
 
+        client.lastFrameAt = Date.now();
+        client.pingSentAt = 0;
+
         if (parsed.frame.type === "ping") {
           sendWsControlFrame(socket, 10, parsed.frame.payload);
+          continue;
+        }
+
+        if (parsed.frame.type === "pong") {
           continue;
         }
 
@@ -3628,7 +3820,15 @@ async function runClusterMaintenance(now) {
             if (s.msgCount > 0 && (!nextExp || nextExp > now)) continue;
           }
           const preview = await clusterStore.loadRoom(s.id).catch(() => null);
-          if (!preview) continue;
+          if (!preview) {
+            if (!roomConnections.has(s.id)) {
+              const mergedOrphan = await clusterStore.getMergedPresence(s.id).catch(() => []);
+              if (mergedOrphan.length === 0) {
+                await clusterStore.removeOrphanedRoom(s.id).catch(() => {});
+              }
+            }
+            continue;
+          }
           const hasExpired = preview.messages.some(m => m.expiresAt && m.expiresAt <= now);
           let hasStaleCreates = false;
           for (const rec of preview.processedCreates.values()) {
@@ -3694,10 +3894,17 @@ const cleanupInterval = setInterval(() => {
     }
   }
 
-  // Prune any dead/destroyed sockets from memory
+  // Prune dead, unwritable, or unresponsive zombie sockets (ping -> evict)
   for (const [clientId, c] of clients.entries()) {
     if (c.socket.destroyed || !c.socket.writable) {
       cleanupClient(clientId, c, rooms.get(c.roomId));
+    } else if (now - (c.lastFrameAt || 0) >= WS_EVICT_IDLE_MS && c.socket.writableLength === 0) {
+      traffic.staleClients++;
+      cleanupClient(clientId, c, rooms.get(c.roomId));
+      try { c.socket.destroy(); } catch {}
+    } else if (now - (c.lastFrameAt || 0) >= WS_PING_IDLE_MS && !c.pingSentAt && c.socket.writableLength === 0) {
+      c.pingSentAt = now;
+      sendWsControlFrame(c.socket, 9, Buffer.from('hb'));
     }
   }
 
@@ -3734,7 +3941,7 @@ const cleanupInterval = setInterval(() => {
       }
     }
   }
-}, 1000);
+}, CLEANUP_TICK_MS);
 
 async function initClusterRuntime() {
   if (!clusterStore) return;

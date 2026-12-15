@@ -317,9 +317,15 @@ function createClusterState(env = process.env, options = {}) {
 
   function buildCommitPayload(roomId, room, guardArg, { ttlSeconds = ROOM_TTL_SECONDS, deletedObjects = [], committedObjects = [], releaseLock: releaseInline = false, clearTypingClientId = '' } = {}) {
     const revision = crypto.randomUUID();
+    const isFileMsg = m => typeof m.isFile === 'boolean' ? m.isFile : Boolean(m.object || (m.text && m.text.length > 40000));
     const meta = room ? {
-      id: room.id, isPrivate: Boolean(room.adminToken), msgCount: room.messages.length,
-      sharingPausedUntil: room.sharingPausedUntil || 0, createdAt: room.createdAt || Date.now(),
+      id: room.id,
+      isPrivate: Boolean(room.adminToken),
+      msgCount: room.messages.length,
+      fileCount: room.messages.reduce((n, m) => n + (isFileMsg(m) ? 1 : 0), 0),
+      totalBytes: room.messages.reduce((sum, m) => sum + (m.object?.bytes || (m.text ? Buffer.byteLength(String(m.text), 'utf8') : 0)), 0),
+      sharingPausedUntil: room.sharingPausedUntil || 0,
+      createdAt: room.createdAt || Date.now(),
       lastActiveAt: room.lastActiveAt || Date.now()
     } : {};
     const serialized = room ? serializeRoom({ ...room, revision }) : '';
@@ -547,12 +553,18 @@ function createClusterState(env = process.env, options = {}) {
 
   return {
     stats,
+    prefix,
     hydrateRoom,
     isReady: () => client.isReady(),
     close: () => client.close(),
     getCachedRoom,
     invalidateRoom,
     runRoomTransaction,
+    async pingLatencyMs() {
+      const t0 = Date.now();
+      await client.command('PING');
+      return Math.max(1, Date.now() - t0);
+    },
 
     async loadRoom(roomId) {
       const entry = await loadRoomEntry(roomId);
@@ -598,9 +610,86 @@ function createClusterState(env = process.env, options = {}) {
       const list = [];
       for (const [id, raw] of Object.entries(all)) {
         try { list.push(JSON.parse(raw)); }
-        catch { list.push({ id, isPrivate: false, msgCount: 0, createdAt: Date.now() }); }
+        catch { list.push({ id, isPrivate: false, msgCount: 0, fileCount: 0, totalBytes: 0, createdAt: Date.now() }); }
       }
       return list;
+    },
+
+    async listAdminRoomDetails() {
+      const summaries = await this.listRoomSummaries();
+      if (summaries.length === 0) return [];
+      const cmds = [];
+      for (const s of summaries) {
+        cmds.push(['EXISTS', key(`room:${s.id}`)]);
+        cmds.push(['HGETALL', key(`presence:${s.id}`)]);
+      }
+      const replies = await client.pipeline(cmds);
+      const cleanupCmds = [];
+      const out = [];
+      for (let i = 0; i < summaries.length; i++) {
+        const s = summaries[i];
+        const exists = Number(replies[i * 2]) > 0;
+        const { users, staleFields } = parsePresenceMap(flatToObject(replies[i * 2 + 1]));
+        if (staleFields.length) {
+          cleanupCmds.push(['HDEL', key(`presence:${s.id}`), ...staleFields]);
+        }
+        if (!exists && users.length === 0) {
+          cleanupCmds.push(['HDEL', key('rooms'), s.id], ['DEL', key(`typing:${s.id}`)], ['DEL', key(`presence:${s.id}`)]);
+          continue;
+        }
+        out.push({
+          ...s,
+          exists,
+          userCount: users.length,
+          fileCount: Number(s.fileCount) || 0,
+          totalBytes: Number(s.totalBytes) || 0
+        });
+      }
+      if (cleanupCmds.length) void client.pipeline(cleanupCmds).catch(() => {});
+      return out;
+    },
+
+    async removeOrphanedRoom(roomId) {
+      await client.pipeline([
+        ['HDEL', key('rooms'), roomId],
+        ['DEL', key(`presence:${roomId}`)],
+        ['DEL', key(`typing:${roomId}`)],
+        ['DEL', key(`revision:${roomId}`)]
+      ]);
+    },
+
+    async trackDailyVisitor(dateKey, visitorHash) {
+      const vKey = key(`visitors:${dateKey}`);
+      await client.pipeline([
+        ['SADD', vKey, visitorHash],
+        ['EXPIRE', vKey, '172800']
+      ]);
+    },
+
+    async getDailyVisitorCount(dateKey) {
+      return Number(await client.command('SCARD', key(`visitors:${dateKey}`))) || 0;
+    },
+
+    async recordAuditEntry(entry) {
+      const aKey = key('audit');
+      await client.pipeline([
+        ['LPUSH', aKey, JSON.stringify(entry)],
+        ['LTRIM', aKey, '0', '99'],
+        ['EXPIRE', aKey, '2592000']
+      ]);
+    },
+
+    async listAuditEntries() {
+      const raw = await client.command('LRANGE', key('audit'), '0', '99');
+      if (!Array.isArray(raw)) return [];
+      const out = [];
+      for (const item of raw) {
+        try {
+          const e = JSON.parse(item);
+          if (e && ['at', 'actor', 'action', 'room', 'outcome'].every(k => typeof e[k] === 'string')) out.push(e);
+        } catch {}
+      }
+      return out;
     },
 
     withRoomLock,
