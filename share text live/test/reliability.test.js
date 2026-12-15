@@ -467,3 +467,72 @@ test('120 concurrent Memory-mode joins and syncs onto a 1.5 MiB room coalesce wi
   assert.equal(freshJoined.length, 40);
   assert.ok(acquireCalls <= 2, `Expected single-flight new-room creation, saw ${acquireCalls} lock acquisitions`);
 });
+
+test('Cluster admin metrics share daily visitors and audit actions across replicas and filter orphaned rooms', async t => {
+  const resp = await startMockRespServer();
+  const adminSecret = 'cluster-admin-telemetry-secret-long';
+  const nodeA = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: adminSecret, SESSION_SECRET: 'shared-visitor-hmac-secret', ATTACHMENT_STORAGE: 'memory' });
+  const nodeB = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: adminSecret, SESSION_SECRET: 'shared-visitor-hmac-secret', ATTACHMENT_STORAGE: 'memory' });
+  t.after(async () => { await nodeA.stop(); await nodeB.stop(); await resp.close(); });
+
+  // Visit Node A -> increments cluster daily visitor set without exposing raw IP
+  const home = await httpRequest(nodeA.port, { path: '/' });
+  assert.equal(home.status, 200);
+
+  // Inject an orphaned expired room metadata entry + stale presence hash directly via RESP
+  const direct = createRespClient(resp.url);
+  t.after(() => direct.close());
+  const ghostId = `orphan-${crypto.randomUUID().slice(0, 8)}`;
+  await direct.command('HSET', 'shareli:v1:rooms', ghostId, JSON.stringify({ id: ghostId, isPrivate: false, msgCount: 0, createdAt: Date.now() - 8 * 3600 * 1000 }));
+  await direct.command('HSET', `shareli:v1:presence:${ghostId}`, 'dead-instance', JSON.stringify([{ id: 'ghost', name: 'Ghost', color: '#fff', joinedAt: 1 }]));
+
+  // Perform admin action on Node B
+  const loginB = await httpRequest(nodeB.port, { method: 'POST', path: '/admin/login', body: `key=${encodeURIComponent(adminSecret)}` });
+  const cookieB = loginB.headers['set-cookie'][0].split(';')[0];
+  const dashB = (await httpRequest(nodeB.port, { path: '/admin', headers: { Cookie: cookieB } })).body.toString('utf8');
+  const csrf = dashB.match(/name="csrf" value="([a-f0-9]+)"/)[1];
+  const pruneRes = await httpRequest(nodeB.port, {
+    method: 'POST',
+    path: '/admin/action',
+    headers: { Cookie: cookieB, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `csrf=${csrf}&action=pruneRooms`
+  });
+  assert.equal(pruneRes.status, 302);
+  assert.match(pruneRes.headers.location, /success=pruned_/);
+
+  // Read metrics from Node A -> sees Node A's visitor AND Node B's audit action AND no orphaned ghost room
+  const loginA = await httpRequest(nodeA.port, { method: 'POST', path: '/admin/login', body: `key=${encodeURIComponent(adminSecret)}` });
+  const cookieA = loginA.headers['set-cookie'][0].split(';')[0];
+  const metrics = JSON.parse((await httpRequest(nodeA.port, { path: '/admin/metrics', headers: { Cookie: cookieA } })).body);
+
+  assert.equal(metrics.cluster.mode, 'valkey');
+  assert.equal(metrics.cluster.prefix, 'shareli:v1:');
+  assert.equal(typeof metrics.cluster.latencyMs, 'number');
+  assert.equal(metrics.visitors.source, 'cluster');
+  assert.ok(metrics.visitors.today >= 1);
+  assert.ok(metrics.adminActions.some(a => a.action === 'pruneRooms'), 'Expected Node B admin action visible in Node A metrics');
+  assert.equal(metrics.roomList.some(r => r.id === ghostId), false, 'Orphaned expired room must not appear in roomList');
+});
+
+test('WebSocket upgrade recovers automatically from a transient Valkey socket drop without returning 503', async t => {
+  let droppedOnce = false;
+  const targetRoom = `wake-recover-${crypto.randomUUID().slice(0, 8)}`;
+  const resp = await startMockRespServer({
+    onCommand({ cmd, args, socket }) {
+      if (!droppedOnce && cmd === 'HGETALL' && String(args[0] || '').includes(`typing:${targetRoom}`)) {
+        droppedOnce = true;
+        socket.destroy();
+        return true;
+      }
+      return false;
+    }
+  });
+  const node = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'wake-recover-secret-long', ATTACHMENT_STORAGE: 'memory' });
+  t.after(async () => { await node.stop(); await resp.close(); });
+
+  const client = await connectWs(node.port, `/ws?protocol=3&bootstrap=1&room=${targetRoom}&tabId=w1`);
+  t.after(() => client.close());
+  const hello = await client.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.roomId, targetRoom);
+  assert.equal(droppedOnce, true);
+});

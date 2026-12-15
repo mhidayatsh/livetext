@@ -49,6 +49,8 @@ function tryParseCommand(buf) {
 async function startMockRespServer({ onCommand = null } = {}) {
   const kv = new Map();
   const hashes = new Map();
+  const sets = new Map();
+  const lists = new Map();
   const expiries = new Map();
   const channels = new Map();
   const sockets = new Set();
@@ -58,6 +60,8 @@ async function startMockRespServer({ onCommand = null } = {}) {
     if (exp && Date.now() >= exp) {
       kv.delete(key);
       hashes.delete(key);
+      sets.delete(key);
+      lists.delete(key);
       expiries.delete(key);
     }
   };
@@ -148,20 +152,71 @@ async function startMockRespServer({ onCommand = null } = {}) {
           let removed = 0;
           for (const key of args) {
             pruneIfExpired(key);
-            const existed = kv.delete(key) || hashes.delete(key);
+            const existed = kv.delete(key) || hashes.delete(key) || sets.delete(key) || lists.delete(key);
             expiries.delete(key);
             if (existed) removed++;
           }
           socket.write(encodeResp(removed));
+        } else if (cmd === 'EXISTS') {
+          let count = 0;
+          for (const key of args) {
+            pruneIfExpired(key);
+            if (kv.has(key) || hashes.has(key) || sets.has(key) || lists.has(key)) count++;
+          }
+          socket.write(encodeResp(count));
         } else if (cmd === 'EXPIRE') {
           const [key, sec] = args;
           pruneIfExpired(key);
-          if (kv.has(key) || hashes.has(key)) {
+          if (kv.has(key) || hashes.has(key) || sets.has(key) || lists.has(key)) {
             expiries.set(key, Date.now() + Number(sec) * 1000);
             socket.write(encodeResp(1));
           } else {
             socket.write(encodeResp(0));
           }
+        } else if (cmd === 'SADD') {
+          const [key, ...members] = args;
+          pruneIfExpired(key);
+          if (!sets.has(key)) sets.set(key, new Set());
+          const set = sets.get(key);
+          let added = 0;
+          for (const m of members) {
+            if (!set.has(m)) { set.add(m); added++; }
+          }
+          socket.write(encodeResp(added));
+        } else if (cmd === 'SCARD') {
+          const key = args[0];
+          pruneIfExpired(key);
+          socket.write(encodeResp(sets.get(key)?.size || 0));
+        } else if (cmd === 'LPUSH') {
+          const [key, ...values] = args;
+          pruneIfExpired(key);
+          if (!lists.has(key)) lists.set(key, []);
+          const list = lists.get(key);
+          for (const v of values) list.unshift(v);
+          socket.write(encodeResp(list.length));
+        } else if (cmd === 'LTRIM') {
+          const [key, startRaw, stopRaw] = args;
+          pruneIfExpired(key);
+          const list = lists.get(key);
+          if (list) {
+            const len = list.length;
+            let start = Number(startRaw);
+            let stop = Number(stopRaw);
+            if (start < 0) start = Math.max(0, len + start);
+            if (stop < 0) stop = len + stop;
+            lists.set(key, start > stop ? [] : list.slice(start, stop + 1));
+          }
+          socket.write(Buffer.from('+OK\r\n'));
+        } else if (cmd === 'LRANGE') {
+          const [key, startRaw, stopRaw] = args;
+          pruneIfExpired(key);
+          const list = lists.get(key) || [];
+          const len = list.length;
+          let start = Number(startRaw);
+          let stop = Number(stopRaw);
+          if (start < 0) start = Math.max(0, len + start);
+          if (stop < 0) stop = len + stop;
+          socket.write(encodeResp(start > stop ? [] : list.slice(start, stop + 1)));
         } else if (cmd === 'HGET') {
           const [key, field] = args;
           pruneIfExpired(key);
