@@ -513,3 +513,26 @@ test('Cluster admin metrics share daily visitors and audit actions across replic
   assert.ok(metrics.adminActions.some(a => a.action === 'pruneRooms'), 'Expected Node B admin action visible in Node A metrics');
   assert.equal(metrics.roomList.some(r => r.id === ghostId), false, 'Orphaned expired room must not appear in roomList');
 });
+
+test('WebSocket upgrade recovers automatically from a transient Valkey socket drop without returning 503', async t => {
+  let droppedOnce = false;
+  const targetRoom = `wake-recover-${crypto.randomUUID().slice(0, 8)}`;
+  const resp = await startMockRespServer({
+    onCommand({ cmd, args, socket }) {
+      if (!droppedOnce && cmd === 'HGETALL' && String(args[0] || '').includes(`typing:${targetRoom}`)) {
+        droppedOnce = true;
+        socket.destroy();
+        return true;
+      }
+      return false;
+    }
+  });
+  const node = await startShareliNode({ VALKEY_URL: resp.url, ADMIN_SECRET: 'wake-recover-secret-long', ATTACHMENT_STORAGE: 'memory' });
+  t.after(async () => { await node.stop(); await resp.close(); });
+
+  const client = await connectWs(node.port, `/ws?protocol=3&bootstrap=1&room=${targetRoom}&tabId=w1`);
+  t.after(() => client.close());
+  const hello = await client.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.roomId, targetRoom);
+  assert.equal(droppedOnce, true);
+});

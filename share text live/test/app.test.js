@@ -291,8 +291,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=80/);
-  assert.match(html, /\/styles\.css\?v=80/);
+  assert.match(html, /\/app\.js\?v=81/);
+  assert.match(html, /\/styles\.css\?v=81/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -307,7 +307,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const status = await httpRequest({ path: '/api/status' });
   assert.equal(status.status, 200);
   assert.equal(status.headers['cache-control'], 'no-store');
-  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '80', protocol: 3, websocketPath: '/ws' });
+  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '81', protocol: 3, websocketPath: '/ws' });
   const normal = await httpRequest({ path: '/ws' });
   assert.equal(normal.status, 426);
   assert.equal(normal.headers['cache-control'], 'no-store');
@@ -317,7 +317,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
   t.after(() => client.close());
   const hello = await client.waitForMessage(m => m.type === 'hello');
-  assert.equal(hello.buildId, '80');
+  assert.equal(hello.buildId, '81');
   assert.match(hello.instanceId, /^[a-f0-9]{12}$/);
   const client2 = await connectWs('/ws?protocol=3&tabId=deployment-check-2', { Cookie });
   t.after(() => client2.close());
@@ -826,9 +826,9 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('v75 cache validation and admin-only bandwidth metrics', async () => {
-  const asset = await httpRequest({ path: '/app.js?v=80' });
+  const asset = await httpRequest({ path: '/app.js?v=81' });
   assert.match(asset.headers['cache-control'], /immutable/);
-  const unchanged = await httpRequest({ path: '/app.js?v=80', headers: { 'If-None-Match': asset.headers.etag } });
+  const unchanged = await httpRequest({ path: '/app.js?v=81', headers: { 'If-None-Match': asset.headers.etag } });
   assert.equal(unchanged.status, 304);
   assert.equal(unchanged.body.length, 0);
   const unversioned = await httpRequest({ path: '/app.js' });
@@ -839,7 +839,7 @@ test('v75 cache validation and admin-only bandwidth metrics', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.headers['cache-control'], 'no-store');
   const data = JSON.parse(metrics.body);
-  assert.equal(data.buildId, '80');
+  assert.equal(data.buildId, '81');
   assert.ok(data.traffic.outboundBytes > 0);
   assert.ok(data.memory.rss > 0);
 });
@@ -1138,13 +1138,13 @@ test('Service worker bypasses privileged endpoints and reuses immutable app asse
   for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
     const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
   }
-  const core = event('/app.js?v=80'); handler(core);
+  const core = event('/app.js?v=81'); handler(core);
   assert.equal(await (await core.result).text(), 'cached bundle');
   assert.equal(fetches, 0);
   const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
   assert.deepEqual(writes, ['/']);
   ctx.self.location.hostname = 'localhost';
-  const development = event('/app.js?v=80'); handler(development); await development.result;
+  const development = event('/app.js?v=81'); handler(development); await development.result;
   assert.equal(lastFetchOptions.cache, 'no-store');
 });
 
@@ -1849,7 +1849,7 @@ test('Admin telemetry reports accurate heap cap, file counts, bytes, and clean r
   const metricsRes = await httpRequest({ path: '/admin/metrics', headers: { Cookie: cookie } });
   assert.equal(metricsRes.status, 200);
   const metrics = JSON.parse(metricsRes.body);
-  assert.equal(metrics.buildId, '80');
+  assert.equal(metrics.buildId, '81');
   assert.equal(metrics.memory.heapLimitMB, 450);
   assert.equal(metrics.memory.heapLimitBytes, 450 * 1024 * 1024);
   assert.ok(metrics.memory.heapLimitPercent < 50, `Expected realistic heap percent vs 450MB cap, got ${metrics.memory.heapLimitPercent}`);
@@ -1865,8 +1865,8 @@ test('Admin telemetry reports accurate heap cap, file counts, bytes, and clean r
   const dashRes = await httpRequest({ path: '/admin', headers: { Cookie: cookie } });
   assert.equal(dashRes.status, 200);
   const html = dashRes.body.toString('utf8');
-  assert.match(html, /\/admin\.css\?v=80/);
-  assert.match(html, /\/admin\.js\?v=80/);
+  assert.match(html, /\/admin\.css\?v=81/);
+  assert.match(html, /\/admin\.js\?v=81/);
   assert.match(html, /Heap .* \/ 450 MB cap/);
   assert.doesNotMatch(html.replace(/<noscript>[\s\S]*?<\/noscript>/g, ''), /<style>/);
 });

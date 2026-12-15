@@ -89,7 +89,7 @@ function parseRedisUrl(rawUrl) {
 }
 
 class RespConnection {
-  constructor(cfg, { onPush = null, onReady = null, commandTimeoutMs = 5000, connectTimeoutMs = 12000 } = {}) {
+  constructor(cfg, { onPush = null, onReady = null, commandTimeoutMs = 12000, connectTimeoutMs = 15000 } = {}) {
     Object.assign(this, { cfg, onPush, onReady, commandTimeoutMs, connectTimeoutMs });
     this.connection = null;
     this.closed = false;
@@ -270,6 +270,13 @@ function createRespClient(url, options = {}) {
   // Start background connection eagerly without blocking HTTP boot.
   cmd.connect().catch(() => cmd.scheduleReconnect());
 
+  const cmdKeepalive = setInterval(() => {
+    if (cmd.ready && cmd.connection && !cmd.connection.failed && cmd.connection.pending.length === 0) {
+      cmd.rawSend(['PING'], 3000).catch(() => {});
+    }
+  }, 45000);
+  cmdKeepalive.unref();
+
   const subKeepalive = setInterval(() => {
     if (sub.ready && subscriptions.size > 0) {
       sub.rawSend(['PING'], 5000).catch(() => {});
@@ -312,6 +319,7 @@ function createRespClient(url, options = {}) {
       };
     },
     close() {
+      clearInterval(cmdKeepalive);
       clearInterval(subKeepalive);
       cmd.close();
       sub.close();

@@ -25,7 +25,7 @@ if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Con
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "80";
+const BUILD_ID = "81";
 const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
@@ -3454,7 +3454,15 @@ server.on("upgrade", async (req, socket, head) => {
     };
 
     if (clusterStore) {
-      const bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
+      const isTransientClusterError = err => /Valkey\/Redis (socket unavailable|connection lost|connection timeout|command timeout)/i.test(err?.message || '');
+      let bundle;
+      try {
+        bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
+      } catch (err) {
+        if (!isTransientClusterError(err) || socket.destroyed || !socket.writable) throw err;
+        await new Promise(r => setTimeout(r, 200));
+        bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
+      }
       const existing = bundle.room;
       if (canReadUpgradeRoom(existing)) {
         await checkRoomAuth(existing, bundle.failedAttempt || null);
@@ -3946,10 +3954,19 @@ const cleanupInterval = setInterval(() => {
 async function initClusterRuntime() {
   if (!clusterStore) return;
   try {
+    const startupTasks = [
+      clusterStore.subscribe(handleClusterEvent).catch(err => {
+        console.error('Cluster subscription warning:', err.message);
+      })
+    ];
     if (!process.env.SESSION_SECRET && !DEVELOPER_ADMIN_SECRET) {
-      activeSessionSecret = await clusterStore.ensureSharedSecret(SESSION_SECRET);
+      startupTasks.push(
+        clusterStore.ensureSharedSecret(SESSION_SECRET)
+          .then(secret => { activeSessionSecret = secret; })
+          .catch(err => { console.error('Cluster shared secret warning:', err.message); })
+      );
     }
-    await clusterStore.subscribe(handleClusterEvent);
+    await Promise.all(startupTasks);
   } catch (err) {
     console.error('Cluster initialization warning:', err.message);
   }

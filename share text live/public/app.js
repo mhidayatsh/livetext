@@ -1633,8 +1633,23 @@ async function connect(options = {}) {
   updateSendState();
   setConnection("Connecting...", "waiting");
 
+  let wakingTimer = setTimeout(() => {
+    wakingTimer = null;
+    if (socket === curSocket && curSocket.readyState === WebSocket.CONNECTING) {
+      setConnection("Waking server...", "waiting");
+    }
+  }, 2500);
+  const clearWakingTimer = () => {
+    if (wakingTimer) {
+      clearTimeout(wakingTimer);
+      wakingTimer = null;
+    }
+  };
+  curSocket.addEventListener('close', clearWakingTimer, { once: true });
+
   handshakeTimer = setTimeout(() => {
     handshakeTimer = null;
+    clearWakingTimer();
     if (socket !== curSocket || curSocket.readyState !== WebSocket.CONNECTING) return;
     console.warn("[Shareli] Connection handshake timed out; retrying...");
     isConnecting = false;
@@ -1642,11 +1657,13 @@ async function connect(options = {}) {
     failPendingMessagesForSocket(curSocket);
     try { curSocket.close(); } catch (e) {}
     scheduleReconnect();
-  }, 18000);
+  }, 25000);
 
   curSocket.addEventListener("open", () => {
     if (socket !== curSocket) return;
     clearHandshakeTimer();
+    clearWakingTimer();
+    legacySessionBootstrap = false;
     isConnecting = false;
     openedAt = performance.now();
     timing.handshakeMs = Math.round(openedAt - handshakeStartedAt);
