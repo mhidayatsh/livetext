@@ -902,11 +902,27 @@ function createAttachmentTextPreview(info) {
   return container;
 }
 let typingDrafts = [];
-let reconnectTimer;
+let reconnectTimer = null;
+let handshakeTimer = null;
+let isConnecting = false;
 let typingTimer;
 let serverOffset = 0;
 let myColor = "#6366f1"; // updated from server hello
 const pendingMessages = new Map(); // pendingId → tempMessage, for reliable matching
+
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function clearHandshakeTimer() {
+  if (handshakeTimer) {
+    clearTimeout(handshakeTimer);
+    handshakeTimer = null;
+  }
+}
 
 function hasPendingFileTransfer() {
   if (socket && socket.bufferedAmount > 0) return true;
@@ -1404,7 +1420,9 @@ async function decryptText(encryptedPayload) {
 
 function disconnect(options = {}) {
   resetAttachmentLoading();
-  clearTimeout(reconnectTimer);
+  clearReconnectTimer();
+  clearHandshakeTimer();
+  isConnecting = false;
   stopHeartbeat();
   if (socket) {
     if (options.intentional !== false) {
@@ -1429,7 +1447,9 @@ function disconnect(options = {}) {
 
 function forceReconnect(reason = "auto") {
   resetAttachmentLoading();
-  clearTimeout(reconnectTimer);
+  clearReconnectTimer();
+  clearHandshakeTimer();
+  isConnecting = false;
   reconnectAttempts = 0;
   intentionalDisconnect = false;
   stopHeartbeat();
@@ -1497,16 +1517,23 @@ window.getShareliConnectionTimings = () => connectionTimings.map(sample => ({ ..
 let legacySessionBootstrap = false;
 async function connect(options = {}) {
   const generation = ++connectGeneration;
+  isConnecting = true;
+  clearReconnectTimer();
+  clearHandshakeTimer();
   const startedAt = performance.now();
   const timing = { cryptoMs: 0, sessionMs: 0, handshakeMs: 0, syncMs: 0, totalMs: 0 };
 
   const requestedRoom = currentRoomId;
   try {
     if (!options.skipCrypto && (!roomCryptoKey || cryptoRoomId !== requestedRoom)) await setupCryptoKey(requestedRoom, generation);
-    if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
+    if (generation !== connectGeneration || requestedRoom !== currentRoomId) {
+      if (generation === connectGeneration) isConnecting = false;
+      return;
+    }
     cryptoRoomId = requestedRoom;
   } catch (error) {
     if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
+    isConnecting = false;
     setConnection('Encryption unavailable', 'offline');
     showToast(error.message || 'Could not prepare room encryption.');
     return;
@@ -1515,6 +1542,7 @@ async function connect(options = {}) {
   updateRoomUi();
 
   if (location.protocol === "file:") {
+    isConnecting = false;
     showFileMode();
     return;
   }
@@ -1523,8 +1551,9 @@ async function connect(options = {}) {
   if (socket) {
     disconnect({ intentional: false });
   }
+  isConnecting = true;
   intentionalDisconnect = false;
-  clearTimeout(reconnectTimer);
+  clearReconnectTimer();
 
   const protocol = location.protocol === "https:" ? "wss" : "ws";
   
@@ -1556,16 +1585,17 @@ async function connect(options = {}) {
   queryParams.set("files", "r2-v1");
   const sessionStartedAt = performance.now();
   if (legacySessionBootstrap || options.forceSession) try {
-    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(20000) });
     if (response.status !== 204) {
       const mismatch = response.status === 404 || response.status === 405 || response.status === 200;
       throw new Error(mismatch ? 'Server update required. Restart the Node server or redeploy the complete app.' : 'Could not establish a secure session. Retrying shortly.');
     }
   } catch (error) {
     if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
+    isConnecting = false;
     setConnection('Connection unavailable', 'offline');
-    showToast(error.message || 'Connection unavailable. Please retry.');
-    reconnectTimer = setTimeout(() => connect(), 30000);
+    showToast(error.message || 'Connection unavailable. Retrying...');
+    scheduleReconnect();
     return;
   }
   if (generation !== connectGeneration || requestedRoom !== currentRoomId) return;
@@ -1603,8 +1633,21 @@ async function connect(options = {}) {
   updateSendState();
   setConnection("Connecting...", "waiting");
 
+  handshakeTimer = setTimeout(() => {
+    handshakeTimer = null;
+    if (socket !== curSocket || curSocket.readyState !== WebSocket.CONNECTING) return;
+    console.warn("[Shareli] Connection handshake timed out; retrying...");
+    isConnecting = false;
+    socket = null;
+    failPendingMessagesForSocket(curSocket);
+    try { curSocket.close(); } catch (e) {}
+    scheduleReconnect();
+  }, 18000);
+
   curSocket.addEventListener("open", () => {
     if (socket !== curSocket) return;
+    clearHandshakeTimer();
+    isConnecting = false;
     openedAt = performance.now();
     timing.handshakeMs = Math.round(openedAt - handshakeStartedAt);
     requestHistory(); // Pipeline sync with the handshake instead of waiting for hello.
@@ -1949,14 +1992,21 @@ async function connect(options = {}) {
 
   curSocket.addEventListener("close", () => {
     if (socket !== curSocket) return;
+    clearHandshakeTimer();
+    isConnecting = false;
     resetAttachmentLoading();
     stopHeartbeat();
     failPendingMessagesForSocket(curSocket);
     // A cached new client can encounter an older backend during a rolling deploy.
-    // Attempt the previous secure session endpoint once, then use normal backoff.
+    // Attempt the previous secure session endpoint once with jitter to avoid a thundering herd.
     if (!openedAt && !legacySessionBootstrap && !options.forceSession && !intentionalDisconnect) {
       legacySessionBootstrap = true;
-      void connect({ forceSession: true });
+      clearReconnectTimer();
+      const jitter = 200 + Math.floor(Math.random() * 700);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connect({ forceSession: true });
+      }, jitter);
       return;
     }
     scheduleReconnect();
@@ -2016,14 +2066,16 @@ function scheduleReconnect() {
     return;
   }
 
+  isConnecting = false;
   isConnected = false;
   updateSendState();
-  clearTimeout(reconnectTimer);
+  clearReconnectTimer();
 
   // If the browser knows the device is offline, update UI and poll gently
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     setConnection("Offline (No Internet)", "offline");
     reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
       if (typeof navigator !== "undefined" && navigator.onLine) {
         forceReconnect("online_poll");
       } else {
@@ -2037,7 +2089,10 @@ function scheduleReconnect() {
   reconnectAttempts += 1;
   // Jitter prevents all clients reconnecting together during a server restart.
   const delay = Math.min(1200 * Math.pow(1.6, reconnectAttempts - 1), 30000) * (0.8 + Math.random() * 0.4);
-  reconnectTimer = setTimeout(connect, delay);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connect();
+  }, delay);
 }
 
 function getRoomIdFromUrl() {
@@ -2118,7 +2173,7 @@ function switchRoom(roomId, options = {}) {
 
   const shouldPushState = options.pushState !== false;
 
-  clearTimeout(reconnectTimer);
+  clearReconnectTimer();
   saveDraft();
   stopAudioPlayer();
   currentRoomId = normalizeRoomId(roomId);
@@ -4242,11 +4297,17 @@ async function sendTypingSoon() {
   }, 300);
 }
 
+let lastRenderedPresenceKey = "";
 function renderPeople(users, count) {
-  peopleCount.textContent = `${count} ${count === 1 ? "person" : "people"}`;
-  peopleList.innerHTML = "";
+  const safeUsers = Array.isArray(users) ? users : [];
+  const nextKey = `${count}|${clientId}|${safeUsers.map(u => `${u.id}:${u.name}:${u.color}:${u.isDevAdmin ? 1 : 0}`).join(",")}`;
+  if (nextKey === lastRenderedPresenceKey) return;
+  lastRenderedPresenceKey = nextKey;
 
-  for (const user of users) {
+  peopleCount.textContent = `${count} ${count === 1 ? "person" : "people"}`;
+  const fragment = document.createDocumentFragment();
+
+  for (const user of safeUsers) {
     const item = document.createElement("div");
     item.className = "person";
 
@@ -4275,8 +4336,9 @@ function renderPeople(users, count) {
     }
 
     item.append(avatar, name);
-    peopleList.append(item);
+    fragment.append(item);
   }
+  peopleList.replaceChildren(fragment);
 }
 
 // Sidebar toggle logic
@@ -5587,7 +5649,7 @@ newRoomButton.addEventListener("click", () => {
       const prevKey = nextKey;
 
       // Reset state manually then call connect directly to avoid key overwrite
-      clearTimeout(reconnectTimer);
+      clearReconnectTimer();
       currentRoomId = normalizeRoomId(roomId);
       roomSwitchInProgress = true;
       messages = [];
@@ -6728,8 +6790,7 @@ function checkAndRecoverConnection(reason) {
   if (now - lastResumeCheck < 1500) return;
   lastResumeCheck = now;
 
-  const isConnecting = socket && socket.readyState === WebSocket.CONNECTING;
-  if (isConnecting) return;
+  if (isConnecting || (socket && socket.readyState === WebSocket.CONNECTING)) return;
 
   if (!isConnectionHealthy(25000)) {
     console.log(`[Shareli] ${reason}: connection was not healthy. Reconnecting...`);
@@ -6752,6 +6813,7 @@ window.addEventListener("focus", () => {
 setInterval(() => {
   if (isAwaitingPassword || intentionalDisconnect) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  if (isConnecting || (socket && socket.readyState === WebSocket.CONNECTING)) return;
   if (!isConnected && !reconnectTimer) {
     console.log("[Shareli] Watchdog noticed disconnected state without timer. Reconnecting...");
     forceReconnect("periodic_watchdog");

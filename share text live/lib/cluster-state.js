@@ -69,6 +69,15 @@ if redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'NX') then
 end
 return {0}`;
 
+const LOAD_ROOM_IF_STALE_LUA = `-- shareli:load-if-stale:v1
+local rev = redis.call('GET', KEYS[1])
+if rev and ARGV[1] ~= '' and rev == ARGV[1] then
+  return {1, rev}
+end
+local raw = redis.call('GET', KEYS[2])
+if not raw then return {0, rev} end
+return {2, rev, raw}`;
+
 const PREPARE_R2_TICKET_LUA = `-- shareli:r2-prepare:v1
 if redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
 redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
@@ -139,7 +148,8 @@ function hydrateRoom(raw) {
   };
 }
 
-const MAX_ROOM_CACHE = 256;
+const MAX_ROOM_CACHE = 128;
+const MAX_ROOM_CACHE_BYTES = 96 * 1024 * 1024;
 const ROOM_CACHE_TTL_MS = 120000;
 
 function flatToObject(flat) {
@@ -157,29 +167,53 @@ function createClusterState(env = process.env, options = {}) {
   const client = createRespClient(url);
   const localRoomQueues = new Map();
   const roomCache = new Map();
-  const stats = { rejectedCommits: 0, casCommits: 0, casConflicts: 0, publishErrors: 0, unlockErrors: 0 };
+  const inflightRoomLoads = new Map();
+  const inflightRoomMeta = new Map();
+  let totalRoomCacheBytes = 0;
+  const stats = {
+    rejectedCommits: 0,
+    casCommits: 0,
+    casConflicts: 0,
+    publishErrors: 0,
+    unlockErrors: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    coalescedLoads: 0
+  };
 
   const key = suffix => `${prefix}${suffix}`;
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-  function cacheRoomRaw(roomId, raw, revision) {
+  function deleteCachedRoom(roomId) {
+    const existing = roomCache.get(roomId);
+    if (existing) {
+      totalRoomCacheBytes = Math.max(0, totalRoomCacheBytes - existing.rawBytes);
+      roomCache.delete(roomId);
+    }
+  }
+
+  function cacheRoomRaw(roomId, raw, revision, readOnlyRoom = null) {
     if (!raw || !revision) return;
-    roomCache.delete(roomId);
-    roomCache.set(roomId, { raw, revision, updatedAt: Date.now() });
-    while (roomCache.size > MAX_ROOM_CACHE) {
-      roomCache.delete(roomCache.keys().next().value);
+    deleteCachedRoom(roomId);
+    inflightRoomLoads.delete(roomId);
+    const rawBytes = Buffer.byteLength(raw);
+    roomCache.set(roomId, { raw, rawBytes, revision, readOnlyRoom: readOnlyRoom || null, updatedAt: Date.now() });
+    totalRoomCacheBytes += rawBytes;
+    while (roomCache.size > MAX_ROOM_CACHE || (roomCache.size > 1 && totalRoomCacheBytes > MAX_ROOM_CACHE_BYTES)) {
+      deleteCachedRoom(roomCache.keys().next().value);
     }
   }
 
   function invalidateRoom(roomId) {
-    roomCache.delete(roomId);
+    deleteCachedRoom(roomId);
+    inflightRoomLoads.delete(roomId);
   }
 
   function getCachedRoom(roomId) {
     const entry = roomCache.get(roomId);
     if (!entry) return null;
     if (Date.now() - entry.updatedAt > ROOM_CACHE_TTL_MS) {
-      roomCache.delete(roomId);
+      deleteCachedRoom(roomId);
       return null;
     }
     roomCache.delete(roomId);
@@ -189,9 +223,15 @@ function createClusterState(env = process.env, options = {}) {
       room.revision = entry.revision;
       return room;
     } catch {
-      roomCache.delete(roomId);
+      deleteCachedRoom(roomId);
       return null;
     }
+  }
+
+  function getEntryReadOnlyRoom(entry) {
+    if (!entry) return null;
+    if (!entry.readOnlyRoom) entry.readOnlyRoom = hydrateRoom(entry.raw);
+    return entry.readOnlyRoom;
   }
 
   function parsePresenceMap(all) {
@@ -230,7 +270,7 @@ function createClusterState(env = process.env, options = {}) {
     catch { stats.unlockErrors++; } // The lease expires; never delete a new owner's lock.
   }
 
-  async function acquireAndLoad(roomId, ttlMs = 4000, waitMs = 3500) {
+  async function acquireAndLoad(roomId, ttlMs = 4000, waitMs = 5000) {
     const token = crypto.randomUUID();
     const deadline = Date.now() + waitMs;
     const lockKey = key(`lock:${roomId}`);
@@ -400,6 +440,111 @@ function createClusterState(env = process.env, options = {}) {
     });
   }
 
+  async function fetchFreshRoomPair(roomId) {
+    const [rev, raw] = await client.pipeline([
+      ['GET', key(`revision:${roomId}`)],
+      ['GET', key(`room:${roomId}`)]
+    ]);
+    return { rev, raw };
+  }
+
+  /** Coalesces concurrent room reads and skips multi-MB transfers when revision matches cache. */
+  function loadRoomEntry(roomId) {
+    const inflight = inflightRoomLoads.get(roomId);
+    if (inflight) {
+      stats.coalescedLoads++;
+      return inflight;
+    }
+    let promise;
+    promise = (async () => {
+      const cached = roomCache.get(roomId);
+      const validCached = cached && (Date.now() - cached.updatedAt <= ROOM_CACHE_TTL_MS) ? cached : null;
+      let status = 0;
+      let rev = null;
+      let raw = null;
+      if (validCached?.revision) {
+        try {
+          const reply = await client.command('EVAL', LOAD_ROOM_IF_STALE_LUA, '2',
+            key(`revision:${roomId}`), key(`room:${roomId}`), validCached.revision);
+          status = Array.isArray(reply) ? reply[0] : 0;
+          rev = Array.isArray(reply) ? reply[1] : null;
+          raw = Array.isArray(reply) ? reply[2] : null;
+        } catch (err) {
+          if (!/unknown command|noscript/i.test(err?.message || '')) throw err;
+          ({ rev, raw } = await fetchFreshRoomPair(roomId));
+          status = raw ? 2 : 0;
+        }
+      } else {
+        ({ rev, raw } = await fetchFreshRoomPair(roomId));
+        status = raw ? 2 : 0;
+      }
+
+      if (status === 1 && validCached) {
+        stats.cacheHits++;
+        if (inflightRoomLoads.get(roomId) === promise) {
+          cacheRoomRaw(roomId, validCached.raw, validCached.revision, validCached.readOnlyRoom);
+          return roomCache.get(roomId);
+        }
+        return validCached;
+      }
+      if (status === 0 || typeof raw !== 'string') {
+        stats.cacheMisses++;
+        if (inflightRoomLoads.get(roomId) === promise) deleteCachedRoom(roomId);
+        return null;
+      }
+      stats.cacheMisses++;
+      const parsed = hydrateRoom(raw);
+      const resolvedRev = (typeof rev === 'string' && rev) || parsed.revision || null;
+      if (resolvedRev) parsed.revision = resolvedRev;
+      const entry = {
+        raw,
+        rawBytes: Buffer.byteLength(raw),
+        revision: resolvedRev,
+        readOnlyRoom: parsed,
+        updatedAt: Date.now()
+      };
+      if (inflightRoomLoads.get(roomId) === promise) {
+        if (resolvedRev) {
+          cacheRoomRaw(roomId, raw, resolvedRev, parsed);
+          return roomCache.get(roomId) || entry;
+        }
+        deleteCachedRoom(roomId);
+      }
+      return entry;
+    })().finally(() => {
+      if (inflightRoomLoads.get(roomId) === promise) inflightRoomLoads.delete(roomId);
+    });
+    inflightRoomLoads.set(roomId, promise);
+    return promise;
+  }
+
+  function loadSharedUpgradeMeta(roomId, includePresence) {
+    const metaKey = `${roomId}:${includePresence ? 1 : 0}`;
+    const inflight = inflightRoomMeta.get(metaKey);
+    if (inflight) return inflight;
+    const cmds = [['HGETALL', key(`typing:${roomId}`)]];
+    if (includePresence) cmds.push(['HGETALL', key(`presence:${roomId}`)]);
+    const promise = client.pipeline(cmds).then(([typingFlat, presenceFlat]) => {
+      const typingParsed = parseTypingMap(flatToObject(typingFlat));
+      if (typingParsed.stale.length) {
+        void client.command('HDEL', key(`typing:${roomId}`), ...typingParsed.stale).catch(() => {});
+      }
+      let presence = [];
+      if (includePresence && presenceFlat) {
+        const parsed = parsePresenceMap(flatToObject(presenceFlat));
+        if (parsed.staleFields.length) {
+          void client.command('HDEL', key(`presence:${roomId}`), ...parsed.staleFields).catch(() => {});
+        }
+        presence = parsed.users;
+      }
+      return { drafts: typingParsed.drafts, presence };
+    }).finally(() => {
+      if (inflightRoomMeta.get(metaKey) === promise) inflightRoomMeta.delete(metaKey);
+    });
+    inflightRoomMeta.set(metaKey, promise);
+    return promise;
+  }
+
   return {
     stats,
     hydrateRoom,
@@ -410,44 +555,30 @@ function createClusterState(env = process.env, options = {}) {
     runRoomTransaction,
 
     async loadRoom(roomId) {
-      const raw = await client.command('GET', key(`room:${roomId}`));
-      if (!raw) {
-        invalidateRoom(roomId);
-        return null;
-      }
-      const room = hydrateRoom(raw);
-      if (room?.revision) cacheRoomRaw(roomId, raw, room.revision);
-      return room;
+      const entry = await loadRoomEntry(roomId);
+      return entry ? hydrateRoom(entry.raw) : null;
+    },
+
+    async loadRoomSnapshot(roomId) {
+      const entry = await loadRoomEntry(roomId);
+      return entry ? getEntryReadOnlyRoom(entry) : null;
     },
 
     async loadUpgradeBundle(roomId, abuseKey, authKey, includePresence = false) {
-      const cmds = [
-        ['GET', key(`room:${roomId}`)],
-        ['HGETALL', key(`typing:${roomId}`)],
-        ['GET', key(`abuse:${abuseKey}`)],
-        ['GET', key(`fail:room:${authKey}`)]
-      ];
-      if (includePresence) cmds.push(['HGETALL', key(`presence:${roomId}`)],);
-      const [roomRaw, typingFlat, abuseRaw, failRaw, presenceFlat] = await client.pipeline(cmds);
-      const room = roomRaw ? hydrateRoom(roomRaw) : null;
-      if (room?.revision) cacheRoomRaw(roomId, roomRaw, room.revision);
-      const typingParsed = parseTypingMap(flatToObject(typingFlat));
-      if (typingParsed.stale.length) {
-        void client.command('HDEL', key(`typing:${roomId}`), ...typingParsed.stale).catch(() => {});
-      }
+      const userCmds = [['GET', key(`abuse:${abuseKey}`)]];
+      if (roomId !== 'public') userCmds.push(['GET', key(`fail:room:${authKey}`)]);
+      const [roomEntry, sharedMeta, userResults] = await Promise.all([
+        loadRoomEntry(roomId),
+        loadSharedUpgradeMeta(roomId, includePresence),
+        client.pipeline(userCmds)
+      ]);
+      const room = roomEntry ? getEntryReadOnlyRoom(roomEntry) : null;
+      const [abuseRaw, failRaw] = userResults || [];
       let abuse = null;
       if (abuseRaw) { try { abuse = JSON.parse(abuseRaw); } catch {} }
       let failedAttempt = null;
       if (failRaw) { try { failedAttempt = JSON.parse(failRaw); } catch {} }
-      let presence = [];
-      if (includePresence && presenceFlat) {
-        const parsed = parsePresenceMap(flatToObject(presenceFlat));
-        if (parsed.staleFields.length) {
-          void client.command('HDEL', key(`presence:${roomId}`), ...parsed.staleFields).catch(() => {});
-        }
-        presence = parsed.users;
-      }
-      return { room, drafts: typingParsed.drafts, abuse, failedAttempt, presence };
+      return { room, drafts: sharedMeta.drafts, abuse, failedAttempt, presence: sharedMeta.presence };
     },
 
     async saveRoom(room, options = {}) {

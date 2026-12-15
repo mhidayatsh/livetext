@@ -106,7 +106,7 @@ class RespConnection {
     const socket = this.cfg.useTls
       ? tls.connect({ host: this.cfg.host, port: this.cfg.port, servername: net.isIP(this.cfg.host) ? undefined : this.cfg.host })
       : net.createConnection({ host: this.cfg.host, port: this.cfg.port });
-    const conn = { socket, parser: new RespParser(), pending: [], failed: false };
+    const conn = { socket, parser: new RespParser(), pending: [], failed: false, headTimer: null };
     this.connection = conn;
     this.connectPromise = new Promise((resolve, reject) => {
       conn.rejectConnect = reject;
@@ -133,6 +133,7 @@ class RespConnection {
       socket.on('data', chunk => {
         if (conn.failed || this.connection !== conn) return;
         try {
+          let shifted = 0;
           for (const value of conn.parser.push(chunk)) {
             if (this.onPush && Array.isArray(value) && value[0] === 'message') {
               this.onPush(value[1], value[2]);
@@ -140,9 +141,15 @@ class RespConnection {
             }
             const job = conn.pending.shift();
             if (!job) continue;
-            clearTimeout(job.timer);
+            shifted++;
             if (value && typeof value === 'object' && value.__respError) job.reject(new Error(value.__respError));
             else job.resolve(value);
+          }
+          if (conn.pending.length === 0) {
+            clearTimeout(conn.headTimer);
+            conn.headTimer = null;
+          } else if (shifted > 0 || conn.parser.buf.length > 0) {
+            this.armHeadTimer(conn);
           }
         } catch (error) { this.drop(conn, error); }
       });
@@ -152,13 +159,24 @@ class RespConnection {
     return this.connectPromise;
   }
 
+  armHeadTimer(conn) {
+    clearTimeout(conn.headTimer);
+    conn.headTimer = null;
+    if (!conn || conn.failed || conn.pending.length === 0) return;
+    const head = conn.pending[0];
+    conn.headTimer = setTimeout(() => {
+      this.drop(conn, new Error(`Valkey/Redis command timeout: ${head.cmd}`));
+    }, head.timeoutMs);
+  }
+
   drop(conn, error) {
     if (!conn || conn.failed) return;
     conn.failed = true;
     clearTimeout(conn.timer);
+    clearTimeout(conn.headTimer);
+    conn.headTimer = null;
     // Fail the entire FIFO: RESP2 has no IDs to match a late reply after timeout.
     for (const job of conn.pending.splice(0)) {
-      clearTimeout(job.timer);
       job.reject(error);
     }
     conn.rejectConnect?.(error);
@@ -189,14 +207,15 @@ class RespConnection {
     if (this.closed || !conn || conn.failed || conn.socket.destroyed || !conn.socket.writable) {
       return Promise.reject(new Error('Valkey/Redis socket unavailable'));
     }
+    const wasEmpty = conn.pending.length === 0;
     const encoded = [];
     const promises = commands.map(args => {
       encoded.push(encodeCommand(args));
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => this.drop(conn, new Error(`Valkey/Redis command timeout: ${args[0]}`)), timeoutMs);
-        conn.pending.push({ resolve, reject, timer });
+        conn.pending.push({ resolve, reject, cmd: args[0], timeoutMs });
       });
     });
+    if (wasEmpty) this.armHeadTimer(conn);
     try { conn.socket.write(encoded.length === 1 ? encoded[0] : Buffer.concat(encoded)); }
     catch (error) { this.drop(conn, error); }
     return Promise.all(promises);

@@ -263,6 +263,14 @@ async function startMockRespServer({ onCommand = null } = {}) {
             kv.set(keys[0], argv[0]);
             expiries.set(keys[0], Date.now() + Number(argv[1]));
             socket.write(encodeResp([1, kv.has(keys[1]) ? kv.get(keys[1]) : null]));
+          } else if (script.startsWith('-- shareli:load-if-stale:v1')) {
+            pruneIfExpired(keys[0]);
+            pruneIfExpired(keys[1]);
+            const rev = kv.has(keys[0]) ? kv.get(keys[0]) : null;
+            if (rev && argv[0] && rev === argv[0]) { socket.write(encodeResp([1, rev])); continue; }
+            const raw = kv.has(keys[1]) ? kv.get(keys[1]) : null;
+            if (!raw) { socket.write(encodeResp([0, rev])); continue; }
+            socket.write(encodeResp([2, rev, raw]));
           } else if (script.startsWith('-- shareli:r2-prepare:v1')) {
             pruneIfExpired(keys[0]);
             if ((hashes.get(keys[0])?.size || 0) >= Number(argv[0])) { socket.write(encodeResp(0)); continue; }
