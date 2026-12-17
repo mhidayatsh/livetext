@@ -949,6 +949,22 @@ test('Rapid page reloads defer history explicitly and restore retained messages 
   assert.deepEqual((await client.waitForMessage(m => m.type === 'syncComplete')).ids, [ack.message.id]);
 });
 
+test('Opt-in protocol 3 delivers history without a separate sync request', async t => {
+  const path = '/ws?protocol=3&bootstrap=1&room=startup-test';
+  const sender = await connectWs(path);
+  t.after(() => sender.close());
+  assert.equal((await sender.waitForMessage(m => m.type === 'hello')).initialSync, false);
+  sender.sendJson({ type: 'create', clientMsgId: 'auto', text: 'sample' });
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck');
+  const reader = await connectWs(path + '&initialSync=1');
+  t.after(() => reader.close());
+  const hello = await reader.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.initialSync, true);
+  assert.ok(hello.serverJoinMs >= 0);
+  assert.equal((await reader.waitForMessage(m => m.type === 'history')).message.text, 'sample');
+  assert.deepEqual((await reader.waitForMessage(m => m.type === 'syncComplete')).ids, [ack.message.id]);
+});
+
 test('Custom lifetime accepts whole seconds within the existing limits', async t => {
   const client = await connectWs('/?room=custom-lifetime');
   t.after(() => client.close());
@@ -1033,6 +1049,16 @@ test('Metadata-only acknowledgement reconciles exactly once with local plaintext
   assert.equal(h.ctx.pendingMessages.size, 0);
   assert.equal(h.ctx.messages.length, 1);
   assert.equal(h.ctx.messages[0].text, 'local file body');
+});
+
+test('A new auto-received file leaves cache work to the bounded loader', async () => {
+  const h = clientEventHarness();
+  h.ctx.dataSaverEnabled = () => false;
+  let reads = 0;
+  h.ctx.window.ShareliAttachments.get = async () => { reads++; return null; };
+  await h.deliver({ type: 'newMessage', message: { id: 'file', authorId: 'peer', updatedAt: 2, isFile: true, deferred: true } });
+  assert.equal(reads, 0);
+  assert.equal(h.ctx.messages[0].deferred, true);
 });
 
 test('Encrypted attachment descriptions and cached bodies hydrate before history rendering', async () => {

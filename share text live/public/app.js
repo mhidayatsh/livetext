@@ -788,7 +788,7 @@ async function sendCreate(payload, expectedRoom, options = {}) {
       ![0, 10000, 30000, 120000, 600000].includes(payload.expiresInMs)) {
     throw new Error("Message not sent. This server needs an update for custom timers. Choose a preset or reconnect.");
   }
-  if (!payload.isFile || !directFileOrigin) return send(payload);
+  if (!payload.isFile || !directFileOrigin) return send(payload, options.rawBytes);
   let bytes = options.rawBytes || null;
   let ticketPromise = options.ticketPromise || null;
   if (bytes && !ticketPromise) ticketPromise = requestUploadTicket(bytes.length);
@@ -1360,6 +1360,7 @@ async function encryptText(plainText) {
 // Helper to convert Uint8Array to base64 (synchronous fast path for small buffers)
 async function bufferToBase64(buffer) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
   if (bytes.byteLength <= 16384) {
     let binary = '';
     for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
@@ -1412,6 +1413,7 @@ async function encryptTextWithBytes(plainText) {
 
 // Fast synchronous conversion for small payloads; fetch data-URL for large buffers.
 async function base64ToBuffer(base64) {
+  if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(base64).buffer;
   if (base64.length <= 24576) {
     const bin = atob(base64);
     const out = new Uint8Array(bin.length);
@@ -1629,6 +1631,8 @@ async function connect(options = {}) {
 
   timing.sessionMs = Math.round(performance.now() - sessionStartedAt);
   queryParams.set('bootstrap', '1');
+  const initialSync = messages.length === 0;
+  if (initialSync) queryParams.set('initialSync', '1');
 
   // Developer admin: handled via shareli_dev_mode cookie (set by /admin/enter)
   // Cookie is HttpOnly so JS can't read it, but browser sends it automatically
@@ -1694,7 +1698,7 @@ async function connect(options = {}) {
     isConnecting = false;
     openedAt = performance.now();
     timing.handshakeMs = Math.round(openedAt - handshakeStartedAt);
-    requestHistory(); // Pipeline sync with the handshake instead of waiting for hello.
+    if (!initialSync) requestHistory(); // Reconnect with known versions.
     // Wait for the authorized room identity before enabling the composer.
     lastPongTime = Date.now();
     updateSendState();
@@ -1741,7 +1745,9 @@ async function connect(options = {}) {
       if (payload.type === 'messageAck') {
         const uploaded = window.ShareliAttachments.take(payload.clientMsgId || incoming.clientMsgId);
         if (uploaded) void window.ShareliAttachments.put(requestedRoom, incoming, uploaded);
-      } else if (incoming.deferred) {
+      } else if (incoming.deferred && (payload.type !== 'newMessage' || dataSaverEnabled())) {
+        // New automatic transfers look up the cache in the bounded loader. Avoid
+        // blocking the socket queue on a duplicate IndexedDB read.
         const cached = await window.ShareliAttachments.get(requestedRoom, incoming);
         if (cached) { incoming.text = cached; incoming.deferred = false; }
       } else if (incoming.isFile && incoming.text) {
@@ -1802,6 +1808,9 @@ async function connect(options = {}) {
       }
       isConnected = true;
       reconnectAttempts = 0;
+      timing.storeReadMs = payload.storeReadMs ?? null;
+      timing.serverJoinMs = payload.serverJoinMs ?? null;
+      if (initialSync && payload.initialSync === true) historyRequested = true;
       curSocket.customTimers = payload.customTimers === true;
       directFileOrigin = payload.directFiles?.origin || null;
       historySyncPending = payload.protocolVersion >= 2;
@@ -1896,6 +1905,7 @@ async function connect(options = {}) {
       historySyncPending = false;
       clearTimeout(historyRetryTimer);
       setConnection('Connected live', 'online');
+      window.dispatchEvent(new Event('shareli-connected'));
       const activeIds = new Set(payload.ids || []);
       for (const message of messages) {
         if (!activeIds.has(message.id) && !message.id.startsWith('temp-')) stopAudioPlayer(message.id);
@@ -2575,18 +2585,24 @@ function showFileMode() {
   renderMessages();
 }
 
-function encodeAttachmentWire(payload) {
-  if (payload.type !== 'create' || !payload.isFile || !/^[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]+={0,2}$/.test(payload.text || '')) return null;
+function encodeAttachmentWire(payload, rawBytes) {
+  if (payload.type !== 'create' || !payload.isFile) return null;
+  // A fresh upload already has the encrypted IV + ciphertext. Only retries
+  // restored from the text cache need to decode base64 again.
+  if (!rawBytes) {
+    if (!/^[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]+={0,2}$/.test(payload.text || '')) return null;
+    const [iv, cipher] = payload.text.split(':').map(part => atob(part));
+    rawBytes = new Uint8Array(iv.length + cipher.length);
+    for (let i = 0; i < iv.length; i++) rawBytes[i] = iv.charCodeAt(i);
+    for (let i = 0; i < cipher.length; i++) rawBytes[iv.length + i] = cipher.charCodeAt(i);
+  }
   const metadata = { ...payload }; delete metadata.text;
   const header = new TextEncoder().encode(JSON.stringify(metadata));
   if (header.length > 8192) return null;
-  const [iv, cipher] = payload.text.split(':').map(part => atob(part));
-  const bytes = new Uint8Array(8 + header.length + iv.length + cipher.length);
+  const bytes = new Uint8Array(8 + header.length + rawBytes.length);
   bytes.set([83, 76, 66, 49]); new DataView(bytes.buffer).setUint32(4, header.length);
   bytes.set(header, 8);
-  let offset = 8 + header.length;
-  for (let i = 0; i < iv.length; i++) bytes[offset++] = iv.charCodeAt(i);
-  for (let i = 0; i < cipher.length; i++) bytes[offset++] = cipher.charCodeAt(i);
+  bytes.set(rawBytes, 8 + header.length);
   return bytes;
 }
 async function decodeAttachmentWire(data) {
@@ -2601,10 +2617,10 @@ async function decodeAttachmentWire(data) {
   return payload;
 }
 
-function send(payload) {
+function send(payload, rawBytes) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
   if (payload.type === 'create') window.ShareliAttachments.remember(payload);
-  socket.send(encodeAttachmentWire(payload) || JSON.stringify(payload));
+  socket.send(encodeAttachmentWire(payload, rawBytes) || JSON.stringify(payload));
   return true;
 }
 
@@ -6067,7 +6083,10 @@ messageForm.addEventListener("submit", async (event) => {
   updateOwnLivePreview();
   saveDraft();
   updateSendState();
-  send({ type: "typing", text: "" });
+  // The create transaction clears drafts. Don't enqueue another database
+  // write and broadcast ahead of the next send when previews are disabled.
+  clearTimeout(typingTimer);
+  if (typingPreviewEnabled()) send({ type: "typing", text: "" });
 
   resetSendButtonState();
   if (!isUserMuted()) {
@@ -6959,13 +6978,22 @@ setInterval(() => {
 
 // Register Service Worker for PWA + Notifications + Web Share Target
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js')
+  const installWorker = () => navigator.serviceWorker.register('/sw.js')
     .then((registration) => {
       console.log('ServiceWorker registered:', registration.scope);
     })
     .catch((err) => {
       console.warn('ServiceWorker registration failed:', err);
     });
+  // Keep precaching off the critical connection path, even on a slow link.
+  let workerTimer;
+  function startWorker() {
+    clearTimeout(workerTimer);
+    window.removeEventListener('shareli-connected', startWorker);
+    void installWorker();
+  }
+  window.addEventListener('shareli-connected', startWorker);
+  workerTimer = setTimeout(startWorker, 8000);
 }
 
 // Check for shared content from Web Share Target API

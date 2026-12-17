@@ -342,8 +342,22 @@ for (const file of fs.readdirSync(PUBLIC_DIR, { recursive: true, withFileTypes: 
 
 // Coalesce concurrent reads and compression. Production assets change with the build.
 const staticResponses = new Map();
+// One immutable startup request. Keep individual routes for older pages and offline clients.
+const startupScripts = ['/vendor/qrcode.js', '/vendor/marked.js', '/vendor/purify.js',
+  '/vendor/highlight.js', '/vendor/dart.js', '/attachment-tools.js', '/app.js'];
+const startupKey = Symbol('startup');
 async function readStatic(filePath) {
-  const content = await fs.promises.readFile(filePath);
+  let content;
+  if (filePath === startupKey) {
+    const sources = await Promise.all(startupScripts.map(url => fs.promises.readFile(staticFiles.get(url), 'utf8')));
+    content = Buffer.from(sources.join('\n;\n'));
+  } else {
+    content = await fs.promises.readFile(filePath);
+    if (filePath === staticFiles.get('/index.html')) {
+      content = Buffer.from(content.toString().replace(/<!-- startup:start -->[\s\S]*?<!-- startup:end -->/,
+        `<script src="/app.js?v=${BUILD_ID}&amp;bundle=5" defer fetchpriority="high"></script>`));
+    }
+  }
   const etag = '"' + crypto.createHash('sha256').update(content).digest('hex').slice(0, 24) + '"';
   return { content, etag };
 }
@@ -1051,16 +1065,16 @@ async function withRoomState(roomId, fn, options = {}) {
         committedOutcome = { events: tx.events, typingCleared };
       }
     };
-  }, { optimistic });
+  }, { optimistic, tryInsert: createIfMissing && options.tryInsert === true });
 
   if (committedOutcome) {
+    // Deliver committed messages immediately, without waiting for the typing list.
+    const delivery = emitClusterEvents(committedOutcome.events);
     if (committedOutcome.typingCleared) {
       const drafts = await clusterStore.getActiveTypingDrafts(id).catch(() => []);
-      committedOutcome.events.push({ type: 'typing', roomId: id, drafts });
+      await emitClusterEvents([{ type: 'typing', roomId: id, drafts }]);
     }
-    if (committedOutcome.events.length > 0) {
-      await emitClusterEvents(committedOutcome.events);
-    }
+    await delivery;
   }
   return result;
 }
@@ -3326,7 +3340,8 @@ async function serveFile(req, res) {
     : browserAssets.has(resource) && version === BUILD_ID
       ? { 'Cache-Control': 'public, max-age=31536000, immutable' }
       : getCacheHeaders(filePath, version);
-  const asset = await loadStatic(filePath);
+  const bundled = resource === '/app.js' && params?.get('bundle') === '5';
+  const asset = await loadStatic(bundled ? startupKey : filePath);
   const headers = { ...SECURITY_HEADERS, ...cacheHeaders, ETag: asset.etag, Vary: 'Accept-Encoding',
     'Content-Type': mimeTypes[ext] || 'application/octet-stream' };
   if (req.headers['if-none-match'] === asset.etag) {
@@ -3360,6 +3375,7 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 async function handleUpgrade(req, socket, head) {
+  const upgradeStarted = performance.now();
   socket.on("error", () => {});
   if (!req.headers.upgrade || req.headers.upgrade.toLowerCase() !== "websocket" || !req.headers["sec-websocket-key"]) {
     socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
@@ -3430,6 +3446,8 @@ async function handleUpgrade(req, socket, head) {
     providedAuth = credentials[1];
     providedAdminToken = credentials[2] || null;
   }
+  let storeReadMs = 0;
+  const initialSync = protocolVersion === 3 && requestUrl.searchParams.get('initialSync') === '1';
   const normalizedRoomId = normalizeRoomId(requestUrl.searchParams.get("room"));
   const connectionId = crypto.randomUUID();
   const sessionId = requestUrl.searchParams.get("sessionId");
@@ -3484,6 +3502,7 @@ async function handleUpgrade(req, socket, head) {
 
     if (clusterStore) {
       const isTransientClusterError = err => /Valkey\/Redis (socket unavailable|connection lost|connection timeout|command timeout)/i.test(err?.message || '');
+      const readStarted = performance.now();
       let bundle;
       try {
         bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, trackTab);
@@ -3492,6 +3511,7 @@ async function handleUpgrade(req, socket, head) {
         await new Promise(r => setTimeout(r, 200));
         bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, trackTab);
       }
+      storeReadMs = Math.round(performance.now() - readStarted);
       const existing = bundle.room;
       if (canReadUpgradeRoom(existing)) {
         await checkRoomAuth(existing, bundle.failedAttempt || null);
@@ -3512,6 +3532,7 @@ async function handleUpgrade(req, socket, head) {
             createIfMissing: true,
             adminToken: providedAdminToken,
             authHash: providedAuth,
+            tryInsert: !existing,
             optimistic: false
           }).finally(() => {
             if (inflightUpgradeRooms.get(normalizedRoomId) === createPromise) {
@@ -3662,6 +3683,9 @@ async function handleUpgrade(req, socket, head) {
   sendJson(socket, {
     type: "hello",
     customTimers: true,
+    initialSync,
+    storeReadMs,
+    serverJoinMs: Math.round(performance.now() - upgradeStarted),
     protocolVersion: client.protocolVersion,
     buildId: BUILD_ID,
     instanceId: INSTANCE_ID,
@@ -3680,6 +3704,12 @@ async function handleUpgrade(req, socket, head) {
   });
 
   client.directFiles = requestUrl.searchParams.get('files') === 'r2-v1';
+  // Start only after authorization and registration. Reuse the normal sync budget,
+  // fresh membership checks and action queue, including the cooldown response.
+  if (initialSync) {
+    void enqueueClientAction(client, () => processClientAction(client, { type: 'sync', known: [] })
+      .catch(() => socket.destroy()));
+  }
   const historyMsgs = client.protocolVersion >= 2 ? [] : room.messages.filter(m => !m.expiresAt || m.expiresAt > Date.now());
   historyMsgs.forEach(msg => { void sendStoredMessage(client, 'history', msg, {}, room.id); });
   if (!clusterStore) {

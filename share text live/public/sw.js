@@ -1,7 +1,7 @@
-const CACHE_NAME = 'shareli-cache-v82-4';
+const CACHE_NAME = 'shareli-cache-v82-5';
 const OFFLINE_PAGES = ['/faq.html', '/privacy.html', '/terms.html', '/about.html', '/contact.html', '/blog.html'];
 const VENDOR_ASSETS = ['inter.woff2', 'marked.js', 'purify.js', 'highlight.js', 'dart.js', 'highlight.css', 'qrcode.js', 'jsqr.js'].map(file => '/vendor/' + file + '?v=82');
-const ASSETS_TO_CACHE = ['/', '/styles.css?v=82&rev=4', '/app.js?v=82&rev=4', '/attachment-tools.js?v=82', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES, ...VENDOR_ASSETS.filter(url => !url.includes("jsqr.js"))];
+const ASSETS_TO_CACHE = ['/', '/styles.css?v=82&rev=4', '/app.js?v=82&bundle=5', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES, ...VENDOR_ASSETS.filter(url => !url.includes(".js?"))];
 
 // Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {

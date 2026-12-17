@@ -59,7 +59,10 @@ if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end` + COMMIT_BODY_LUA;
 // Optimistic 1-RTT commit: succeeds only when no lock is held and revision matches.
 // On conflict, returns {0, currentRoomRaw, currentRevision} so callers fall back cleanly.
 const COMMIT_ROOM_CAS_LUA = `-- shareli:room-cas:v1
-if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('GET', KEYS[4]) ~= ARGV[1] then
+local inserting = ARGV[1] == ''
+if redis.call('EXISTS', KEYS[1]) == 1 or
+   (inserting and redis.call('EXISTS', KEYS[2], KEYS[4]) > 0) or
+   (not inserting and redis.call('GET', KEYS[4]) ~= ARGV[1]) then
   return {0, redis.call('GET', KEYS[2]), redis.call('GET', KEYS[4])}
 end` + COMMIT_BODY_LUA;
 
@@ -391,8 +394,20 @@ function createClusterState(env = process.env, options = {}) {
   }
 
   /** Executes a room mutation optimistically in 1 RTT via revision CAS, falling back to a 2-RTT lock+load. */
-  function runRoomTransaction(roomId, fn, { optimistic = true, ttlSeconds = ROOM_TTL_SECONDS } = {}) {
+  function runRoomTransaction(roomId, fn, { optimistic = true, tryInsert = false, ttlSeconds = ROOM_TTL_SECONDS } = {}) {
     return enqueueRoom(roomId, async () => {
+      // A missing room can be inserted in one round trip. Any concurrent
+      // creation, tombstone or existing lease forces a fresh locked read.
+      if (tryInsert) {
+        const tx = await fn(null, { optimistic: true });
+        if (tx?.dirty && tx.room && !tx.deleteRoom) {
+          const cas = await commitRoomCas(roomId, tx.room, '', { ttlSeconds });
+          if (cas.committed) {
+            tx.onCommit?.(false);
+            return tx.result;
+          }
+        }
+      }
       if (optimistic) {
         const cached = getCachedRoom(roomId);
         if (cached && cached.revision) {

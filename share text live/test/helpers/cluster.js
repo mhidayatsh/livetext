@@ -306,7 +306,8 @@ async function startMockRespServer({ onCommand = null } = {}) {
             pruneIfExpired(keys[0]);
             pruneIfExpired(keys[1]);
             pruneIfExpired(keys[3]);
-            if (kv.has(keys[0]) || hashes.has(keys[0]) || kv.get(keys[3]) !== argv[0]) {
+            const conflict = argv[0] === '' ? kv.has(keys[1]) || kv.has(keys[3]) : kv.get(keys[3]) !== argv[0];
+            if (kv.has(keys[0]) || hashes.has(keys[0]) || conflict) {
               socket.write(encodeResp([0, kv.has(keys[1]) ? kv.get(keys[1]) : null, kv.has(keys[3]) ? kv.get(keys[3]) : null]));
               continue;
             }

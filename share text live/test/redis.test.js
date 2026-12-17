@@ -54,6 +54,16 @@ test('real Redis atomic commits and transport', async t => {
   const direct = createRespClient(redis.url);
   t.after(() => { a.close(); b.close(); direct.close(); });
 
+  await t.test('simultaneous insert attempts preserve the winning room and credentials', async () => {
+    const outcomes = await Promise.all([a,b].map((store, i) => store.runRoomTransaction('firstjoin', async existing => {
+      if (existing) return { result: existing.authHash };
+      const authHash = 'proof-' + i;
+      return { dirty: true, room: { id: 'firstjoin', authHash, messages: [] }, result: authHash };
+    }, { optimistic: false, tryInsert: true })));
+    assert.equal(outcomes[0], outcomes[1]);
+    assert.equal((await a.loadRoom('firstjoin')).authHash, outcomes[0]);
+  });
+
   await t.test('AUTH, concurrent writers, atomic metadata and revision', async () => {
     assert.equal(await direct.command('PING'), 'PONG');
     await Promise.all(Array.from({ length: 20 }, (_, i) => {

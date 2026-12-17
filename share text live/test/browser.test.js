@@ -57,6 +57,8 @@ for (const engine of (process.env.BROWSERS || 'chromium').split(',')) {
     const phone = await pageAt(390, 844);
     await connected(desktop, base + '/?utm_source=test');
     await connected(phone, base);
+    assert.equal(await phone.locator('script[src]').count(), 1);
+    assert.ok(await phone.evaluate(() => getShareliConnectionTimings()[0].serverJoinMs >= 0));
     assert.ok(await desktop.isVisible('.topbar .mobile-brand'));
     assert.equal(await desktop.textContent('#room-chip'), 'Public');
     await checkAccessibility(desktop);
