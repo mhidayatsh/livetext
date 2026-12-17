@@ -1,4 +1,16 @@
-# Shareli v76: Singapore + optional private R2 storage
+# Shareli Build 82 deployment
+
+[Enzonic preview-only instructions in Hindi](ENZONIC-PREVIEW.md)
+
+## Before switching traffic
+
+- Keep production on its existing namespace. Configure preview with its own Redis or Valkey credentials and isolated database. If a shared endpoint is unavoidable, use a separate ACL and `SHARELI_CLUSTER_PREFIX` for preview. Keep the prefix identical across replicas of the same environment. Isolate R2 and admin credentials as well.
+- Place the app and cache in the same region where possible. Check host logs for restarts, out-of-memory events and 502 responses. A healthy status URL does not verify message delivery.
+- Install with `npm ci --omit=dev`, set `NODE_ENV=production` and run `npm start`. Preserve Host and Origin through the reverse proxy. Pass the WebSocket Upgrade and Sec-WebSocket-Protocol headers without logging credentials. Terminate TLS and overwrite incoming proxy IP and scheme headers at the trusted edge.
+- Deploy the Node backend before opening the new client to traffic. All replicas need Build 82 for the new private-room handshake. Use an isolated preview first and switch the whole release together. Avoid mixed versions. Keep the previous artifact available for rollback.
+- Confirm `/api/status` reports 82. Run the routing checks below, then open a private invite in a separate browser. Verify delivery, attachment downloads, reconnects, a wrong password, and moderation. Check a fresh session and a previously installed PWA.
+- Verify the final public pages and `/sitemap.xml` on production before any search submission. Keep preview deployments behind access controls or apply a site-wide noindex header there.
+
 
 For the existing Enzonic + Render + Cloudflare DNS setup, follow [the step-by-step Hindi guide](SETUP-HINDI.md). Run `npm run check:config -- --production` inside the configured service environment for an offline check (does not contact R2 or print credentials).
 

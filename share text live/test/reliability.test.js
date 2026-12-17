@@ -42,9 +42,15 @@ test('RESP server errors reject only their matching request', async t => {
 });
 
 test('TLS connection establishment has a deadline even if the peer never completes TLS', async t => {
-  const resp = await startMockRespServer();
-  const client = createRespClient(resp.url.replace('valkey:', 'valkeys:'), { connectTimeoutMs: 100 });
-  t.after(async () => { client.close(); await resp.close(); });
+  // A RESP mock can interpret random TLS ClientHello bytes as a command and
+  // send a protocol error. Use a silent peer to exercise only the deadline.
+  const peer = require('node:net').createServer(socket => socket.resume());
+  await new Promise((resolve, reject) => {
+    peer.once('error', reject);
+    peer.listen(0, '127.0.0.1', resolve);
+  });
+  const client = createRespClient(`valkeys://127.0.0.1:${peer.address().port}`, { connectTimeoutMs: 100 });
+  t.after(async () => { client.close(); await new Promise(resolve => peer.close(resolve)); });
   await assert.rejects(client.command('PING'), /connection timeout/);
 });
 

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <!-- Ensure proper scaling on mobile and resize layout on keyboard open -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
-    <meta name="description" content="Share text, files, code snippets & voice notes online free — no sign-up, no app needed. End-to-end encrypted, self-destructing messages across all devices." />
+    <meta name="description" content="Send text, code, voice notes and files up to 5 MB between devices. Create an encrypted private room, share a link or QR code, and choose when messages expire." />
 
     <meta name="robots" content="index, follow" />
     <meta name="theme-color" content="#0d0d12" />
@@ -12,8 +12,8 @@
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Shareli — Secure Text, File & Code Sharing Online Free | No Sign-Up" />
-    <meta property="og:description" content="Share text, files & code between phone and laptop instantly. End-to-end encrypted, self-destructing, no account needed. Free forever." />
+    <meta property="og:title" content="Share Text, Code &amp; Files Online Without Sign-Up | Shareli" />
+    <meta property="og:description" content="Send text, code, voice notes and files up to 5 MB between devices. Create an encrypted private room, share a link or QR code, and choose when messages expire." />
     <meta property="og:url" content="https://shareli.online/" />
     <meta property="og:site_name" content="Shareli" />
     <meta property="og:image" content="https://shareli.online/logo.jpg" />
@@ -22,26 +22,26 @@
     <meta property="og:image:alt" content="Shareli — free encrypted file and text sharing tool" />
 
     <!-- Twitter / X Cards -->
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Shareli — Secure Text, File & Code Sharing Online Free | No Sign-Up" />
-    <meta name="twitter:description" content="Send encrypted text, code & files between devices instantly. No app, no account. Self-destructing messages. 100% free." />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Share Text, Code &amp; Files Online Without Sign-Up | Shareli" />
+    <meta name="twitter:description" content="Send text, code, voice notes and files up to 5 MB between devices. Create an encrypted private room, share a link or QR code, and choose when messages expire." />
     <meta name="twitter:image" content="https://shareli.online/logo.jpg" />
     <meta name="twitter:image:alt" content="Shareli — free encrypted file and text sharing tool" />
 
-    <title>Shareli — Secure Text, File & Code Sharing Online Free | No Sign-Up</title>
+    <title>Share Text, Code &amp; Files Online Without Sign-Up | Shareli</title>
 
-    <!-- Schema.org: WebSite — enables Sitelinks Searchbox in Google/Bing -->
+    <!-- Schema.org: WebSite -->
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
       "@type": "WebSite",
       "name": "Shareli",
       "url": "https://shareli.online/",
-      "description": "Free, secure, real-time text, file, and code sharing. No sign-up. End-to-end encrypted."
+      "description": "Send text, code, voice notes and files up to 5 MB between devices. Create an encrypted private room, share a link or QR code, and choose when messages expire."
     }
     </script>
 
-    <!-- Schema.org: WebApplication — powers rich results and app knowledge panels -->
+    <!-- Schema.org: WebApplication -->
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
@@ -56,9 +56,9 @@
         "price": "0",
         "priceCurrency": "USD"
       },
-      "description": "Shareli is a free, open-source, browser-based tool for instantly sharing text, code snippets, voice notes, and files across devices. End-to-end encrypted with AES-GCM 256-bit. No account, no data retention.",
+      "description": "Send text, code, voice notes and files up to 5 MB between devices. Create an encrypted private room, share a link or QR code, and choose when messages expire.",
       "featureList": [
-        "End-to-End Encryption (AES-GCM 256-bit)",
+        "Private-room encryption (AES-GCM 256-bit)",
         "Real-time WebSocket collaboration",
         "Self-destructing messages",
         "No registration required",
@@ -69,7 +69,6 @@
         "Cross-platform — iOS, Android, Windows, macOS"
       ],
       "url": "https://shareli.online/",
-      "screenshot": "https://shareli.online/logo.jpg",
       "sameAs": [
         "https://github.com/hidayashaikh86-tech/livetext",
         "https://www.instagram.com/shareli.online",
@@ -78,21 +77,12 @@
       ]
     }
     </script>
-    <!-- Preload LCP Image -->
+    <link rel="preload" href="/vendor/inter.woff2?v=82" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/logo.jpg" as="image" fetchpriority="high">
     
-    <!-- Google Fonts: Inter -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    
-    <!-- Highlight.js for code syntax highlighting -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
-    
-    <!-- QRCode.js -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
-    
-    <link rel="stylesheet" href="/styles.css?v=81" />
+    <link rel="stylesheet" href="/vendor/highlight.css?v=82" />
+    <script src="/vendor/qrcode.js?v=82" defer></script>
+    <link rel="stylesheet" href="/styles.css?v=82&amp;rev=4" />
     
     <!-- App Icons / Favicons (Google Search & Browsers) -->
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
@@ -105,20 +95,12 @@
   </head>
   <body class="app-mode">
     <noscript>
-      <div style="padding: 28px 20px; max-width: 800px; margin: 0 auto; line-height: 1.7; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #fff; color: #111;">
-        <h1>Share Text &amp; Share Files Online Instantly — Shareli</h1>
-        <p><strong>Shareli</strong> is a free, web-based tool to <strong>share text online</strong>, <strong>share files</strong>, and transfer clipboard notes live across devices without any sign-up, login, or software downloads.</p>
-        <h2>Core Features &amp; Capabilities</h2>
-        <ul>
-          <li><strong>Live Text Sharing:</strong> Real-time text collaboration with live typing previews across phones, PCs, and Macs.</li>
-          <li><strong>Instant File Sharing:</strong> Drag and drop photos, documents, and files up to 5MB with batch upload and lightbox preview.</li>
-          <li><strong>End-to-End Encryption:</strong> AES-GCM 256-bit client-side encryption via WebCrypto API. Plaintext never touches the server.</li>
-          <li><strong>Self-Destructing Messages:</strong> Ephemeral messages automatically delete from RAM in 10s, 30s, 2m, 10m, or 6h.</li>
-          <li><strong>Zero Accounts:</strong> 100% anonymous, zero tracking, no email or personal data collected.</li>
-          <li><strong>QR Code Sync:</strong> Instant cross-device pairing via on-screen QR codes.</li>
-        </ul>
-        <p>Explore our guides: <a href="/blog/share-text-online-instantly.html">How to Share Text Online</a> | <a href="/blog/share-files-online-without-login.html">How to Share Files Online Without Login</a> | <a href="/blog/shareli-features-guide.html">Shareli Features Guide</a> | <a href="/about.html">About Shareli</a> | <a href="/blog.html">Blog</a></p>
-      </div>
+      <style>.app-shell { display: none !important; } body.app-mode { overflow: auto; }</style>
+      <section style="padding: 28px 20px; max-width: 760px; margin: auto; line-height: 1.7">
+        <h2>Share text and files with Shareli</h2>
+        <p>Enable JavaScript to connect. The public room is visible to everyone. For personal messages, create an encrypted private room and send the invitation only to people you trust.</p>
+        <p><a href="/blog/share-text-online-instantly.html">Sharing text</a> · <a href="/blog/share-files-online-without-login.html">Sending files</a> · <a href="/faq.html">Help</a> · <a href="/privacy.html">Privacy</a></p>
+      </section>
     </noscript>
     <main class="app-shell">
       <!-- Sidebar / People Panel -->
@@ -129,7 +111,7 @@
             <div>
               <h1 class="eyebrow brand-wordmark">
                 <span style="color: var(--ink);">SHARE</span><span style="color: var(--accent);">LI</span>
-                <span class="sr-only"> – Share Text Easily Online</span>
+                <span class="sr-only"> – Share text, code and files online</span>
               </h1>
             </div>
           </div>
@@ -189,7 +171,7 @@
               <span class="input-prefix-icon" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
               </span>
-              <input id="name-input" type="text" maxlength="28" autocomplete="name" placeholder="Enter display name..." />
+              <input id="name-input" aria-label="Display name" type="text" maxlength="28" autocomplete="name" placeholder="Enter display name..." />
               <div class="input-group-actions">
                 <button id="save-name" type="button" class="icon-action-btn primary" aria-label="Save Name" title="Save name">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -203,12 +185,12 @@
             <div class="section-header-row">
               <p class="eyebrow">CONNECTED NOW</p>
             </div>
-            <div id="people-list" class="people-list modern-list"></div>
+            <div id="people-list" data-nosnippet class="people-list modern-list"></div>
           </div>
 
           <!-- Footer -->
           <div class="sidebar-footer modern-footer">
-            <div class="trust-bar" aria-label="Public room: accessible to everyone">
+            <div class="trust-bar" role="group" aria-label="Public room: accessible to everyone">
               <span class="trust-item">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
                 <span id="room-security-label">Public room</span>
@@ -248,29 +230,29 @@
         <!-- Header -->
         <header class="topbar">
           <div class="topbar-left">
-            <button id="toggle-sidebar" class="icon-button mobile-only" aria-label="Open sidebar">
+            <button id="toggle-sidebar" aria-controls="sidebar" aria-expanded="false" class="icon-button mobile-only" aria-label="Open sidebar">
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
             </button>
-            <div class="mobile-brand mobile-only" style="display: flex; align-items: center; gap: 8px;">
+            <div class="mobile-brand" style="display: flex; align-items: center; gap: 8px;">
               <img src="/logo.jpg" alt="Shareli — Free Secure Text & File Sharing Tool" style="width: 24px; height: 24px; border-radius: 4px;" fetchpriority="high">
-              <span style="font-weight: 800; font-size: 1.1rem; letter-spacing: 0.5px;"><span style="color: var(--ink);">SHARE</span><span style="color: var(--accent);">LI</span></span>
+              <span style="font-weight: 800; font-size: 19px; letter-spacing: 0.5px;"><span style="color: var(--ink);">SHARE</span><span style="color: var(--accent);">LI</span></span>
             </div>
             <div class="room-info" style="display: flex; align-items: center; gap: 6px;">
-              <h2 id="mobile-room-name" style="font-size: 0.85rem; margin: 0; font-weight: 500; opacity: 0.7;">Live Room</h2>
-              <span id="room-chip" class="room-chip" style="transform: scale(0.85); transform-origin: left center;">Public</span>
+              <h2 id="mobile-room-name" style="margin: 0">Live Room</h2>
+              <span id="room-chip" class="room-chip" aria-hidden="true">Public</span>
             </div>
           </div>
           <div class="header-status">
             <div class="connection-card" aria-live="polite">
               <span id="status-dot" class="status-dot"></span>
-              <span id="connection-label" class="desktop-only">Secure Connection</span>
+              <span id="connection-label" class="connection-label">Connecting…</span>
             </div>
             <button id="theme-toggle-desktop" class="theme-toggle icon-button desktop-only" aria-label="Toggle Theme" type="button">
               <svg class="icon-sun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
               <svg class="icon-moon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
             </button>
             <div class="board-tools-dropdown">
-               <button id="board-menu-btn" class="icon-button" aria-label="Room Options" title="Room Options">
+               <button id="board-menu-btn" aria-expanded="false" aria-controls="board-menu" aria-haspopup="menu" class="icon-button" aria-label="Room Options" title="Room Options">
                  <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
                </button>
                <div id="board-menu" class="dropdown-menu hidden" role="menu" aria-label="Room Options">
@@ -353,14 +335,14 @@
         <section class="board-panel" id="board-panel" aria-label="Shared messages">
           <div class="board-scroll-area" id="board-scroll-area">
              <div class="board-content">
-               <div id="messages" class="messages" aria-live="polite">
+               <div id="messages" data-nosnippet class="messages" aria-live="polite">
                  <div id="empty-state" style="text-align: center; margin: auto; padding: 40px 20px; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%;">
                    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 16px; opacity: 0.5;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
                    <h3 style="margin: 0 0 8px; color: var(--text);">Share Text &amp; Files Live</h3>
                    <p style="margin: 0; font-size: 0.9rem;">Paste text, share code, or drag and drop any file to share instantly across devices.</p>
                  </div>
                </div>
-               <div id="typing-previews" class="typing-previews" aria-live="polite"></div>
+               <div id="typing-previews" data-nosnippet class="typing-previews" aria-live="polite"></div>
              </div>
           </div>
         </section>
@@ -441,7 +423,7 @@
 
           <form id="message-form" class="message-form">
             <div class="message-input-wrapper">
-              <div id="md-toolbar" class="md-toolbar" aria-label="Formatting toolbar">
+              <div id="md-toolbar" role="group" class="md-toolbar" aria-label="Formatting toolbar">
                 <button type="button" class="md-tool-btn" data-md-action="bold" title="Bold (Ctrl+B)" aria-label="Bold">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h8a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"/><path d="M6 12h9a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"/></svg>
                 </button>
@@ -472,7 +454,7 @@
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 </button>
               </div>
-              <textarea aria-label="Message" id="message-input" rows="1" maxlength="50000" placeholder="Type a message..." spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" data-gramm="false"></textarea>
+              <textarea aria-label="Message" id="message-input" enterkeyhint="enter" rows="1" maxlength="50000" placeholder="Type a message..." spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" data-gramm="false"></textarea>
             </div>
             
             <div class="compose-privacy">
@@ -487,6 +469,7 @@
                   <option value="120000" selected>2m</option>
                   <option value="600000">10 minutes</option>
                   <option value="0">Keep (6 hours)</option>
+                  <option value="custom">Custom…</option>
                 </select>
                </div>
                <div class="form-actions">
@@ -530,6 +513,26 @@
     </main>
 
     <!-- QR Code Modal -->
+    <dialog id="timer-dialog" class="report-dialog" aria-labelledby="timer-title" aria-describedby="timer-help">
+      <form id="timer-form">
+        <h2 id="timer-title" tabindex="-1" autofocus>
+          <svg aria-hidden="true" width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="14" r="8.5"/><path d="M10 2h4m-2 8v4l3 2m3-9 2-2"/></svg>
+          Custom timer
+        </h2>
+        <p id="timer-help">Messages expire 10 seconds to 6 hours after sending.</p>
+        <div class="timer-fields">
+          <label>Hours<input type="number" inputmode="numeric" min="0" max="6" required></label>
+          <label>Minutes<input type="number" inputmode="numeric" min="0" max="59" required></label>
+          <label>Seconds<input type="number" inputmode="numeric" min="0" max="59" required></label>
+        </div>
+        <div id="timer-error" role="alert"></div>
+        <div class="report-dialog-actions">
+          <button type="button" id="timer-cancel" class="secondary-action">Cancel</button>
+          <button type="submit" class="primary-action">Apply timer</button>
+        </div>
+      </form>
+    </dialog>
+
     <div id="qr-modal" role="dialog" aria-modal="true" aria-label="Scan to join" tabindex="-1" class="modal-overlay hidden" aria-hidden="true">
       <div class="modal-content" style="max-width: 320px; padding: 20px 22px; border-radius: 16px;">
         <div class="modal-header" style="margin-bottom: 12px;">
@@ -820,29 +823,12 @@
       </article>
     </template>
 
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" defer></script>
-    <script src="https://cdn.jsdelivr.net/npm/dompurify/dist/purify.min.js" defer></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/dart.min.js" defer></script>
-    <script src="/attachment-tools.js?v=81" defer></script>
-    <script src="/app.js?v=81" defer></script>
+    <script src="/vendor/marked.js?v=82" defer></script>
+    <script src="/vendor/purify.js?v=82" defer></script>
+    <script src="/vendor/highlight.js?v=82" defer></script>
+    <script src="/vendor/dart.js?v=82" defer></script>
+    <script src="/attachment-tools.js?v=82" defer></script>
+    <script src="/app.js?v=82&amp;rev=4" defer></script>
 
-    <!-- FAQPage Schema for Google Rich Results -->
-    <script type="application/ld+json">
-    {
-      "@context": "https://schema.org",
-      "@type": "FAQPage",
-      "mainEntity": [
-        { "@type": "Question", "name": "What is Shareli?", "acceptedAnswer": { "@type": "Answer", "text": "Shareli is a free, browser-based tool for sharing text, code snippets, voice notes, and files in real time without creating an account." } },
-        { "@type": "Question", "name": "Does Shareli require an account?", "acceptedAnswer": { "@type": "Answer", "text": "No. Shareli does not require an account or any personal information. Open the website and start sharing immediately." } },
-        { "@type": "Question", "name": "Is Shareli secure?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Shareli uses end-to-end encryption (AES-GCM via the WebCrypto API). The server never sees your decrypted messages." } },
-        { "@type": "Question", "name": "Can I share source code on Shareli?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Shareli supports Markdown and syntax highlighting for all major programming languages." } },
-        { "@type": "Question", "name": "Can I share files on Shareli?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. You can attach and share any type of file directly in a Shareli room." } },
-        { "@type": "Question", "name": "Can I use Shareli on mobile?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Shareli is fully responsive and works on all modern mobile browsers. It can also be installed as a PWA." } },
-        { "@type": "Question", "name": "How long does shared content remain available?", "acceptedAnswer": { "@type": "Answer", "text": "Content is temporary by design. Timers range from 10 seconds to 6 hours. Nothing is stored long-term." } },
-        { "@type": "Question", "name": "What is a private room on Shareli?", "acceptedAnswer": { "@type": "Answer", "text": "A private room is a unique encrypted space only accessible to people with your specific room link or QR code." } }
-      ]
-    }
-    </script>
   </body>
 </html>

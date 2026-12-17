@@ -3,23 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Stop pasting API keys in Slack and email. Learn how to share API keys securely with your team using encrypted, self-destructing links that vanish after reading." />
+  <meta name="description" content="Give teammates scoped API access, share configuration examples without real secrets, and revoke keys that were exposed by mistake." />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://shareli.online/blog/share-api-keys-securely.html" />
   <meta property="og:title" content="How to Share API Keys and Secrets Securely With Your Team" />
-  <meta property="og:description" content="Stop pasting API keys in Slack and email. Learn how to share API keys securely with your team using encrypted, self-destructing links that vanish after reading." />
+  <meta property="og:description" content="Give teammates scoped API access, share configuration examples without real secrets, and revoke keys that were exposed by mistake." />
   <meta property="og:url" content="https://shareli.online/blog/share-api-keys-securely.html" />
   <meta property="og:type" content="article" />
   <title>How to Share API Keys and Secrets Securely With Your Team | Shareli</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=82" />
   <link rel="icon" href="/favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link rel="apple-touch-icon" sizes="192x192" href="/favicon-192.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     .page-wrap { max-width: 720px; margin: 0 auto; padding: 48px 24px 80px; }
     .page-nav a { color: var(--muted); text-decoration: none; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 8px; margin-bottom: 48px; }
@@ -43,9 +40,9 @@
     .page-footer a:hover { color: var(--ink); }
   </style>
   <meta property="og:image" content="https://shareli.online/logo.jpg" />
-  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="How to Share API Keys and Secrets Securely With Your Team | Shareli" />
-  <meta name="twitter:description" content="Stop pasting API keys in Slack and email. Learn how to share API keys securely with your team using encrypted, self-destructing links that vanish after reading." />
+  <meta name="twitter:description" content="Give teammates scoped API access, share configuration examples without real secrets, and revoke keys that were exposed by mistake." />
   <meta name="twitter:image" content="https://shareli.online/logo.jpg" />
   <script type="application/ld+json">
   {
@@ -56,10 +53,10 @@
       "@id": "https://shareli.online/blog/share-api-keys-securely.html"
     },
     "headline": "How to Share API Keys and Secrets Securely With Your Team",
-    "description": "Stop pasting API keys in Slack and email. Learn how to share API keys securely with your team using encrypted, self-destructing links that vanish after reading.",
+    "description": "Give teammates scoped API access, share configuration examples without real secrets, and revoke keys that were exposed by mistake.",
     "image": "https://shareli.online/logo.jpg",
     "datePublished": "2026-09-25",
-    "dateModified": "2026-09-26",
+    "dateModified": "2026-12-17",
     "author": {
       "@type": "Organization",
       "name": "Shareli",
@@ -116,131 +113,19 @@
 
     <h1>How to Share API Keys and Secrets Securely With Your Team</h1>
 
-    <p class="lead">
-      Every development team does it. A new engineer joins, and someone pastes a database password into Slack. A contractor needs access, so you email an API key. A deploy breaks, and someone drops the production .env file into a Discord channel. It takes five seconds, it feels harmless — and it creates a permanent, searchable record of your most sensitive credentials. Here's how to share secrets with your team without leaving a trail.
-    </p>
-
-    <h2>The Real Problem With Slack, Email, and Discord</h2>
-
-    <p>
-      When you paste an API key into a Slack message, that key doesn't disappear after your colleague reads it. It lives in Slack's message history indefinitely. It's indexed by Slack's search. Anyone with access to the channel — including people who join months later — can find it by searching for terms like "API_KEY" or "password."
-    </p>
-
-    <p>
-      The same goes for email. Messages are forwarded, backed up, synced across devices, and stored on mail servers you don't control. Even "deleted" emails often persist in backups and compliance archives. Discord is no better — message history is permanent and searchable by every member of a server.
-    </p>
-
-    <p>
-      This isn't a theoretical risk. Some of the most damaging security breaches in recent years started with credentials found in old messages. In 2023, several high-profile incidents traced back to API keys accidentally committed to Git repos or left in chat histories. If an attacker gains access to a single team member's Slack or email account, they can search the entire history for keywords like <strong>"secret," "token," "password,"</strong> or <strong>"AWS_ACCESS_KEY"</strong> and instantly find valid credentials.
-    </p>
-
-    <h2>Why Traditional Secret Managers Aren't Always Enough</h2>
-
-    <p>
-      The industry-standard answer is to use a dedicated secret manager — tools like HashiCorp Vault, AWS Secrets Manager, or 1Password for Teams. These are excellent solutions for <strong>storing and rotating</strong> secrets in production infrastructure.
-    </p>
-
-    <p>
-      But they don't solve every scenario. Secret managers are designed for machine-to-machine access, not quick human-to-human sharing. Consider these everyday situations:
-    </p>
-
-    <ul>
-      <li><strong>Onboarding a new developer</strong> who needs a dozen environment variables to set up their local machine</li>
-      <li><strong>Sharing a third-party API key</strong> with a freelancer who needs it for a single integration</li>
-      <li><strong>Sending database credentials</strong> to a teammate debugging a production issue at midnight</li>
-      <li><strong>Distributing a .env file</strong> to the team when you've rotated keys</li>
-    </ul>
-
-    <p>
-      In each case, you need to send a credential to a specific person, right now. Setting up Vault access for a contractor who's working with you for two days is overkill. What you need is a way to send an API key safely — one that's encrypted, ephemeral, and leaves no trace.
-    </p>
-
-    <h2>A Better Way to Share Credentials Securely</h2>
-
-    <p>
-      The principle is simple: <strong>secrets should be encrypted in transit and should not persist after they've been read.</strong> That's it. If the credential can only be viewed once, can't be recovered from any server, and self-destructs after a short window, the attack surface drops to nearly zero.
-    </p>
-
-    <p>
-      This is exactly what Shareli does. When you paste text into Shareli, it's encrypted entirely in your browser using AES-256 encryption before anything is sent to the server. The encryption key is embedded in the URL fragment (the part after the <strong>#</strong>), which browsers never send to servers. The server stores only encrypted bytes it cannot read.
-    </p>
-
-    <p>
-      You then share the link with your teammate. They open it, the browser decrypts the content locally, and the message is destroyed. The server deletes the encrypted payload. No one — not Shareli, not an attacker who compromises the server, not someone who gains access to your teammate's Slack later — can recover the secret.
-    </p>
-
-    <h2>Step-by-Step: Sharing an API Key or .env File</h2>
-
-    <p>
-      Here's the exact workflow to share API keys securely using Shareli:
-    </p>
-
-    <ol>
-      <li><strong>Open Shareli</strong> — go to <a href="/">shareli.online</a>. No account, no login, no setup.</li>
-      <li><strong>Paste your secret</strong> — whether it's a single API key, a full .env file, or a block of credentials. For files, you can drag and drop the file directly.</li>
-      <li><strong>Set a self-destruct timer</strong> — choose 30 seconds, 5 minutes, or whatever window makes sense. For a quick share with someone who's online right now, 30 seconds is ideal.</li>
-      <li><strong>Copy the generated link</strong> — Shareli gives you a URL. The encryption key is in the fragment, so the server never sees it.</li>
-      <li><strong>Send the link to your teammate</strong> — via Slack, email, or any channel. Even if the channel is compromised later, the link is dead. It can only be opened once, and the content self-destructs.</li>
-      <li><strong>Your teammate opens the link</strong> — the secret is decrypted in their browser, they copy it, and it's gone. No trace on any server.</li>
-    </ol>
-
-    <p>
-      The entire process takes about 15 seconds. No sign-ups, no configuration, no CLI tools to install.
-    </p>
-
-    <h2>When to Use Shareli vs. a Secret Manager</h2>
-
-    <p>
-      To be clear, Shareli doesn't replace your secret manager for production infrastructure. Use Vault or AWS Secrets Manager for automated secret rotation, service-to-service authentication, and centralized access control. These tools solve infrastructure-level secrets management.
-    </p>
-
-    <p>
-      Use Shareli for <strong>human-to-human credential sharing</strong> — the gap that secret managers don't address:
-    </p>
-
-    <ul>
-      <li><strong>One-time shares:</strong> Sending a key to one person who needs it right now</li>
-      <li><strong>Onboarding:</strong> Distributing initial credentials before someone has access to your secret manager</li>
-      <li><strong>Cross-organization sharing:</strong> Sending credentials to contractors, vendors, or partners who aren't in your infrastructure</li>
-      <li><strong>Emergency access:</strong> Sharing production credentials during an incident when normal channels are too slow</li>
-    </ul>
-
-    <h2>What Makes This Approach Secure</h2>
-
-    <p>
-      Several properties make encrypted, ephemeral sharing fundamentally different from pasting secrets in chat:
-    </p>
-
-    <ul>
-      <li><strong>End-to-end encryption:</strong> The server stores only ciphertext it cannot decrypt. Even a full server breach reveals nothing.</li>
-      <li><strong>Zero persistence:</strong> Content is deleted after it's read. There's no message history to search through.</li>
-      <li><strong>No accounts:</strong> No user database means no credentials to steal and no access to revoke.</li>
-      <li><strong>Link expiration:</strong> Even if the recipient doesn't open the link, it self-destructs after the timer expires. Stale links are dead links.</li>
-      <li><strong>Browser-only decryption:</strong> The decryption key never leaves the sender's and recipient's browsers. It's in the URL fragment, which is excluded from server logs, HTTP headers, and referrer data.</li>
-    </ul>
-
-    <h2>A Quick Security Checklist for Developers</h2>
-
-    <p>
-      Beyond how you share secrets, here are baseline practices every team should follow:
-    </p>
-
-    <ol>
-      <li><strong>Never commit secrets to Git.</strong> Use .gitignore for .env files and add pre-commit hooks to scan for accidental leaks.</li>
-      <li><strong>Rotate keys regularly.</strong> If a key has been shared via any channel — even a secure one — rotate it on a schedule.</li>
-      <li><strong>Use scoped, least-privilege keys.</strong> Don't share a root API key when a read-only key with limited scope will do.</li>
-      <li><strong>Audit access periodically.</strong> Remove API keys for people who no longer need them.</li>
-      <li><strong>Share secrets ephemerally.</strong> When you need to send credentials to a person, use an encrypted, self-destructing channel — not persistent chat.</li>
-    </ol>
-
-    <p>
-      The weakest link in most secret management strategies isn't the tools — it's the moment when a human needs to send a credential to another human. That's the moment that creates searchable, permanent records in Slack and email. Eliminating that moment of exposure is the simplest, highest-impact security improvement most teams can make.
-    </p>
-
-    <div class="cta-box">
-      <p>Share API keys and secrets without leaving a trace. Encrypted, self-destructing, zero setup.</p>
-      <a href="/">Open Shareli →</a>
-    </div>
+    <p class="lead">A teammate needs to run your project. They need access to the service, but they rarely need a copy of your personal API key. Start with the smallest set of permissions that lets them do the job.</p>
+    <h2>Give each person their own access</h2>
+    <p>Invite the teammate through your provider or your organization’s secrets manager. Choose the right environment, limit permissions, and set an expiration where available. A developer testing a search feature can often use a read-only sandbox credential.</p>
+    <h2>Share a configuration example</h2>
+    <p>Create a separate <code>.env.example</code> with the names of the variables your project expects. Use placeholders for every secret. Review the entire file before sending it.</p>
+    <pre><code>API_URL=https://api.example.com
+API_KEY=REPLACE_LOCALLY</code></pre>
+    <p>To share this example on <a href="/">Shareli</a>, choose <strong>New private</strong> first. Confirm the header says Private Room, then paste the example. Send the invitation only to your teammate. They can fill in their own key locally.</p>
+    <h2>What a message timer can do</h2>
+    <p>A timer limits how long a message appears in the room. A recipient can read it more than once, copy it or take a screenshot. Expiring a message does not revoke an API key. Keep live credentials in your approved secrets manager.</p>
+    <h2>If a key was pasted into a public room</h2>
+    <p>Assume the key was exposed. Revoke or rotate it with the provider, replace it in dependent services, and review access logs for unexpected use. Follow your team’s incident process. Removing the message alone cannot secure the credential.</p>
+    <p>For implementation guidance, see the <a href="https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html">OWASP Secrets Management Cheat Sheet</a>.</p>
 
     <h2>Related Articles</h2>
     <ul>

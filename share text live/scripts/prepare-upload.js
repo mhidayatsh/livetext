@@ -30,4 +30,4 @@ for (const relative of files) {
   fs.copyFileSync(path.join(root, relative), destination);
 }
 console.log(`Prepared ${files.length} files: ${output}`);
-console.log('Upload the "share text live" folder from upload-ready at the GitHub repository ROOT.');
+console.log('Check deploy/ENZONIC-PREVIEW.md for database isolation, branch and upload paths before deploying.');

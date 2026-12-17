@@ -1,3 +1,23 @@
+// Storage access can throw in restricted browser contexts. Keep unsaved choices
+// in this tab so blocked storage never prevents a secure room from opening.
+const preferences = (() => {
+  const fallback = new Map();
+  return {
+    getItem(key) {
+      if (fallback.has(key)) return fallback.get(key);
+      try { return window.localStorage.getItem(key); } catch { return null; }
+    },
+    setItem(key, value) {
+      try { window.localStorage.setItem(key, value); fallback.delete(key); return true; }
+      catch { fallback.set(key, String(value)); return false; }
+    },
+    removeItem(key) {
+      try { window.localStorage.removeItem(key); fallback.delete(key); }
+      catch { fallback.set(key, null); }
+    }
+  };
+})();
+
 // JS viewport hacks removed in favor of standard CSS position: fixed; inset: 0;
 // which natively handles iOS/Android keyboard shifts without jumping or lagging.
 
@@ -33,7 +53,6 @@ const copyLinkButton = document.querySelector("#copy-link");
 const newRoomButton = document.querySelector("#new-room");
 const defaultRoomButton = document.querySelector("#default-room");
 const roomLabel = document.querySelector("#room-label");
-const roomChip = document.querySelector("#room-chip");
 const livePreview = document.querySelector("#live-preview");
 const livePreviewText = livePreview.querySelector("p:last-child");
 const draftStatus = document.querySelector("#draft-status") || {};
@@ -592,7 +611,8 @@ function parseMarkdown(text) {
     renderer.code = function(codeOrToken, lang) {
       const code = typeof codeOrToken === 'string' ? codeOrToken : (codeOrToken.text || '');
       const rawLang = typeof codeOrToken === 'string' ? (lang || '') : (codeOrToken.lang || '');
-      const cleanLang = rawLang.trim().toLowerCase().split(/\s+/)[0];
+      const label = rawLang.trim().toLowerCase().split(/\s+/)[0];
+      const cleanLang = /^[a-z0-9_+#-]{1,32}$/.test(label) ? label : '';
 
       const langAliases = {
         py: 'python',
@@ -616,7 +636,7 @@ function parseMarkdown(text) {
         dart: 'dart',
         flutter: 'dart'
       };
-      const language = langAliases[cleanLang] || cleanLang;
+      const language = Object.hasOwn(langAliases, cleanLang) ? langAliases[cleanLang] : cleanLang;
 
       let finalLang = language;
       if (!finalLang) {
@@ -695,7 +715,9 @@ function parseMarkdown(text) {
   
   const processText = autoFenceCodeInText(text || "");
 
-  const rawHtml = marked.parse(processText, { breaks: true, gfm: true });
+  let rawHtml;
+  try { rawHtml = marked.parse(processText, { breaks: true, gfm: true }); }
+  catch { return escapeAttr(text); }
   return DOMPurify.sanitize(rawHtml, { ADD_TAGS: ['button', 'span'], ADD_ATTR: ['type', 'class', 'title', 'aria-label', 'aria-hidden', 'data-code', 'data-lines', 'data-md-action', 'data-code-id', 'data-truncated'] });
 }
 
@@ -709,7 +731,7 @@ let attachmentObserver = null;
 const observedAttachments = new WeakMap();
 const attachmentRequests = new Map();
 function dataSaverEnabled() {
-  try { return localStorage.getItem('shareli-data-saver') === 'on'; } catch { return false; }
+  try { return preferences.getItem('shareli-data-saver') === 'on'; } catch { return false; }
 }
 const attachmentKey = (room, message) => JSON.stringify([room, message.id, message.updatedAt]);
 const attachmentLoader = window.ShareliAttachments.createLoader({
@@ -761,6 +783,11 @@ async function sendCreate(payload, expectedRoom, options = {}) {
   const currentSocket = socket;
   const valid = () => currentRoomId === expectedRoom && socket === currentSocket && currentSocket?.readyState === WebSocket.OPEN;
   if (!valid()) return false;
+  // Older Build 82 servers silently replace unknown durations with two minutes.
+  if (!currentSocket.customTimers && payload.expiresInMs != null &&
+      ![0, 10000, 30000, 120000, 600000].includes(payload.expiresInMs)) {
+    throw new Error("Message not sent. This server needs an update for custom timers. Choose a preset or reconnect.");
+  }
   if (!payload.isFile || !directFileOrigin) return send(payload);
   let bytes = options.rawBytes || null;
   let ticketPromise = options.ticketPromise || null;
@@ -1168,6 +1195,7 @@ async function setupCryptoKey(expectedRoom = currentRoomId, generation = connect
         window.history.replaceState(null, '', '#' + params.toString());
       }
       const raw = new Uint8Array(atob(rawKey).split('').map(c => c.charCodeAt(0)));
+      if (raw.byteLength !== 32) throw new Error('Invalid room key. Ask for a complete Shareli link.');
       key = await window.crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
       authHash = await computeAuthHash(rawKey, expectedRoom);
     }
@@ -1245,6 +1273,7 @@ function promptForPassword() {
     };
 
     function cleanup() {
+      pwInput.value = "";
       isAwaitingPassword = false;
       pwConfirm.removeEventListener("click", onConfirm);
       pwCancel.removeEventListener("click", onCancel);
@@ -1274,10 +1303,16 @@ function promptForPassword() {
 }
 
 window.retryPassword = async function() {
+  const targetRoom = currentRoomId;
+  const generation = connectGeneration;
+  const stillCurrent = () => targetRoom === currentRoomId && generation === connectGeneration;
   const newPassword = await promptForPassword();
+  if (!stillCurrent()) return;
   if (newPassword) {
     try {
-      const creds = await derivePasswordCredentials(newPassword, currentRoomId);
+      const creds = await derivePasswordCredentials(newPassword, targetRoom);
+      if (!stillCurrent()) return;
+      history.replaceState(null, '', '?room=' + encodeURIComponent(targetRoom) + '#pwd=1');
       roomCryptoKey = creds.cryptoKey;
       currentRoomAuthHash = creds.authHash;
     } catch {
@@ -1391,14 +1426,15 @@ async function decryptText(encryptedPayload) {
   const decryptionKey = roomCryptoKey;
   if (!encryptedPayload) return encryptedPayload;
   if (!roomCryptoKey) return "🔒 Encrypted Message";
-  if (!encryptedPayload.includes(':')) return encryptedPayload;
+  const invalid = currentRoomId === 'public' ? encryptedPayload : '🔒 Encrypted Message';
+  if (typeof encryptedPayload !== 'string' || !encryptedPayload.includes(':')) return invalid;
 
   try {
     const [ivBase64, cipherBase64] = encryptedPayload.split(':');
     
     // AES-GCM IV is 12 bytes -> exactly 16 chars in base64. Filter out most plaintexts with colons.
     if (ivBase64.length !== 16) {
-      return encryptedPayload;
+      return invalid;
     }
     
     const iv = await base64ToBuffer(ivBase64);
@@ -1479,7 +1515,7 @@ function forceReconnect(reason = "auto") {
 
 // Local, reversible room-scoped blocks. No block list is sent to the server.
 let blockedSenders = [];
-try { blockedSenders = JSON.parse(localStorage.getItem('shareli_blocks') || '[]'); } catch {}
+try { blockedSenders = JSON.parse(preferences.getItem('shareli_blocks') || '[]'); } catch {}
 if (!Array.isArray(blockedSenders)) blockedSenders = [];
 blockedSenders = blockedSenders.filter(b => b && typeof b.room === 'string' && typeof b.author === 'string' && b.until > Date.now()).slice(-100);
 function isSenderBlocked(author) {
@@ -1489,7 +1525,7 @@ function setSenderBlocked(author, blocked) {
   blockedSenders = blockedSenders.filter(b => b.until > Date.now() && !(b.room === currentRoomId && b.author === author));
   if (blocked) blockedSenders.push({ room: currentRoomId, author, until: Date.now() + 7 * 86400000 });
   blockedSenders = blockedSenders.slice(-100);
-  try { localStorage.setItem('shareli_blocks', JSON.stringify(blockedSenders)); } catch {}
+  try { preferences.setItem('shareli_blocks', JSON.stringify(blockedSenders)); } catch {}
   messagesEl.querySelectorAll('.message-card').forEach(card => { if (card.dataset.authorId === author) card.remove(); });
   stopAudioPlayer(); renderMessages(); renderTypingDrafts(); renderPinnedMessage();
   showToast(blocked ? 'Sender hidden in this room on this browser for 7 days. You can undo this on their message card.' : 'Sender unblocked.');
@@ -1557,35 +1593,26 @@ async function connect(options = {}) {
 
   const protocol = location.protocol === "https:" ? "wss" : "ws";
   
-  let sessionId = localStorage.getItem("shareli_session_id");
-  if (!sessionId) {
-    sessionId = generateSecureToken();
-    localStorage.setItem("shareli_session_id", sessionId);
-  }
-  if (!clientTabId) {
-    clientTabId = generateSecureToken().slice(0, 16);
-  }
-
+  if (!clientTabId) clientTabId = generateSecureToken().slice(0, 16);
   const queryParams = new URLSearchParams();
+  let protocols = [];
   if (currentRoomId !== "public") {
     queryParams.set("room", currentRoomId);
-    const adminToken = localStorage.getItem(`shareli_admin_token_${currentRoomId}`);
-    if (adminToken) {
-      queryParams.set("adminToken", adminToken);
+    const stored = preferences.getItem(`shareli_admin_token_${currentRoomId}`) || '';
+    const adminToken = /^[a-zA-Z0-9_-]{1,128}$/.test(stored) ? stored : '';
+    if (!currentRoomAuthHash) {
+      isConnecting = false;
+      setConnection('Encryption unavailable', 'offline');
+      return;
     }
-    if (currentRoomAuthHash) {
-      queryParams.set("auth", currentRoomAuthHash);
-    }
+    protocols = ['shareli.v3', `join.${currentRoomAuthHash}.${adminToken}`];
   }
-  queryParams.set("sessionId", sessionId);
   queryParams.set("tabId", clientTabId);
-  const savedInitName = localStorage.getItem("shareTextLiveName");
-  if (savedInitName) queryParams.set("name", savedInitName.slice(0, 28));
   queryParams.set("protocol", "3");
   queryParams.set("files", "r2-v1");
   const sessionStartedAt = performance.now();
   if (legacySessionBootstrap || options.forceSession) try {
-    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(20000) });
+    const response = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(20000) });
     if (response.status !== 204) {
       const mismatch = response.status === 404 || response.status === 405 || response.status === 200;
       throw new Error(mismatch ? 'Server update required. Restart the Node server or redeploy the complete app.' : 'Could not establish a secure session. Retrying shortly.');
@@ -1613,7 +1640,7 @@ async function connect(options = {}) {
   let openedAt = 0;
   let historyRequested = false;
   let timingRecorded = false;
-  const curSocket = new WebSocket(`${protocol}://${location.host}/ws${queryString}`);
+  const curSocket = new WebSocket(`${protocol}://${location.host}/ws${queryString}`, protocols);
   curSocket.binaryType = 'arraybuffer';
   socket = curSocket;
   let historyRetryTimer = null;
@@ -1668,8 +1695,7 @@ async function connect(options = {}) {
     openedAt = performance.now();
     timing.handshakeMs = Math.round(openedAt - handshakeStartedAt);
     requestHistory(); // Pipeline sync with the handshake instead of waiting for hello.
-    isConnected = true;
-    reconnectAttempts = 0;
+    // Wait for the authorized room identity before enabling the composer.
     lastPongTime = Date.now();
     updateSendState();
     setConnection("Connected live. Syncing...", "waiting");
@@ -1769,6 +1795,14 @@ async function connect(options = {}) {
     }
 
     if (payload.type === "hello") {
+      if (payload.roomId !== requestedRoom) {
+        disconnect();
+        setConnection('Room unavailable', 'offline');
+        return;
+      }
+      isConnected = true;
+      reconnectAttempts = 0;
+      curSocket.customTimers = payload.customTimers === true;
       directFileOrigin = payload.directFiles?.origin || null;
       historySyncPending = payload.protocolVersion >= 2;
       setConnection(payload.protocolVersion >= 2 ? 'Loading chat history…' : 'Connected live', payload.protocolVersion >= 2 ? 'waiting' : 'online');
@@ -1791,7 +1825,7 @@ async function connect(options = {}) {
         }
       }
 
-      const savedName = localStorage.getItem("shareTextLiveName");
+      const savedName = preferences.getItem("shareTextLiveName");
       nameInput.value = savedName || payload.name;
       if (savedName && savedName.trim().slice(0, 28) !== payload.name) send({ type: "setName", name: nameInput.value });
       if (lastConnectedRoomId !== currentRoomId && !messageInput.value && !currentAttachment) restoreDraft();
@@ -2126,25 +2160,22 @@ function normalizeRoomId(value) {
 function getRoomUrl(roomId = currentRoomId) {
   if (location.protocol === "file:") return "http://127.0.0.1:3000";
 
-  const url = new URL(location.href);
-  if (roomId === "public") {
-    url.searchParams.delete("room");
-    url.hash = "";
-  } else {
-    url.searchParams.set("room", roomId);
+  // Invitations must never include imported share text or campaign parameters.
+  const url = new URL('/', location.href);
+  if (roomId !== 'public') {
+    url.searchParams.set('room', roomId);
     if (roomId === currentRoomId) {
-      url.hash = window.location.hash;
-    } else {
-      url.hash = "";
+      const hash = new URLSearchParams(location.hash.slice(1));
+      if (hash.get('key')) url.hash = new URLSearchParams({ key: hash.get('key') }).toString();
+      else if (hash.get('pwd') === '1') url.hash = 'pwd=1';
     }
   }
-
   return url.toString();
 }
 
 function updateRoomUi() {
   const preview = document.getElementById('live-preview-toggle');
-  if (preview) preview.checked = localStorage.getItem(`shareli-live-preview-${currentRoomId === 'public' ? 'public' : 'private'}`) === 'true';
+  if (preview) preview.checked = preferences.getItem(`shareli-live-preview-${currentRoomId === 'public' ? 'public' : 'private'}`) === 'true';
   const publicRoom = currentRoomId === 'public';
   document.getElementById('room-security-label').textContent = publicRoom ? 'Public room' : 'End-to-end encrypted';
   document.getElementById('room-access-label').textContent = publicRoom ? 'Open to everyone' : 'Keep the room link private';
@@ -2153,15 +2184,9 @@ function updateRoomUi() {
   roomLabel.textContent = currentRoomId === "public"
     ? "Public room: everyone joins this room automatically."
     : `Private room: ${currentRoomId}`;
-  roomChip.textContent = currentRoomId === "public" ? "Public" : "Private";
+  document.getElementById("room-chip").textContent = currentRoomId === "public" ? "Public" : "Private";
   if (mobileRoomName) mobileRoomName.textContent = currentRoomId === "public" ? "Public Room" : "Private Room";
   defaultRoomButton.disabled = currentRoomId === "public";
-
-  const canonical = document.querySelector("link[rel='canonical']");
-  if (canonical && location.protocol !== "file:") canonical.href = getRoomUrl("public");
-
-  const ogUrl = document.querySelector("meta[property='og:url']");
-  if (ogUrl && location.protocol !== "file:") ogUrl.content = getRoomUrl("public");
 }
 
 function randomIndex(max) {
@@ -2191,6 +2216,8 @@ function switchRoom(roomId, options = {}) {
   const shouldPushState = options.pushState !== false;
 
   clearReconnectTimer();
+  clearTimeout(typingTimer);
+  clearTimeout(draftSaveTimer);
   saveDraft();
   stopAudioPlayer();
   currentRoomId = normalizeRoomId(roomId);
@@ -2495,13 +2522,13 @@ function saveDraft() {
   const value = messageInput.value;
   try {
     if (currentRoomId !== 'public' || !value.trim()) {
-      localStorage.removeItem(getDraftKey());
+      preferences.removeItem(getDraftKey());
       if (draftStatus && draftStatus.textContent) draftStatus.textContent = "Draft ready";
     } else {
       // Limit saved draft to 15,000 characters to prevent mobile LocalStorage quota crashes
       const toSave = value.length > 15000 ? value.slice(0, 15000) : value;
-      localStorage.setItem(getDraftKey(), toSave);
-      if (draftStatus && draftStatus.textContent) draftStatus.textContent = "Draft saved";
+      const persisted = preferences.setItem(getDraftKey(), toSave);
+      if (draftStatus && draftStatus.textContent) draftStatus.textContent = persisted ? "Draft saved" : "Draft in this tab";
     }
   } catch (err) {
     // Silently ignore quota exceeded errors on mobile
@@ -2515,7 +2542,8 @@ function saveDraftSoon() {
 }
 
 function restoreDraft() {
-  const savedDraft = localStorage.getItem(getDraftKey()) || "";
+  const savedDraft = currentRoomId === 'public' ? preferences.getItem(getDraftKey()) || '' : '';
+  if (currentRoomId !== 'public') preferences.removeItem(getDraftKey());
   messageInput.value = savedDraft;
   if (savedDraft.length > 250) {
     messageInput.style.height = "120px";
@@ -2673,7 +2701,7 @@ function getMessageSnippet(msg, maxLen = 80) {
           return `📎 File${fname}`;
         }
       }
-      if (parsed.text) {
+      if (typeof parsed.text === "string") {
         raw = parsed.text;
       }
     } catch (e) {}
@@ -2994,7 +3022,11 @@ async function copyFileAttachment(attachmentData, button = null) {
       }
     }
 
-    // 3. Fallback: Copy the full shareable message with the secure room URL!
+    // Copying a file must not silently put an entire private room key on the clipboard.
+    if (currentRoomId !== 'public' && !window.confirm('This browser cannot copy the file directly. Copy an invitation to the entire private room instead?')) {
+      restoreButton();
+      return false;
+    }
     const roomUrl = typeof getRoomUrl === "function" ? getRoomUrl() : window.location.href;
     const shareText = `📎 ${fileName}\n🔒 Open & Download securely on Shareli:\n${roomUrl}`;
 
@@ -3264,7 +3296,7 @@ function getAndClearSharedPayload() {
           if (data) {
             store.delete('latest_share');
           }
-          resolve(data || null);
+          resolve(data && Date.now() - data.timestamp < 300000 ? data : null);
         };
         getReq.onerror = () => resolve(null);
         tx.oncomplete = () => db.close();
@@ -3306,7 +3338,7 @@ async function checkWebShareTarget() {
   let importedText = [paramTitle, paramText, paramUrl].filter(Boolean).join('\n').trim();
 
   try {
-    const sharedData = await getAndClearSharedPayload();
+    const sharedData = isSharedTarget ? await getAndClearSharedPayload() : null;
     if (sharedData) {
       if (Array.isArray(sharedData.files) && sharedData.files.length > 0) {
         if (sharedData.files.length === 1) {
@@ -3363,11 +3395,11 @@ function renderMessages() {
     const emptyNoticeHtml = currentRoomId === "public"
       ? `<div style="background: rgba(99, 102, 241, 0.1); color: var(--accent-strong); border: 1px solid rgba(99, 102, 241, 0.25); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; display: flex; align-items: center; gap: 8px; margin-bottom: 24px; max-width: 420px; text-align: left;">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0;"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-        <span><b>Public Room:</b> Anyone here can view messages until their timer expires. Create a <b>Private Room</b> for true zero-knowledge encryption.</span>
+        <span><b>Public room</b> · Anyone can see what you send. Use a private room for personal messages.</span>
       </div>`
-      : `<div style="background: rgba(30, 169, 108, 0.1); color: #1ea96c; border: 1px solid rgba(30, 169, 108, 0.2); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; display: flex; align-items: center; gap: 8px; margin-bottom: 24px; max-width: 400px; text-align: left;">
+      : `<div style="background: rgba(30, 169, 108, 0.1); color: var(--private-text); border: 1px solid rgba(30, 169, 108, 0.2); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; display: flex; align-items: center; gap: 8px; margin-bottom: 24px; max-width: 400px; text-align: left;">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
-        <span>Messages and files are <b>end-to-end encrypted</b>. No one outside of this room, not even Shareli, can read them.</span>
+        <span>Messages and files are <b>end-to-end encrypted</b>. Only share the invitation with people you trust.</span>
       </div>`;
     empty.innerHTML = `
       ${emptyNoticeHtml}
@@ -3684,8 +3716,13 @@ function renderMessages() {
     if (messageContent.startsWith('{"__v":1')) {
       try {
         const parsed = JSON.parse(messageContent);
-        messageContent = parsed.text;
-        attachmentData = parsed.file;
+        if (typeof parsed.text === 'string') messageContent = parsed.text;
+        if (parsed.file) {
+          const data = parsed.file.data;
+          if (typeof data === 'string' && /^data:[^,]{0,256};base64,/i.test(data)) {
+            attachmentData = { ...window.ShareliAttachments.describe(parsed.file), data };
+          } else messageContent = 'Attachment unavailable. Ask the sender to resend the file.';
+        }
       } catch (e) {}
     }
     
@@ -4299,17 +4336,19 @@ let lastTypingSentTime = 0;
 async function sendTypingSoon() {
   clearTimeout(typingTimer);
   const text = messageInput.value;
+  const roomAtStart = currentRoomId;
+  const sourceSocket = socket;
   typingTimer = setTimeout(async () => {
+    if (sourceSocket !== socket || roomAtStart !== currentRoomId || text !== messageInput.value) return;
     // Cap typing preview snippet to 150 chars to avoid encrypting/broadcasting 50KB code blocks
     const snippet = text.slice(0, 150);
     if (snippet === lastTypingSentText && Date.now() - lastTypingSentTime < 2000) return;
     lastTypingSentText = snippet;
     lastTypingSentTime = Date.now();
     if (!typingPreviewEnabled()) return;
-    const roomAtStart = currentRoomId;
     try {
       const encrypted = await encryptText(snippet);
-      if (roomAtStart === currentRoomId && typingPreviewEnabled()) send({ type: "typing", text: encrypted });
+      if (sourceSocket === socket && roomAtStart === currentRoomId && text === messageInput.value && typingPreviewEnabled()) send({ type: "typing", text: encrypted });
     } catch { /* A failed preview never sends plaintext. The composer remains usable. */ }
   }, 300);
 }
@@ -4360,7 +4399,8 @@ function renderPeople(users, count) {
 
 // Sidebar toggle logic
 function toggleSidebar() {
-  if (sidebar) sidebar.classList.toggle('open');
+  const opened = sidebar?.classList.toggle('open');
+  requestAnimationFrame(() => (opened ? closeSidebarBtn : toggleSidebarBtn)?.focus());
   if (sidebarOverlay) {
     sidebarOverlay.classList.toggle('hidden');
     sidebarOverlay.classList.toggle('active');
@@ -4376,6 +4416,33 @@ if (boardMenuBtn && boardMenu) {
   boardMenuBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     boardMenu.classList.toggle('hidden');
+  });
+  const menuItems = () => [...boardMenu.querySelectorAll('[role="menuitem"]')].filter(el => !el.disabled && el.getClientRects().length);
+  new MutationObserver(() => {
+    boardMenuBtn.setAttribute('aria-expanded', String(!boardMenu.classList.contains('hidden')));
+  }).observe(boardMenu, { attributes: true, attributeFilter: ['class'] });
+  boardMenuBtn.addEventListener('keydown', event => {
+    if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    boardMenu.classList.remove('hidden');
+    menuItems().at(event.key === 'ArrowUp' ? -1 : 0)?.focus();
+  });
+  boardMenu.addEventListener('keydown', event => {
+    const items = menuItems();
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (step) {
+      event.preventDefault();
+      items[(items.indexOf(document.activeElement) + step + items.length) % items.length]?.focus();
+    }
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !boardMenu.classList.contains('hidden')) {
+      boardMenu.classList.add('hidden');
+      boardMenuBtn.focus();
+    }
+  });
+  boardMenu.parentElement.addEventListener('focusout', event => {
+    if (!boardMenu.parentElement.contains(event.relatedTarget)) boardMenu.classList.add('hidden');
   });
 }
 
@@ -4715,7 +4782,7 @@ async function sendSingleFile(file, replyToId = null, progressOffset = 0, progre
     isFile: true,
     expiresInMs,
     authorId: clientId,
-    authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
+    authorName: nameInput.value || preferences.getItem("shareTextLiveName") || "You",
     authorColor: myColor,
     replyTo: replyToId,
     createdAt: now,
@@ -5261,7 +5328,7 @@ saveNameButton.addEventListener("click", () => {
   const name = nameInput.value.trim();
   if (!name) return;
 
-  localStorage.setItem("shareTextLiveName", name);
+  preferences.setItem("shareTextLiveName", name);
   if (send({ type: "setName", name })) {
     showToast("Display name saved.");
     if (saveNameButton.classList.contains("icon-action-btn")) {
@@ -5432,6 +5499,7 @@ if (webShareBtn && navigator.share) {
 if (showQrBtn) {
   showQrBtn.addEventListener("click", () => {
     qrcodeContainer.innerHTML = "";
+    if (!window.QRCode) { showToast('QR code unavailable. Use Copy link instead.'); return; }
     new QRCode(qrcodeContainer, {
       text: roomLink.value || window.location.href,
       width: 200,
@@ -5569,7 +5637,7 @@ if (pwForm) {
 (function initHintBadge() {
   if (!newRoomButton) return;
   const HINT_KEY = "shareli_hint_seen";
-  if (localStorage.getItem(HINT_KEY)) return; // returning user — skip
+  if (preferences.getItem(HINT_KEY)) return; // returning user — skip
 
   // Show pulsing badge on first visit
   newRoomButton.classList.add("hint-badge");
@@ -5578,7 +5646,7 @@ if (pwForm) {
   function dismissHint() {
     newRoomButton.classList.add("hint-hidden");
     setTimeout(() => newRoomButton.classList.remove("hint-badge", "hint-hidden"), 400);
-    localStorage.setItem(HINT_KEY, "1");
+    preferences.setItem(HINT_KEY, "1");
   }
 
   // Dismiss when user clicks the button
@@ -5599,7 +5667,7 @@ newRoomButton.addEventListener("click", () => {
     saveDraft();
     const roomId = generateRoomId();
     currentRoomId = roomId;
-    localStorage.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
+    preferences.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
     updateRoomUi();
     copyText(roomLink.value, newRoomButton);
     switchRoom(roomId);
@@ -5657,10 +5725,12 @@ newRoomButton.addEventListener("click", () => {
       }
 
       if (creationCancelled || roomBeforeCreation !== currentRoomId) return;
-      localStorage.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
+      preferences.setItem(`shareli_admin_token_${roomId}`, generateSecureToken());
       history.replaceState({}, '', window.location.pathname + `?room=${encodeURIComponent(roomId)}#${nextHash}`);
       closeModal();
 
+      clearTimeout(typingTimer);
+      clearTimeout(draftSaveTimer);
       // switchRoom resets state and calls connect(), but we already have the crypto key set
       // so we pass skipCrypto via a temporary flag to avoid re-running setupCryptoKey
       const prevKey = nextKey;
@@ -5710,6 +5780,7 @@ newRoomButton.addEventListener("click", () => {
   };
 
   const closeModal = () => {
+    pwInput.value = "";
     pwModal.classList.add("hidden");
     pwModal.setAttribute("aria-hidden", "true");
     pwConfirm.removeEventListener("click", onConfirm);
@@ -5755,9 +5826,57 @@ defaultRoomButton.addEventListener("click", () => {
   }
 });
 
+const timerDialog = document.querySelector("#timer-dialog");
+const timerForm = document.querySelector("#timer-form");
+const timerFields = [...timerForm.querySelectorAll("input")];
+const timerError = document.querySelector("#timer-error");
+let selectedLifetime = expirySelect.value;
+
+function timerParts(ms) {
+  const seconds = ms / 1000;
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+}
+
+function chooseLifetime(ms, remember = true) {
+  if (ms !== 0 && (!Number.isInteger(ms) || ms < 10000 || ms > 21600000 || ms % 1000)) return;
+  expirySelect.querySelector("[data-duration]")?.remove();
+  selectedLifetime = String(ms);
+  if (![...expirySelect.options].some(option => option.value === selectedLifetime)) {
+    const label = timerParts(ms).map((n, i) => n ? n + "hms"[i] : "").join("");
+    const option = new Option(label, selectedLifetime);
+    option.dataset.duration = label;
+    expirySelect.add(option, expirySelect.lastElementChild);
+  }
+  expirySelect.value = selectedLifetime;
+  if (remember) {
+    preferences.setItem("share-text-live:expiry", selectedLifetime);
+    showToast("Message lifetime updated.");
+  }
+}
+
 expirySelect.addEventListener("change", () => {
-  localStorage.setItem("share-text-live:expiry", expirySelect.value);
-  showToast("Message lifetime updated.");
+  if (expirySelect.value !== "custom") return chooseLifetime(Number(expirySelect.value));
+  expirySelect.value = selectedLifetime;
+  const parts = timerParts(Number(selectedLifetime) || 21600000);
+  timerFields.forEach((field, i) => { field.value = String(parts[i]).padStart(2, "0"); });
+  timerError.textContent = "";
+  timerDialog.showModal();
+});
+document.querySelector("#timer-cancel").addEventListener("click", () => timerDialog.close());
+for (const field of timerFields) {
+  field.addEventListener("focus", () => field.select());
+  field.addEventListener("input", () => { timerError.textContent = ""; });
+}
+timerForm.addEventListener("submit", event => {
+  event.preventDefault();
+  const [hours, minutes, seconds] = timerFields.map(field => field.valueAsNumber);
+  const duration = hours * 3600 + minutes * 60 + seconds;
+  if (duration < 10 || duration > 21600) {
+    timerError.textContent = "Choose at least 10 seconds and no more than 6 hours.";
+    return;
+  }
+  chooseLifetime(duration * 1000);
+  timerDialog.close();
 });
 
 window.addEventListener("popstate", () => {
@@ -5802,7 +5921,10 @@ messageInput.addEventListener("input", () => {
 });
 
 messageInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !shareButton.disabled) {
+  if (event.isComposing || event.keyCode === 229 || event.key !== "Enter") return;
+  if (matchMedia("(pointer: coarse)").matches || navigator.userAgentData?.mobile ||
+      (navigator.maxTouchPoints > 0 && /Android|iPhone|iPad|iPod|Macintosh/i.test(navigator.userAgent))) return;
+  if (!event.shiftKey && !shareButton.disabled) {
     event.preventDefault();
     messageForm.requestSubmit();
   }
@@ -5899,7 +6021,7 @@ messageForm.addEventListener("submit", async (event) => {
     isFile: Boolean(snapshotAttachment),
     expiresInMs,
     authorId: clientId,
-    authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
+    authorName: nameInput.value || preferences.getItem("shareTextLiveName") || "You",
     authorColor: myColor,        // use real color synced from server
     replyTo: replyToId,
     createdAt: now,
@@ -5974,10 +6096,8 @@ if (clearRoomButton) {
   });
 }
 
-const savedExpiry = localStorage.getItem("share-text-live:expiry");
-if (savedExpiry && [...expirySelect.options].some((option) => option.value === savedExpiry)) {
-  expirySelect.value = savedExpiry;
-}
+const savedExpiry = preferences.getItem("share-text-live:expiry");
+if (savedExpiry) chooseLifetime(Number(savedExpiry), false);
 
 // ============================================
 // VOICE NOTES
@@ -6175,7 +6295,7 @@ async function startVoiceRecording() {
       isFile: true,
       expiresInMs,
       authorId: clientId,
-      authorName: nameInput.value || localStorage.getItem("shareTextLiveName") || "You",
+      authorName: nameInput.value || preferences.getItem("shareTextLiveName") || "You",
       authorColor: myColor,
       replyTo: null,
       createdAt: now,
@@ -6270,7 +6390,7 @@ if (voiceRecSend) {
 //  THEME TOGGLE (Dark / Light Mode)
 // ═══════════════════════════════════════════════
 (function initTheme() {
-  const saved = localStorage.getItem("shareli-theme");
+  const saved = preferences.getItem("shareli-theme");
   if (saved === "light") {
     document.documentElement.setAttribute("data-theme", "light");
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -6295,7 +6415,7 @@ if (themeToggles.length > 0) {
       const isLight = document.documentElement.getAttribute("data-theme") === "light";
       const newTheme = isLight ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", newTheme);
-      localStorage.setItem("shareli-theme", newTheme);
+      preferences.setItem("shareli-theme", newTheme);
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) meta.setAttribute("content", newTheme === "light" ? "#f5f5f7" : "#0d0d12");
       updateThemeLabel();
@@ -6312,17 +6432,17 @@ const defaultNotifPrefs = { enabled: false, publicRooms: true, privateRooms: tru
 
 function loadNotifPrefs() {
   try {
-    const saved = JSON.parse(localStorage.getItem(NOTIF_PREFS_KEY));
+    const saved = JSON.parse(preferences.getItem(NOTIF_PREFS_KEY));
     return { ...defaultNotifPrefs, ...saved };
   } catch { return { ...defaultNotifPrefs }; }
 }
 function saveNotifPrefs(prefs) {
-  localStorage.setItem(NOTIF_PREFS_KEY, JSON.stringify(prefs));
+  preferences.setItem(NOTIF_PREFS_KEY, JSON.stringify(prefs));
 }
 
 let notifPrefs = loadNotifPrefs();
 // Backward compat: migrate old single boolean
-if (localStorage.getItem("shareli-notif") === "true" && !localStorage.getItem(NOTIF_PREFS_KEY)) {
+if (preferences.getItem("shareli-notif") === "true" && !preferences.getItem(NOTIF_PREFS_KEY)) {
   notifPrefs.enabled = true;
   saveNotifPrefs(notifPrefs);
 }
@@ -6617,7 +6737,7 @@ async function showBrowserNotification(message) {
     // Close sidebar on mobile
     const sidebar = document.getElementById("sidebar");
     const sidebarOverlay = document.getElementById("sidebar-overlay");
-    if (sidebar && window.innerWidth < 768) {
+    if (sidebar && window.innerWidth <= 920) {
       sidebar.classList.remove("open");
       if (sidebarOverlay) sidebarOverlay.classList.add("hidden");
     }
@@ -6710,7 +6830,7 @@ async function showBrowserNotification(message) {
     // Try to dynamically load jsQR from CDN for Firefox support
     if (!window.jsQR) {
       const script = document.createElement("script");
-      script.src = "https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js";
+      script.src = "/vendor/jsqr.js?v=82";
       script.onload = () => startJsQrLoop(canvas, ctx);
       script.onerror = () => {
         scannerStatus.textContent = "QR scanning not supported";
@@ -6745,9 +6865,9 @@ async function showBrowserNotification(message) {
     let url;
     try { url = new URL(rawValue); } catch { return; }
 
-    const allowed = ["shareli.online", "www.shareli.online", "localhost", "127.0.0.1"];
-    // Also allow localhost for development strictly
-    if (!allowed.includes(url.hostname)) {
+    const trusted = url.origin === location.origin || ['https://shareli.online', 'https://www.shareli.online'].includes(url.origin);
+    if (!trusted || url.username || url.password || !['/', '/index.html'].includes(url.pathname) ||
+        [...url.searchParams.keys()].some(key => key !== 'room')) {
       scannerStatus.textContent = "Not a Shareli QR code";
       return;
     }
@@ -6841,7 +6961,6 @@ setInterval(() => {
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js')
     .then((registration) => {
-      registration.update();
       console.log('ServiceWorker registered:', registration.scope);
     })
     .catch((err) => {
@@ -6858,7 +6977,7 @@ if (typeof checkWebShareTarget === "function") {
 
 // Draft previews are explicit, separately remembered choices for public/private rooms.
 document.getElementById('live-preview-toggle').addEventListener('change', (event) => {
-  localStorage.setItem(`shareli-live-preview-${currentRoomId === 'public' ? 'public' : 'private'}`, String(event.target.checked));
+  preferences.setItem(`shareli-live-preview-${currentRoomId === 'public' ? 'public' : 'private'}`, String(event.target.checked));
   clearTimeout(typingTimer);
   lastTypingSentText = '';
   lastTypingSentTime = 0;
@@ -6871,14 +6990,23 @@ document.getElementById('live-preview-toggle').addEventListener('change', (event
   const dialogs = [...document.querySelectorAll('.modal-overlay, #lightbox')];
   const shell = document.querySelector('.app-shell');
   const sidebar = document.getElementById('sidebar');
-  const smallScreen = window.matchMedia('(max-width: 820px)');
+  const workspace = document.querySelector('.workspace');
+  const smallScreen = window.matchMedia('(max-width: 920px)');
   let active = null;
   let opener = null;
   const focusable = dialog => [...dialog.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]')]
     .filter(el => !el.disabled && !el.closest('[hidden], .hidden') && el.getClientRects().length);
   function syncFocus() {
     const next = dialogs.filter(el => !el.classList.contains('hidden')).at(-1) || null;
-    if (sidebar) sidebar.inert = smallScreen.matches && !sidebar.classList.contains('open');
+    if (!smallScreen.matches && sidebar?.classList.contains('open')) {
+      sidebar.classList.remove('open');
+      sidebarOverlay?.classList.remove('active');
+      sidebarOverlay?.classList.add('hidden');
+    }
+    const drawerOpen = smallScreen.matches && sidebar?.classList.contains('open');
+    if (sidebar) sidebar.inert = smallScreen.matches && !drawerOpen;
+    if (workspace) workspace.inert = Boolean(drawerOpen);
+    toggleSidebarBtn?.setAttribute('aria-expanded', String(Boolean(drawerOpen)));
     if (next === active) return;
     if (next && !active) opener = document.activeElement;
     active = next;
@@ -6894,6 +7022,10 @@ document.getElementById('live-preview-toggle').addEventListener('change', (event
   if (sidebar) observer.observe(sidebar, { attributes: true, attributeFilter: ['class'] });
   smallScreen.addEventListener('change', syncFocus);
   document.addEventListener('keydown', event => {
+    if (!active && event.key === 'Escape' && smallScreen.matches && sidebar?.classList.contains('open')) {
+      toggleSidebar();
+      return;
+    }
     if (!active) return;
     if (event.key === 'Escape') {
       const close = active.querySelector('.notif-close-btn, #lightbox-close');
@@ -6914,7 +7046,7 @@ document.getElementById('live-preview-toggle').addEventListener('change', (event
 // A room-level recovery control remains available even after hidden messages expire.
 document.getElementById('unhide-senders')?.addEventListener('click', () => {
   blockedSenders = blockedSenders.filter(b => b.room !== currentRoomId && b.until > Date.now());
-  try { localStorage.setItem('shareli_blocks', JSON.stringify(blockedSenders)); } catch {}
+  try { preferences.setItem('shareli_blocks', JSON.stringify(blockedSenders)); } catch {}
   messagesEl.querySelectorAll('.message-card[data-blocked="true"]').forEach(card => card.remove());
   renderMessages(); renderTypingDrafts(); renderPinnedMessage();
   document.getElementById('board-menu')?.classList.add('hidden');
@@ -6927,7 +7059,7 @@ function updateDataSaverControl() {
 }
 dataSaverControl?.addEventListener('click', () => {
   const enabled = !dataSaverEnabled();
-  try { localStorage.setItem('shareli-data-saver', enabled ? 'on' : 'off'); } catch {}
+  try { preferences.setItem('shareli-data-saver', enabled ? 'on' : 'off'); } catch {}
   updateDataSaverControl(); renderMessages(); refreshAttachmentStatuses();
   showToast(enabled ? 'Data saver on: choose when to receive files.' : 'Files appear automatically as you view the chat.');
 });

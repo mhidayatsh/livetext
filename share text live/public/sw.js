@@ -1,6 +1,7 @@
-const CACHE_NAME = 'shareli-cache-v81';
+const CACHE_NAME = 'shareli-cache-v82-4';
 const OFFLINE_PAGES = ['/faq.html', '/privacy.html', '/terms.html', '/about.html', '/contact.html', '/blog.html'];
-const ASSETS_TO_CACHE = ['/', '/styles.css?v=81', '/app.js?v=81', '/attachment-tools.js?v=81', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES];
+const VENDOR_ASSETS = ['inter.woff2', 'marked.js', 'purify.js', 'highlight.js', 'dart.js', 'highlight.css', 'qrcode.js', 'jsqr.js'].map(file => '/vendor/' + file + '?v=82');
+const ASSETS_TO_CACHE = ['/', '/styles.css?v=82&rev=4', '/app.js?v=82&rev=4', '/attachment-tools.js?v=82', '/manifest.json', '/logo.jpg', '/badge-mono.png', ...OFFLINE_PAGES, ...VENDOR_ASSETS.filter(url => !url.includes("jsqr.js"))];
 
 // Install Event: Cache static assets resiliently (one failed URL won't break SW install)
 self.addEventListener('install', (event) => {
@@ -33,8 +34,10 @@ self.addEventListener('activate', (event) => {
 
 // Fetch Event: Smart routing
 self.addEventListener('fetch', (event) => {
+  const parsedUrl = new URL(event.request.url);
+  if (parsedUrl.origin !== self.location.origin) return;
   // Web Share Target API: Intercept POST from native OS share sheet (files, text, links)
-  if (event.request.method === 'POST' && event.request.url.includes('/share-target')) {
+  if (event.request.method === 'POST' && parsedUrl.pathname === '/share-target') {
     event.respondWith(
       (async () => {
         try {
@@ -60,31 +63,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // We only want to handle GET requests for other assets
-  if (event.request.method !== 'GET') {
-    return;
-  }
-
-  // Security & Stability: ONLY intercept HTTP and HTTPS requests.
-  if (!event.request.url.startsWith('http://') && !event.request.url.startsWith('https://')) {
-    return;
-  }
-  
-  // Skip WebSocket connections or API endpoints
-  if (event.request.url.includes('/socket.io') || event.request.url.includes('ws://') || event.request.url.includes('wss://')) {
-    return;
-  }
-
-  // Skip cross-origin requests (CDNs, fonts, browser extensions) so SW never blocks them under page CSP
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(event.request.url);
-  } catch {
-    return;
-  }
-  if (parsedUrl.origin !== self.location.origin) {
-    return;
-  }
+  if (event.request.method !== 'GET') return;
 
   // Admin responses, metrics and connection probes must never enter offline storage.
   if (/^\/(admin(?:\/|$)|api(?:\/|$)|health$|ping$|ws$)/.test(parsedUrl.pathname)) return;
@@ -92,20 +71,24 @@ self.addEventListener('fetch', (event) => {
   const shell = parsedUrl.pathname === '/' || parsedUrl.pathname === '/index.html';
   const offlinePage = OFFLINE_PAGES.includes(parsedUrl.pathname);
   const key = shell ? '/' : offlinePage ? parsedUrl.pathname : event.request;
-  const versionedCore = ['/app.js', '/styles.css', '/attachment-tools.js'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '81';
-  const immutableAsset = versionedCore || ['/logo.jpg', '/badge-mono.png'].includes(parsedUrl.pathname);
+  const versionedCore = ['/app.js', '/styles.css', '/attachment-tools.js'].includes(parsedUrl.pathname) && parsedUrl.searchParams.get('v') === '82';
+  const immutableAsset = versionedCore || VENDOR_ASSETS.includes(parsedUrl.pathname + parsedUrl.search) || ['/logo.jpg', '/badge-mono.png'].includes(parsedUrl.pathname);
+  if (!shell && !offlinePage && !immutableAsset && parsedUrl.pathname !== '/manifest.json') return;
   const isDev = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 
   event.respondWith((async () => {
-    const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(key);
+    let cache, cached;
+    try {
+      cache = await caches.open(CACHE_NAME);
+      cached = await cache.match(key);
+    } catch { return fetch(event.request); }
     if (cached && immutableAsset && !isDev) return cached;
     try {
       const response = await fetch(event.request, isDev ? { cache: 'no-store' } : undefined);
       const noStore = /no-store/i.test(response.headers.get('cache-control') || '');
       // The offline app shell is shared across rooms; room URLs are never cache keys.
-      if (response.ok && response.type === 'basic' && (shell || offlinePage || (!noStore && immutableAsset))) {
-        event.waitUntil(cache.put(key, response.clone()));
+      if (!parsedUrl.searchParams.has("room") && (!parsedUrl.search || immutableAsset) && response.ok && response.type === 'basic' && (shell || offlinePage || (!noStore && immutableAsset))) {
+        event.waitUntil(cache.put(key, response.clone()).catch(() => {}));
       }
       return response;
     } catch {

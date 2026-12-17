@@ -514,7 +514,7 @@ function httpRequest(port, { method = 'GET', path: reqPath = '/', headers = {}, 
 async function startShareliNode(extraEnv = {}) {
   const child = spawn(process.execPath, [path.join(ROOT_DIR, 'server.js')], {
     cwd: ROOT_DIR,
-    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ...extraEnv },
+    env: { PATH: process.env.PATH, PORT: '0', HOST: '127.0.0.1', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let logs = '';

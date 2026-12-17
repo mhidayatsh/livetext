@@ -15,6 +15,7 @@
     "start:lan": "HOST=0.0.0.0 node server.js",
     "test": "node --test test/app.test.js test/config.test.js test/cluster.test.js test/reliability.test.js",
     "indexnow": "node scripts/submit-indexnow.js",
+    "test:browser": "node --test test/browser.test.js",
     "test:redis": "node --test test/redis.test.js"
   },
   "keywords": [
@@ -26,6 +27,16 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "aws4fetch": "^1.0.20"
+    "@fontsource-variable/inter": "5.3.2",
+    "@highlightjs/cdn-assets": "11.13.0",
+    "aws4fetch": "^1.0.20",
+    "dompurify": "3.5.1",
+    "jsqr": "1.4.0",
+    "marked": "18.4.2",
+    "qrcodejs": "1.0.0"
+  },
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "playwright-core": "1.66.0"
   }
 }
