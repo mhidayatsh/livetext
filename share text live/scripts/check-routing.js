@@ -41,7 +41,7 @@ function decodeServerFrame(buf) {
   return { fin, opcode, payload: buf.subarray(offset, offset + len), consumed: offset + len };
 }
 
-function connectWs(reqPath) {
+function connectWs(reqPath, proof) {
   return new Promise((resolve, reject) => {
     const key = crypto.randomBytes(16).toString('base64');
     const port = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80);
@@ -53,6 +53,7 @@ function connectWs(reqPath) {
         'Connection: Upgrade',
         `Sec-WebSocket-Key: ${key}`,
         'Sec-WebSocket-Version: 13',
+        `Sec-WebSocket-Protocol: shareli.v3, join.${proof}.`,
         `Origin: ${target.origin}`,
         '', ''
       ].join('\r\n'));
@@ -78,6 +79,11 @@ function connectWs(reqPath) {
         const head = raw.subarray(0, idx).toString('utf8');
         raw = raw.subarray(idx + 4);
         if (!head.startsWith('HTTP/1.1 101')) { socket.destroy(); reject(new Error(`Upgrade rejected: ${head.split('\r\n')[0]}`)); return; }
+        if (!/^Sec-WebSocket-Protocol: shareli\.v3\r?$/im.test(head)) {
+          socket.destroy();
+          reject(new Error('Private room protocol missing. Verify the backend build and proxy headers.'));
+          return;
+        }
         handshakeDone = true;
         socket.setTimeout(0);
         resolve(client);
@@ -126,8 +132,8 @@ async function runRound(round) {
   let reconnected = null;
   try {
     for (let i = 0; i < CLIENT_COUNT; i++) {
-      const qs = new URLSearchParams({ protocol: '3', bootstrap: '1', files: 'r2-v1', room, auth, tabId: `probe-${i}` });
-      const client = await connectWs(`/ws?${qs}`);
+      const qs = new URLSearchParams({ protocol: '3', bootstrap: '1', files: 'r2-v1', room, tabId: `probe-${i}` });
+      const client = await connectWs(`/ws?${qs}`, auth);
       clients.push(client);
       await client.waitFor(m => m.type === 'hello');
       client.sendJson({ type: 'sync', known: [] });
@@ -152,8 +158,8 @@ async function runRound(round) {
     // Reconnect client 0 and verify history recovery on the room.
     clients[0].close();
     await pause(200);
-    const rQs = new URLSearchParams({ protocol: '3', bootstrap: '1', files: 'r2-v1', room, auth, tabId: 'probe-reconnect' });
-    reconnected = await connectWs(`/ws?${rQs}`);
+    const rQs = new URLSearchParams({ protocol: '3', bootstrap: '1', files: 'r2-v1', room, tabId: 'probe-reconnect' });
+    reconnected = await connectWs(`/ws?${rQs}`, auth);
     const reconHello = await reconnected.waitFor(m => m.type === 'hello');
     reconnected.sendJson({ type: 'sync', known: [] });
     const sync = await reconnected.waitFor(m => m.type === 'syncComplete');

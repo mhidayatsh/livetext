@@ -306,7 +306,8 @@ async function startMockRespServer({ onCommand = null } = {}) {
             pruneIfExpired(keys[0]);
             pruneIfExpired(keys[1]);
             pruneIfExpired(keys[3]);
-            if (kv.has(keys[0]) || hashes.has(keys[0]) || kv.get(keys[3]) !== argv[0]) {
+            const conflict = argv[0] === '' ? kv.has(keys[1]) || kv.has(keys[3]) : kv.get(keys[3]) !== argv[0];
+            if (kv.has(keys[0]) || hashes.has(keys[0]) || conflict) {
               socket.write(encodeResp([0, kv.has(keys[1]) ? kv.get(keys[1]) : null, kv.has(keys[3]) ? kv.get(keys[3]) : null]));
               continue;
             }
@@ -514,7 +515,7 @@ function httpRequest(port, { method = 'GET', path: reqPath = '/', headers = {}, 
 async function startShareliNode(extraEnv = {}) {
   const child = spawn(process.execPath, [path.join(ROOT_DIR, 'server.js')], {
     cwd: ROOT_DIR,
-    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ...extraEnv },
+    env: { PATH: process.env.PATH, PORT: '0', HOST: '127.0.0.1', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let logs = '';

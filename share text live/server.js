@@ -18,19 +18,19 @@ const SECURITY_HEADERS = {
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(self), microphone=(self), geolocation=()',
   'X-XSS-Protection': '1; mode=block',
-  'Content-Security-Policy': "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' wss: ws: data: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com; media-src 'self' data: blob:; form-action 'self';"
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss: ws: data: blob:; media-src 'self' data: blob:; form-action 'self';"
 };
 
 if (r2Store) SECURITY_HEADERS['Content-Security-Policy'] = SECURITY_HEADERS['Content-Security-Policy'].replace("connect-src 'self'", `connect-src 'self' ${r2Store.origin}`);
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const BUILD_ID = "81";
+const BUILD_ID = "82";
 const INSTANCE_ID = crypto.randomBytes(6).toString('hex'); // Non-sensitive per-process ID for single-instance routing checks.
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_TEXT_LENGTH = 12000000; // ~12MB to support encrypted file uploads (5MB raw → ~9MB after double base64)
 const DEFAULT_EXPIRES_IN_MS = 2 * 60 * 1000;
-const ALLOWED_EXPIRES_IN_MS = new Set([10 * 1000, 30 * 1000, DEFAULT_EXPIRES_IN_MS, 10 * 60 * 1000, 0]);
+const MAX_EXPIRES_IN_MS = 6 * 60 * 60 * 1000;
 const TYPING_STALE_MS = 4500;
 
 // Anti-Spam Configuration
@@ -39,8 +39,7 @@ const SPAM_TEXT_MAX = 12;                   // Max text messages per 10s window
 const SPAM_FILE_WINDOW_MS = 30000;          // 30-second sliding window for file messages
 const SPAM_FILE_MAX = 15;                   // Max file messages per 30s window
 const SPAM_MUTE_DURATIONS = [60000, 120000]; // Escalating: 1st mute = 60s, 2nd+ mute = 120s
-const MAX_CONNECTIONS_PER_IP = Infinity; // Unlimited connections per IP (college labs, shared Wi-Fi NAT)
-const MAX_TOTAL_CONNECTIONS = 10000; // Display capacity baseline on /admin metrics; public/room joins are uncapped
+const MAX_TOTAL_CONNECTIONS = 10000; // Process-wide ceiling, independent of shared classroom IPs.
 const PRIVATE_ROOM_GRACE_MS = 10 * 60 * 1000; // 10 min grace period before deleting empty private rooms
 
 // Memory Safety & Dual-Pool Retention Architecture
@@ -300,6 +299,7 @@ function trackVisitor(ip) {
 }
 
 const mimeTypes = {
+  ".woff2": "font/woff2",
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -315,9 +315,62 @@ const mimeTypes = {
   ".gif": "image/gif"
 };
 
-// --- Bandwidth Optimization: Gzip Compression & Caching ---
-// In-memory cache for compressed static files (compress once, serve many times)
-const gzipCache = new Map();
+// Resolve only explicitly approved dependency distributions. No node_modules directory is served.
+const browserAssets = new Map(Object.entries({
+  '/vendor/inter.woff2': '@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
+  '/vendor/marked.js': 'marked/lib/marked.umd.js',
+  '/vendor/purify.js': 'dompurify/dist/purify.min.js',
+  '/vendor/highlight.js': '@highlightjs/cdn-assets/highlight.min.js',
+  '/vendor/dart.js': '@highlightjs/cdn-assets/languages/dart.min.js',
+  '/vendor/highlight.css': '@highlightjs/cdn-assets/styles/atom-one-dark.min.css',
+  '/vendor/qrcode.js': 'qrcodejs/qrcode.min.js',
+  '/vendor/jsqr.js': 'jsqr/dist/jsQR.js'
+}).map(([url, file]) => [url, path.join(__dirname, 'node_modules', file)]));
+
+// Index the packaged public files once. Keep aliases for previously shared clean URLs.
+const staticFiles = new Map(browserAssets);
+for (const file of fs.readdirSync(PUBLIC_DIR, { recursive: true, withFileTypes: true })) {
+  if (!file.isFile() || file.name.startsWith('.')) continue;
+  const absolute = path.join(file.parentPath, file.name);
+  const url = '/' + path.relative(PUBLIC_DIR, absolute).split(path.sep).join('/');
+  staticFiles.set(url, absolute);
+  if (url.endsWith('.html')) {
+    staticFiles.set(url.slice(0, -5), absolute);
+    staticFiles.set(url.slice(0, -5) + '/', absolute);
+  }
+}
+
+// Coalesce concurrent reads and compression. Production assets change with the build.
+const staticResponses = new Map();
+// One immutable startup request. Keep individual routes for older pages and offline clients.
+const startupScripts = ['/vendor/qrcode.js', '/vendor/marked.js', '/vendor/purify.js',
+  '/vendor/highlight.js', '/vendor/dart.js', '/attachment-tools.js', '/app.js'];
+const startupKey = Symbol('startup');
+async function readStatic(filePath) {
+  let content;
+  if (filePath === startupKey) {
+    const sources = await Promise.all(startupScripts.map(url => fs.promises.readFile(staticFiles.get(url), 'utf8')));
+    content = Buffer.from(sources.join('\n;\n'));
+  } else {
+    content = await fs.promises.readFile(filePath);
+    if (filePath === staticFiles.get('/index.html')) {
+      content = Buffer.from(content.toString().replace(/<!-- startup:start -->[\s\S]*?<!-- startup:end -->/,
+        `<script src="/app.js?v=${BUILD_ID}&amp;bundle=5" defer fetchpriority="high"></script>`));
+    }
+  }
+  const etag = '"' + crypto.createHash('sha256').update(content).digest('hex').slice(0, 24) + '"';
+  return { content, etag };
+}
+function loadStatic(filePath) {
+  if (process.env.NODE_ENV !== 'production') return readStatic(filePath);
+  if (!staticResponses.has(filePath)) {
+    staticResponses.set(filePath, readStatic(filePath).catch(error => {
+      staticResponses.delete(filePath);
+      throw error;
+    }));
+  }
+  return staticResponses.get(filePath);
+}
 
 // File types that benefit from Gzip compression (text-based formats)
 // Images (.png, .jpg, .webp, .gif, .ico) are already compressed and should NOT be gzipped
@@ -409,10 +462,20 @@ async function reconcileClusterRooms() {
   if (!clusterStore || reconciliationBusy || shuttingDown) return;
   reconciliationBusy = true;
   try {
-    for (const roomId of roomConnections.keys()) {
+    // Pipeline cheap revision reads in bounded groups. Keep large snapshots
+    // sequential so recovery cannot load every room body into memory at once.
+    const activeRooms = [...roomConnections.keys()];
+    let revisions;
+    for (const [index, roomId] of activeRooms.entries()) {
       if (shuttingDown) break;
       try {
-        const revision = await clusterStore.getRoomRevision(roomId);
+        if (index % 32 === 0) {
+          revisions = await Promise.allSettled(activeRooms.slice(index, index + 32).map(id => clusterStore.getRoomRevision(id)));
+        }
+        if (!roomConnections.has(roomId)) continue;
+        const result = revisions[index % 32];
+        if (result.status === 'rejected') throw result.reason;
+        const revision = result.value;
         if (revision && reconciledRoomRevisions.get(roomId) === revision) continue;
         const epoch = roomDeliveryEpochs.get(roomId) || 0;
         const room = await (clusterStore.loadRoomSnapshot ? clusterStore.loadRoomSnapshot(roomId) : clusterStore.loadRoom(roomId));
@@ -537,6 +600,7 @@ function createRoomRecord(id, safeAdminToken = null, safeAuthHash = null) {
 // Safe upgrade: only set credentials on an empty, unoccupied private room.
 function applySafeRoomCredentialUpgrade(room, safeAdminToken, safeAuthHash, totalRoomUsers) {
   let changed = false;
+  if (room.authHash && !safeCompare(room.authHash, safeAuthHash)) return false;
   if (room.id !== "public" && !room.adminToken && safeAdminToken && room.messages.length === 0 && totalRoomUsers === 0) {
     room.adminToken = safeAdminToken;
     changed = true;
@@ -946,7 +1010,7 @@ async function withRoomState(roomId, fn, options = {}) {
       ctx.dirty = true;
     } else {
       if (clusterStore && createIfMissing && id !== "public" && ((!room.adminToken && safeAdminToken) || (!room.authHash && safeAuthHash)) && room.messages.length === 0) {
-        const mergedUsers = await clusterStore.getMergedPresence(id).catch(() => []);
+        const mergedUsers = await clusterStore.getMergedPresence(id);
         if (applySafeRoomCredentialUpgrade(room, safeAdminToken, safeAuthHash, mergedUsers.length)) {
           ctx.dirty = true;
         }
@@ -1001,16 +1065,16 @@ async function withRoomState(roomId, fn, options = {}) {
         committedOutcome = { events: tx.events, typingCleared };
       }
     };
-  }, { optimistic });
+  }, { optimistic, tryInsert: createIfMissing && options.tryInsert === true });
 
   if (committedOutcome) {
+    // Deliver committed messages immediately, without waiting for the typing list.
+    const delivery = emitClusterEvents(committedOutcome.events);
     if (committedOutcome.typingCleared) {
       const drafts = await clusterStore.getActiveTypingDrafts(id).catch(() => []);
-      committedOutcome.events.push({ type: 'typing', roomId: id, drafts });
+      await emitClusterEvents([{ type: 'typing', roomId: id, drafts }]);
     }
-    if (committedOutcome.events.length > 0) {
-      await emitClusterEvents(committedOutcome.events);
-    }
+    await delivery;
   }
   return result;
 }
@@ -1150,6 +1214,19 @@ function broadcastNewMessage(room, message, clientMsgId = null, sender = null) {
   });
 }
 
+// A stale connection must reauthenticate if a deleted room ID is reused.
+function isCurrentRoom(client, room) {
+  if (room && room.createdAt === client.roomCreatedAt && room.authHash === client.roomAuthHash) return true;
+  client.socket.destroy();
+  return false;
+}
+
+function withClientRoom(client, mutate) {
+  return withRoomState(client.roomId, (room, ctx) => {
+    if (isCurrentRoom(client, room)) return mutate(room, ctx);
+  });
+}
+
 async function syncRoom(client, known = []) {
   let room;
   if (!clusterStore) {
@@ -1158,7 +1235,7 @@ async function syncRoom(client, known = []) {
     removeExpiredMessages(room);
   } else {
     room = await loadRoomReadOnly(client.roomId);
-    if (!room) return;
+    if (!isCurrentRoom(client, room)) return;
     const nowCheck = Date.now();
     if (room.messages.some(m => m.expiresAt && m.expiresAt <= nowCheck)) {
       let prune = inflightExpiryPrunes.get(client.roomId);
@@ -1176,6 +1253,7 @@ async function syncRoom(client, known = []) {
     }
   }
   const now = Date.now();
+  if (!isCurrentRoom(client, room)) return;
   const knownMap = new Map(
     known.slice(0, 5000)
       .filter(m => m && typeof m.id === 'string')
@@ -1397,8 +1475,10 @@ function cleanText(value) {
 }
 
 function parseExpiresInMs(value) {
-  const expiresInMs = Number(value);
-  return ALLOWED_EXPIRES_IN_MS.has(expiresInMs) ? expiresInMs : DEFAULT_EXPIRES_IN_MS;
+  if (value === 0 || value === "0") return MAX_EXPIRES_IN_MS;
+  const ms = typeof value === "string" ? Number(value) : value;
+  return Number.isInteger(ms) && ms >= 10000 && ms <= MAX_EXPIRES_IN_MS && ms % 1000 === 0
+    ? ms : DEFAULT_EXPIRES_IN_MS;
 }
 
 function removeExpiredMessages(room, ctx = null) {
@@ -1567,17 +1647,13 @@ async function processClientAction(client, action) {
   if (action.type === 'fetchAttachment') {
     if (typeof action.id !== 'string' || action.id.length > 36 || !Number.isFinite(action.updatedAt)) return;
     const findAttachment = roomObj => {
-      if (!roomObj) return null;
       const now = Date.now();
       return roomObj.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id && m.updatedAt === action.updatedAt && (m.isFile || m.text.length > 40000)) || null;
     };
-    let currentRoom = clusterStore?.getCachedRoom ? clusterStore.getCachedRoom(client.roomId) : null;
-    let message = findAttachment(currentRoom);
-    if (!message) {
-      currentRoom = await loadRoomReadOnly(client.roomId);
-      if (!currentRoom) return;
-      message = findAttachment(currentRoom);
-    }
+    // A missed delete notification must not renew access from stale local metadata.
+    const currentRoom = await loadRoomReadOnly(client.roomId);
+    if (!isCurrentRoom(client, currentRoom)) return;
+    const message = findAttachment(currentRoom);
     const reject = (message, retryAfterMs) => sendJson(client.socket, { type: 'attachmentError', id: action.id, updatedAt: action.updatedAt, message, ...(retryAfterMs ? { retryAfterMs } : {}) });
     if (!message) { reject('This attachment expired, changed or was removed.'); return; }
     const allowed = allowAction(client, 'attachmentReads', 20, 60000);
@@ -1621,7 +1697,7 @@ async function processClientAction(client, action) {
       loadClientAbuse(client).catch(() => {}),
       loadRoomReadOnly(client.roomId)
     ]);
-    if (!currentRoom) return;
+    if (!isCurrentRoom(client, currentRoom)) return;
     const now = Date.now();
     const target = currentRoom.messages.find(m => (!m.expiresAt || m.expiresAt > now) && m.id === action.id);
     const reasons = ['spam', 'harassment', 'unsafe', 'other'];
@@ -1731,8 +1807,7 @@ async function processClientAction(client, action) {
       ? Promise.resolve()
       : ensureClientAbuseFresh(client);
 
-    await withRoomState(client.roomId, async (room, ctx) => {
-      if (!room) return;
+    await withClientRoom(client, async (room, ctx) => {
       await abuseReady;
       removeExpiredMessages(room, ctx);
 
@@ -1901,7 +1976,7 @@ async function processClientAction(client, action) {
         replyTo: action.replyTo ? String(action.replyTo).slice(0, 36) : null,
         createdAt,
         updatedAt: createdAt,
-        expiresAt: expiresInMs === 0 ? createdAt + 6 * 60 * 60 * 1000 : createdAt + expiresInMs,
+        expiresAt: createdAt + expiresInMs,
         seenBy: new Set([client.id])
       };
 
@@ -1946,7 +2021,7 @@ async function processClientAction(client, action) {
       } else {
         ctx.events.push({ type: 'typing', roomId: room.id, drafts: activeTypingDrafts(room) });
       }
-    }, { createIfMissing: !clusterStore });
+    });
 
     if (needsAbuseSave) {
       if (client.mutedUntil > Date.now()) await saveClientAbuse(client);
@@ -1958,7 +2033,7 @@ async function processClientAction(client, action) {
 
   if (action.type === "update") {
     let directError = null;
-    await withRoomState(client.roomId, (room, ctx) => {
+    await withClientRoom(client, (room, ctx) => {
       if (!room) return;
       removeExpiredMessages(room, ctx);
       if (room.sharingPausedUntil > Date.now()) {
@@ -2008,7 +2083,7 @@ async function processClientAction(client, action) {
   }
 
   if (action.type === "delete") {
-    await withRoomState(client.roomId, (room, ctx) => {
+    await withClientRoom(client, (room, ctx) => {
       if (!room) return;
       removeExpiredMessages(room, ctx);
       const index = room.messages.findIndex((item) => item.id === action.id);
@@ -2029,7 +2104,7 @@ async function processClientAction(client, action) {
     client.pinTimestamps.push(now);
     void saveClientAbuse(client);
 
-    await withRoomState(client.roomId, (room, ctx) => {
+    await withClientRoom(client, (room, ctx) => {
       if (!room) return;
       if (!Array.isArray(room.pinnedMessageIds)) {
         room.pinnedMessageIds = room.pinnedMessageId ? [room.pinnedMessageId] : [];
@@ -2049,7 +2124,7 @@ async function processClientAction(client, action) {
 
   if (action.type === "clear") {
     if (client.roomId === "public" || !client.isAdmin) return;
-    await withRoomState(client.roomId, (room, ctx) => {
+    await withClientRoom(client, (room, ctx) => {
       if (!room || room.id === "public" || room.messages.length === 0) return;
       for (const msg of room.messages) {
         if (msg.object) ctx.deletedObjects.push(msg.object);
@@ -2078,7 +2153,7 @@ async function processClientAction(client, action) {
     const cappedIds = rawIds.slice(0, 50).filter(id => typeof id === "string").map(id => id.slice(0, 36));
     if (cappedIds.length === 0) return;
 
-    await withRoomState(client.roomId, (room, ctx) => {
+    await withClientRoom(client, (room, ctx) => {
       if (!room) return;
       const updates = [];
       for (const targetId of cappedIds) {
@@ -2397,6 +2472,13 @@ async function buildAdminSnapshot(actor = null) {
 async function serveFile(req, res) {
   const pathname = (req.url || "/").split("?")[0] || "/";
   const requestedPath = pathname === "/" ? "/index.html" : pathname;
+
+  const params = parseRequestUrl(req)?.searchParams;
+  if (/^\/(?:admin|api|ws|health|ping|share-target)(?:\/|$)/.test(pathname) ||
+      ['room', 'shared_target', 'shared', 'text', 'url', 'title', 'shared_text', 'shared_url', 'shared_title'].some(key => params?.has(key))) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, nosnippet');
+    res.setHeader('Cache-Control', 'no-store');
+  }
 
   // Track unique daily visitors on main page load
   if (requestedPath === "/index.html") {
@@ -3236,127 +3318,74 @@ async function serveFile(req, res) {
     return;
   }
 
-  let safePath;
+  let resource;
   try {
-    safePath = path.normalize(decodeURIComponent(requestedPath)).replace(/^(\.\.[/\\])+/, "");
+    resource = decodeURIComponent(requestedPath);
   } catch {
     res.writeHead(400, SECURITY_HEADERS);
-    res.end("Bad Request");
+    res.end('Bad Request');
     return;
   }
-  let filePath = path.join(PUBLIC_DIR, safePath);
-
-  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
-    res.writeHead(403, SECURITY_HEADERS);
-    res.end("Forbidden");
-    return;
-  }
-
-  // Resolve clean URLs and directory routes (e.g. /blog -> /blog.html, /about -> /about.html, /blog/slug -> /blog/slug.html)
-  const cleanPath = filePath.replace(/[/\\]+$/, "");
-  if (!fs.existsSync(filePath)) {
-    if (fs.existsSync(cleanPath + ".html")) {
-      filePath = cleanPath + ".html";
-    }
-  } else {
-    try {
-      const stat = fs.statSync(filePath);
-      if (stat.isDirectory()) {
-        if (fs.existsSync(cleanPath + ".html")) {
-          filePath = cleanPath + ".html";
-        } else if (fs.existsSync(path.join(filePath, "index.html"))) {
-          filePath = path.join(filePath, "index.html");
-        }
-      }
-    } catch {}
-  }
-
-  // Re-validate after path rewriting
-  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
-    res.writeHead(403, SECURITY_HEADERS);
-    res.end("Forbidden");
+  const filePath = staticFiles.get(resource);
+  if (!filePath) {
+    res.writeHead(404, SECURITY_HEADERS);
+    res.end('Not found');
     return;
   }
 
-  fs.readFile(filePath, (error, content) => {
-    if (error) {
-      res.writeHead(404, SECURITY_HEADERS);
-      res.end("Not found");
-      return;
-    }
-
-    const ext = path.extname(filePath);
-    const contentType = mimeTypes[ext] || "application/octet-stream";
-    const version = parseRequestUrl(req)?.searchParams.get('v');
-    const cacheHeaders = process.env.NODE_ENV === 'development'
-      ? { 'Cache-Control': 'no-store' }
+  const ext = path.extname(filePath);
+  const version = params?.get('v');
+  const cacheHeaders = process.env.NODE_ENV === 'development'
+    ? { 'Cache-Control': 'no-store' }
+    : browserAssets.has(resource) && version === BUILD_ID
+      ? { 'Cache-Control': 'public, max-age=31536000, immutable' }
       : getCacheHeaders(filePath, version);
-    const etag = '"' + crypto.createHash('sha256').update(content).digest('hex').slice(0, 24) + '"';
-    cacheHeaders.ETag = etag;
-    if (req.headers['if-none-match'] === etag) {
-      res.writeHead(304, { ...SECURITY_HEADERS, ...cacheHeaders, Vary: 'Accept-Encoding' }); res.end(); return;
+  const bundled = resource === '/app.js' && params?.get('bundle') === '5';
+  const asset = await loadStatic(bundled ? startupKey : filePath);
+  const headers = { ...SECURITY_HEADERS, ...cacheHeaders, ETag: asset.etag, Vary: 'Accept-Encoding',
+    'Content-Type': mimeTypes[ext] || 'application/octet-stream' };
+  if (req.headers['if-none-match'] === asset.etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  let data = asset.content;
+  if (COMPRESSIBLE_EXTENSIONS.has(ext) && /(?:^|,)\s*gzip\s*(?:;\s*q=(?!0(?:\.0*)?\s*(?:,|$))[0-9.]+)?\s*(?:,|$)/i.test(req.headers['accept-encoding'] || '')) {
+    asset.gzip ??= new Promise(resolve => zlib.gzip(asset.content, { level: 6 }, (err, result) => resolve(err ? null : result)));
+    const compressed = await asset.gzip;
+    if (compressed) {
+      headers['Content-Encoding'] = 'gzip';
+      data = compressed;
     }
-
-    // Check if client accepts Gzip and file type is compressible
-    const acceptEncoding = req.headers['accept-encoding'] || '';
-    const clientAcceptsGzip = acceptEncoding.includes('gzip');
-    const isCompressible = COMPRESSIBLE_EXTENSIONS.has(ext);
-
-    if (clientAcceptsGzip && isCompressible) {
-      // Check in-memory cache first (compress once, serve many times)
-      const cached = gzipCache.get(filePath);
-      if (cached && cached.etag === etag) {
-        // Serve from cache — zero CPU cost
-        res.writeHead(200, {
-          'Content-Type': contentType,
-          'Content-Encoding': 'gzip',
-          'Vary': 'Accept-Encoding',
-          ...SECURITY_HEADERS,
-          ...cacheHeaders
-        });
-        res.end(cached.data);
-        return;
-      }
-
-      // Compress and store in cache for future requests
-      zlib.gzip(content, { level: 6 }, (gzipErr, compressed) => {
-        if (gzipErr) {
-          // Gzip failed — fall back to uncompressed (never break the response)
-          res.writeHead(200, { 'Content-Type': contentType, 'Vary': 'Accept-Encoding', ...SECURITY_HEADERS, ...cacheHeaders });
-          res.end(content);
-          return;
-        }
-
-        // Store in cache for instant serving on next request
-        gzipCache.set(filePath, { data: compressed, etag });
-
-        res.writeHead(200, {
-          'Content-Type': contentType,
-          'Content-Encoding': 'gzip',
-          'Vary': 'Accept-Encoding',
-          ...SECURITY_HEADERS,
-          ...cacheHeaders
-        });
-        res.end(compressed);
-      });
-      return;
-    }
-
-    // Client doesn't accept Gzip OR file is binary (images) — serve uncompressed
-    res.writeHead(200, { 'Content-Type': contentType, 'Vary': 'Accept-Encoding', ...SECURITY_HEADERS, ...cacheHeaders });
-    res.end(content);
-  });
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': data.length });
+  res.end(data);
 }
 
-const server = http.createServer(serveFile);
+const server = http.createServer((req, res) => {
+  serveFile(req, res).catch(() => {
+    if (res.headersSent) return res.destroy();
+    res.writeHead(503, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+    res.end('Temporarily unavailable');
+  });
+});
 
-server.on("upgrade", async (req, socket, head) => {
+server.on("upgrade", (req, socket, head) => {
+  handleUpgrade(req, socket, head).catch(() => socket.destroy());
+});
+
+async function handleUpgrade(req, socket, head) {
+  const upgradeStarted = performance.now();
   socket.on("error", () => {});
   if (!req.headers.upgrade || req.headers.upgrade.toLowerCase() !== "websocket" || !req.headers["sec-websocket-key"]) {
     socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     return;
   }
 
+  if (shuttingDown || clients.size >= MAX_TOTAL_CONNECTIONS) {
+    socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+    return;
+  }
   // CSWSH protection: if Origin header is sent by browser, require same host
   const originHeader = req.headers.origin;
   if (originHeader !== undefined) {
@@ -3365,9 +3394,9 @@ server.on("upgrade", async (req, socket, head) => {
       return;
     }
     try {
-      const originHost = new URL(originHeader).host.toLowerCase().replace(/:(80|443)$/, '');
-      const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase().replace(/:(80|443)$/, '');
-      if (rawHost && originHost !== rawHost) {
+      const origin = new URL(originHeader);
+      const host = String(req.headers.host || '').toLowerCase();
+      if (!['http:', 'https:'].includes(origin.protocol) || origin.host !== host || req.headers['sec-fetch-site'] === 'cross-site') {
         socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
         return;
       }
@@ -3378,7 +3407,7 @@ server.on("upgrade", async (req, socket, head) => {
   }
 
   const requestUrl = parseRequestUrl(req);
-  if (!requestUrl) {
+  if (!requestUrl || !['/', '/ws'].includes(requestUrl.pathname)) {
     socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     return;
   }
@@ -3402,13 +3431,29 @@ server.on("upgrade", async (req, socket, head) => {
   }
   if (protocolVersion >= 3 && !verifiedIdentity) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
 
-  const providedAdminToken = requestUrl.searchParams.get("adminToken");
-  const providedAuth = requestUrl.searchParams.get("auth");
+  // New clients keep room proofs out of request URLs. Negotiate only the fixed
+  // protocol name, never echo the second (credential-bearing) offer.
+  const offers = String(req.headers['sec-websocket-protocol'] || '').split(',').map(s => s.trim());
+  const secureJoin = offers[0] === 'shareli.v3';
+  let providedAdminToken = requestUrl.searchParams.get('adminToken');
+  let providedAuth = requestUrl.searchParams.get('auth');
+  if (secureJoin) {
+    const credentials = /^join\.([a-f0-9]{64})\.([a-zA-Z0-9_-]{0,128})$/.exec(offers[1]);
+    if (offers.length !== 2 || !credentials || protocolVersion !== 3 || providedAuth || providedAdminToken) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return;
+    }
+    providedAuth = credentials[1];
+    providedAdminToken = credentials[2] || null;
+  }
+  let storeReadMs = 0;
+  const initialSync = protocolVersion === 3 && requestUrl.searchParams.get('initialSync') === '1';
   const normalizedRoomId = normalizeRoomId(requestUrl.searchParams.get("room"));
   const connectionId = crypto.randomUUID();
   const sessionId = requestUrl.searchParams.get("sessionId");
   const rawTabId = requestUrl.searchParams.get("tabId");
   const tabId = rawTabId ? String(rawTabId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
+  const trackTab = Boolean(sessionId || (verifiedIdentity && tabId));
   const rawInitName = requestUrl.searchParams.get("name");
   const requestedName = rawInitName ? cleanText(rawInitName).slice(0, 28) : "";
   const id = verifiedIdentity || (sessionId ? crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : crypto.randomUUID());
@@ -3432,7 +3477,9 @@ server.on("upgrade", async (req, socket, head) => {
     const checkRoomAuth = async (loadedRoom, preloadedFailedAttempt = undefined) => {
       room = loadedRoom;
       roomPausedUntil.set(room.id, room.sharingPausedUntil || 0);
-      if (room.id !== 'public' && room.authHash) {
+      if (secureJoin && (room.id === 'public' || !room.authHash)) {
+        isAuthenticated = false;
+      } else if (room.id !== 'public' && room.authHash) {
         const authAttempt = preloadedFailedAttempt !== undefined
           ? (preloadedFailedAttempt && (Date.now() - preloadedFailedAttempt.lastAttempt) < ROOM_AUTH_LOCKOUT_MS ? preloadedFailedAttempt : null)
           : await getFailedAttemptRecord('room', authKey, ROOM_AUTH_LOCKOUT_MS, roomAuthFailedAttempts);
@@ -3455,14 +3502,16 @@ server.on("upgrade", async (req, socket, head) => {
 
     if (clusterStore) {
       const isTransientClusterError = err => /Valkey\/Redis (socket unavailable|connection lost|connection timeout|command timeout)/i.test(err?.message || '');
+      const readStarted = performance.now();
       let bundle;
       try {
-        bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
+        bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, trackTab);
       } catch (err) {
         if (!isTransientClusterError(err) || socket.destroyed || !socket.writable) throw err;
         await new Promise(r => setTimeout(r, 200));
-        bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, Boolean(sessionId));
+        bundle = await clusterStore.loadUpgradeBundle(normalizedRoomId, `${normalizedRoomId}:${id}`, authKey, trackTab);
       }
+      storeReadMs = Math.round(performance.now() - readStarted);
       const existing = bundle.room;
       if (canReadUpgradeRoom(existing)) {
         await checkRoomAuth(existing, bundle.failedAttempt || null);
@@ -3483,6 +3532,7 @@ server.on("upgrade", async (req, socket, head) => {
             createIfMissing: true,
             adminToken: providedAdminToken,
             authHash: providedAuth,
+            tryInsert: !existing,
             optimistic: false
           }).finally(() => {
             if (inflightUpgradeRooms.get(normalizedRoomId) === createPromise) {
@@ -3534,6 +3584,7 @@ server.on("upgrade", async (req, socket, head) => {
       "Upgrade: websocket",
       "Connection: Upgrade",
       `Sec-WebSocket-Accept: ${acceptKey}`,
+      ...(secureJoin ? ['Sec-WebSocket-Protocol: shareli.v3'] : []),
       ...(sessionCookie ? [`Set-Cookie: ${sessionCookie}`] : []),
       "",
       ""
@@ -3562,7 +3613,7 @@ server.on("upgrade", async (req, socket, head) => {
 
   // Close and cleanup existing stale connection from this same tab/instance (e.g. WiFi <-> Cellular switch),
   // while allowing distinct browser tabs with different tabIds to stay connected concurrently.
-  if (sessionId && isAuthenticated) {
+  if (trackTab && isAuthenticated) {
     for (const [existingConnId, existingClient] of clients.entries()) {
       if (existingClient.id === id) {
         if (!inheritedColor && existingClient.color) {
@@ -3631,6 +3682,10 @@ server.on("upgrade", async (req, socket, head) => {
 
   sendJson(socket, {
     type: "hello",
+    customTimers: true,
+    initialSync,
+    storeReadMs,
+    serverJoinMs: Math.round(performance.now() - upgradeStarted),
     protocolVersion: client.protocolVersion,
     buildId: BUILD_ID,
     instanceId: INSTANCE_ID,
@@ -3649,6 +3704,12 @@ server.on("upgrade", async (req, socket, head) => {
   });
 
   client.directFiles = requestUrl.searchParams.get('files') === 'r2-v1';
+  // Start only after authorization and registration. Reuse the normal sync budget,
+  // fresh membership checks and action queue, including the cooldown response.
+  if (initialSync) {
+    void enqueueClientAction(client, () => processClientAction(client, { type: 'sync', known: [] })
+      .catch(() => socket.destroy()));
+  }
   const historyMsgs = client.protocolVersion >= 2 ? [] : room.messages.filter(m => !m.expiresAt || m.expiresAt > Date.now());
   historyMsgs.forEach(msg => { void sendStoredMessage(client, 'history', msg, {}, room.id); });
   if (!clusterStore) {
@@ -3656,7 +3717,7 @@ server.on("upgrade", async (req, socket, head) => {
     broadcastPresence(room.id);
   } else {
     void syncRoomPresence(room.id);
-    if (sessionId) {
+    if (trackTab) {
       void clusterStore.publish({
         type: 'evictClient',
         roomId: room.id,
@@ -3738,7 +3799,7 @@ server.on("upgrade", async (req, socket, head) => {
 
         if (parsed.frame.type === "data") {
           client.messageBufferBytes += parsed.frame.payload.length;
-          if (client.messageBufferBytes > MAX_WS_BUFFER_BYTES) {
+          if (client.messageBufferBytes > MAX_WS_BUFFER_BYTES || client.messageBuffer.length >= 4096) {
             cleanupClient(connectionId, client, room);
             socket.destroy();
             return;
@@ -3752,10 +3813,23 @@ server.on("upgrade", async (req, socket, head) => {
             client.messageBufferBytes = 0;
             try {
               const data = (client.protocolVersion >= 3 && unpackAttachment(fullMessage)) || JSON.parse(fullMessage.toString("utf8"));
+              // Bound work retained behind a slow remote store, including parsed file bodies.
+              const bytes = fullMessage.length;
+              client.queuedBytes = (client.queuedBytes || 0) + bytes;
+              client.queuedActions = (client.queuedActions || 0) + 1;
+              if (client.queuedBytes > 32 * 1024 * 1024 || client.queuedActions > 256) {
+                traffic.throttled++;
+                socket.destroy();
+                return;
+              }
+              const release = () => {
+                client.queuedBytes -= bytes;
+                client.queuedActions--;
+              };
               if (data?.type === 'prepareUpload' || (data?.type === 'create' && data.uploadToken)) {
-                void handleRemoteUpload(client, data);
+                void handleRemoteUpload(client, data).catch(() => socket.destroy()).finally(release);
               } else {
-                void enqueueClientAction(client, () => handleClientAction(client, data));
+                void enqueueClientAction(client, () => handleClientAction(client, data)).finally(release);
               }
             } catch {
               // Invalid JSON, drop it
@@ -3781,7 +3855,7 @@ server.on("upgrade", async (req, socket, head) => {
   socket.on("error", () => {
     cleanupClient(connectionId, client, room);
   });
-});
+}
 
 let lastR2Sweep = 0;
 let lastPresenceRefresh = 0;

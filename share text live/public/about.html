@@ -3,23 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="About Shareli — the free, zero-login tool to share text, share files, code snippets & voice notes live across devices. End-to-end encrypted, zero data retention." />
+    <meta name="description" content="About Shareli — the free, zero-login tool to share text, share files, code snippets & voice notes live across devices. Encrypted private rooms and timed messages." />
     <meta name="robots" content="index, follow" />
     <link rel="canonical" href="https://shareli.online/about.html" />
     <meta property="og:title" content="About Shareli — Free Live Text & File Sharing Tool | No Sign-Up" />
-    <meta property="og:description" content="Discover how Shareli enables instant, end-to-end encrypted text sharing and file transfer across devices with zero login and no permanent database." />
+    <meta property="og:description" content="Discover how Shareli enables instant, end-to-end encrypted text sharing and file transfer across devices with no sign-up and temporary room history." />
     <meta property="og:url" content="https://shareli.online/about.html" />
     <meta property="og:type" content="website" />
     <title>About Shareli — Free Live Text & File Sharing Tool | No Sign-Up</title>
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="/styles.css?v=82" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
     <link rel="apple-touch-icon" sizes="192x192" href="/favicon-192.png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
       .page-wrap { max-width: 780px; margin: 0 auto; padding: 48px 24px 80px; }
       .page-nav { display: flex; align-items: center; gap: 10px; margin-bottom: 48px; font-size: 0.9rem; }
@@ -62,24 +59,24 @@
       <p>We built Shareli for developers, students, professionals, and anyone who needs to quickly transfer information across devices without the friction of logging in or the risk of leaving data on someone else's servers.</p>
 
       <h2>How the Encryption Works</h2>
-      <p>Shareli uses the <strong>WebCrypto API</strong> (AES-GCM 256-bit encryption) built directly into your browser. When you send a message, it is encrypted on your device before it is transmitted. The encryption key lives only in the room URL — our server never sees it and never stores your message content.</p>
-      <p>This means even if someone intercepted the data on our server, they would only see encrypted gibberish. Only people with your room link can decrypt and read the messages.</p>
+      <p>The default room is public. Anyone can read what you post there. For personal messages, create a private room before typing or attaching files.</p>
+      <p>In a private room, your browser encrypts messages and files before sending them. The server handles encrypted content and connection metadata. A participant can keep a screenshot or download.</p>
 
       <h2>Security Architecture</h2>
       <p><strong>Cipher:</strong> AES-GCM 256-bit encryption via the native browser WebCrypto API (<code>window.crypto.subtle</code>). Each message gets a unique random 12-byte Initialization Vector (IV), ensuring identical plaintext produces different ciphertext every time.</p>
       <p><strong>Key Derivation for Password Rooms:</strong> PBKDF2 with SHA-256 and 200,000 iterations. The salt is derived from the room ID, making brute-force attacks computationally expensive.</p>
-      <p><strong>Key Distribution:</strong> The encryption key lives exclusively in the URL hash fragment (<code>#key=...</code>). Per HTTP standard RFC 3986, URL hash fragments are processed client-side only and are <strong>never transmitted to the server</strong> in HTTP requests, headers, or WebSocket handshakes. This means the server physically cannot access the decryption key.</p>
+      <p><strong>Room invitations</strong> carry a random key in the URL fragment (<code>#key=...</code>) or a prompt to enter a password. The browser keeps the fragment out of HTTP requests. Treat the full link and QR code as private.</p>
       <p><strong>Private-room encryption:</strong> The browser encrypts private-room content before sending it. The backend relays ciphertext without receiving the private-room key. The public room uses a publicly known key and is not confidential.</p>
-      <p><strong>Public Room Transparency:</strong> The Public Room uses a shared static key for convenience. It is intentionally designed as an open, unencrypted space (similar to a public IRC channel). For private communication, users should always create a Private Room.</p>
+
 
       <h2>Open Source &amp; Verifiable Security</h2>
       <p>We believe that true privacy requires radical transparency. Shareli's entire codebase is 100% open source and publicly auditable on GitHub: <a href="https://github.com/hidayashaikh86-tech/livetext" target="_blank" rel="noopener noreferrer"><strong>github.com/hidayashaikh86-tech/livetext</strong></a>.</p>
-      <p>You don't need to take our word for it. You can independently verify our security claims in 10 seconds using any browser:</p>
+      <p>To see how your browser sends a private message, use a disposable test room and dummy text.</p>
       <ol style="margin-left: 20px; line-height: 1.8; color: var(--muted); margin-bottom: 24px;">
         <li>Open your browser Developer Tools (<kbd>F12</kbd> or <kbd>Cmd+Option+I</kbd>).</li>
         <li>Go to the <strong>Network</strong> tab and filter by <strong>WS</strong> (WebSockets).</li>
         <li>Send a message in a private room and inspect the transmitted frames. You will observe that only raw AES-GCM ciphertext is transmitted over the wire — plaintext never leaves your device.</li>
-        <li>Inspect the URL: notice that the encryption key is isolated in the URL hash fragment (<code>#key=...</code>), mathematically proving it is never sent to the server per RFC 3986.</li>
+        <li>Compare the invitation with the WebSocket request URL. The key fragment should be absent. This check alone cannot establish the security of the service.</li>
       </ol>
 
       <h2>Core Capabilities: Share Text &amp; Share Files Online</h2>
@@ -96,7 +93,7 @@
         <div class="feature-card">
           <div class="icon">🔐</div>
           <h3>End-to-End Encryption</h3>
-          <p>AES-GCM 256-bit. Server never sees your content.</p>
+          <p>Private rooms use AES-GCM encryption.</p>
         </div>
         <div class="feature-card">
           <div class="icon">🎤</div>
@@ -116,7 +113,7 @@
         <div class="feature-card">
           <div class="icon">⏱️</div>
           <h3>Self-Destructing Messages</h3>
-          <p>Timers: 10s, 30s, 2m, 10m, or Keep (6 hours).</p>
+          <p>Choose a preset or set a custom timer from 10 seconds to 6 hours.</p>
         </div>
         <div class="feature-card">
           <div class="icon">📌</div>
@@ -179,16 +176,11 @@
         💡 <em>Want a complete technical deep-dive into every capability? Read our <a href="/blog/shareli-features-guide.html">Shareli Features Master Guide →</a></em>
       </p>
 
-      <h2>Why No Database? By Design.</h2>
-      <p>Most messaging platforms store your conversations in a database — sometimes indefinitely. Shareli takes a fundamentally different approach:</p>
-      <ul style="line-height: 1.75; color: var(--muted); margin-bottom: 16px; padding-left: 20px;">
-        <li style="margin-bottom: 8px;"><strong>Temporary storage:</strong> Room history lives in RAM. Optional private R2 storage holds encrypted file bodies with asynchronous cleanup.</li>
-        <li style="margin-bottom: 8px;"><strong>Automatic Cleanup:</strong> When a message's self-destruct timer expires, it is permanently removed from memory. Server restarts reset room history; external ciphertext follows separate cleanup rules. Recipients may retain copies.</li>
-        <li style="margin-bottom: 8px;"><strong>No Backups, No Recovery:</strong> This is intentional. If there's nothing stored, there's nothing to breach, subpoena, or leak.</li>
-        <li style="margin-bottom: 8px;"><strong>Ephemeral by Philosophy:</strong> Shareli is designed for the moment — share something now, and let it vanish. If you need permanent storage, use Google Drive or Dropbox.</li>
-      </ul>
+      <h2>How long does content stay available?</h2>
+      <p>Each message has its own timer. Keep lasts up to six hours. The service holds temporary history in memory or a shared cache, which can survive a restart. Encrypted files can use private object storage with delayed cleanup. See <a href="/privacy.html">how Shareli handles your data</a>.</p>
 
       <h2>How Shareli Compares</h2>
+      <div class="table-scroll" role="region" tabindex="0" aria-label="Feature comparison">
       <table style="width:100%; border-collapse:collapse; margin:24px 0; font-size:0.9rem;">
         <thead>
           <tr>
@@ -267,18 +259,19 @@
           </tr>
         </tbody>
       </table>
+      </div>
       <p>Shareli is not a replacement for cloud storage. It is purpose-built for quick, temporary, private sharing — the kind where you need something transferred right now, securely, and then forgotten.</p>
 
       <div class="feature-grid">
         <div class="feature-card">
           <div class="icon">🔐</div>
           <h3>End-to-End Encrypted</h3>
-          <p>AES-GCM encryption via the WebCrypto API. The server never sees your content.</p>
+          <p>Private rooms use AES-GCM encryption via the WebCrypto API.</p>
         </div>
         <div class="feature-card">
           <div class="icon">⏱️</div>
           <h3>Self-Destructing</h3>
-          <p>Set timers from 10 seconds to 6 hours. Messages delete automatically with no trace.</p>
+          <p>Set timers from 10 seconds to 6 hours. Messages disappear from the room when the timer expires.</p>
         </div>
         <div class="feature-card">
           <div class="icon">🚫</div>

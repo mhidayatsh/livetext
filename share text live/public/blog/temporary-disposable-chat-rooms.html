@@ -11,15 +11,12 @@
   <meta property="og:url" content="https://shareli.online/blog/temporary-disposable-chat-rooms.html" />
   <meta property="og:type" content="article" />
   <title>How to Create a Temporary Disposable Chat Room Online (No Sign-Up) | Shareli</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=82" />
   <link rel="icon" href="/favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link rel="apple-touch-icon" sizes="192x192" href="/favicon-192.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     .page-wrap { max-width: 720px; margin: 0 auto; padding: 48px 24px 80px; }
     .page-nav a { color: var(--muted); text-decoration: none; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 8px; margin-bottom: 48px; }
@@ -52,7 +49,7 @@
     .page-footer a:hover { color: var(--ink); }
   </style>
   <meta property="og:image" content="https://shareli.online/logo.jpg" />
-  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="How to Create a Temporary Disposable Chat Room Online (No Sign-Up) | Shareli" />
   <meta name="twitter:description" content="Set up an instant, anonymous, disposable chat room online in seconds. Zero registration, self-destructing messages, and AES-256 end-to-end encryption." />
   <meta name="twitter:image" content="https://shareli.online/logo.jpg" />
@@ -83,7 +80,7 @@
       }
     },
     "datePublished": "2026-10-11",
-    "dateModified": "2026-10-11"
+    "dateModified": "2026-12-17"
   }
   </script>
 
@@ -97,7 +94,7 @@
         "name": "What is a disposable chat room?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "A disposable chat room is an ephemeral web-based chat room created on-demand for a single temporary conversation. It requires no user account, records no permanent server logs, and automatically deletes all messages after an expiration timer expires."
+          "text": "A disposable chat room is an ephemeral web-based chat room created on-demand for a single temporary conversation. You can join without an account. Messages have individual timers. Hosting providers may keep connection logs."
         }
       },
       {
@@ -177,7 +174,7 @@
     <ol>
       <li><strong>Generate a Private Room:</strong> Open <a href="https://shareli.online/">shareli.online</a> in any browser. In the sidebar, click <strong>Create Room</strong> (or append any custom room name to the URL, like <code>https://shareli.online/?room=project-sync-982</code>).</li>
       <li><strong>Set Optional Room Password:</strong> For maximum security, click the lock icon and enter a room password. This ensures only people with your password can decrypt the chat.</li>
-      <li><strong>Choose Expiration Timer:</strong> Use the expiration selector to choose when messages vanish: <strong>5 minutes, 1 hour, or 24 hours</strong>.</li>
+      <li><strong>Choose Expiration Timer:</strong> Choose a preset or set a custom lifetime of 10 seconds to 6 hours for new messages.</li>
       <li><strong>Share the Link or QR Code:</strong> Click <strong>Copy Link</strong> or click the <strong>QR Code icon</strong> to let someone scan directly from their mobile camera.</li>
       <li><strong>Chat & Burn:</strong> Exchange text, syntax-highlighted code, voice notes, or files up to 5MB. When done, click <strong>Clear Room</strong> or simply close the browser tab. The room vanishes.</li>
     </ol>
@@ -187,13 +184,14 @@
 
     <ul>
       <li><strong>Client-Side End-to-End Encryption (AES-256):</strong> Every message and file is encrypted in your device's browser using the Web Crypto API before traveling over WebSockets. The server only routes ciphertext.</li>
-      <li><strong>Zero Server-Side Storage:</strong> Ephemeral messages are held strictly in temporary memory and purged automatically when the timer expires.</li>
+      <li><strong>Temporary storage</strong> keeps messages available in memory or shared storage until expiry or earlier removal. Cleanup can take longer.</li>
       <li><strong>PBKDF2 Password Key Derivation:</strong> Room passwords are used to mathematically derive encryption keys on the client device. Shareli servers never see your plaintext room password.</li>
       <li><strong>Markdown Toolbar & Code Highlighting:</strong> Supports bold, italics, lists, headers, inline code, and full syntax highlighting for clean developer and writer communication.</li>
       <li><strong>Export as Markdown or Text:</strong> If you do decide you want to save meeting notes, click <strong>Export room as .md</strong> or <strong>.txt</strong> before closing the tab.</li>
     </ul>
 
     <h2>Comparison: Disposable Chat vs Conventional Messengers</h2>
+    <div class="table-scroll" role="region" tabindex="0" aria-label="Feature comparison">
     <table class="compare-table">
       <thead>
         <tr>
@@ -236,6 +234,7 @@
         </tr>
       </tbody>
     </table>
+    </div>
 
     <div class="cta-box">
       <p>Need a private, temporary chat room right now?</p>
@@ -246,7 +245,7 @@
       <h2>Frequently Asked Questions</h2>
       <div class="faq-item">
         <div class="faq-question">What is a disposable chat room?</div>
-        <p class="faq-answer">A disposable chat room is an ephemeral web-based chat room created on-demand for a single temporary conversation. It requires no user account, records no permanent server logs, and automatically deletes all messages after an expiration timer expires.</p>
+        <p class="faq-answer">A disposable chat room is an ephemeral web-based chat room created on-demand for a single temporary conversation. You can join without an account. Messages have individual timers. Hosting providers may keep connection logs.</p>
       </div>
       <div class="faq-item">
         <div class="faq-question">Do I or my guests need an account to join a temporary room on Shareli?</div>

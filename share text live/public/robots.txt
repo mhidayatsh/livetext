@@ -1,16 +1,5 @@
 User-agent: *
 Allow: /
-Allow: /about.html
-Allow: /blog.html
-Allow: /blog/
-Allow: /contact.html
-Allow: /faq.html
-Allow: /privacy.html
-Allow: /terms.html
 
-# Block API, admin, and internal endpoints from crawlers
-Disallow: /health
-Disallow: /ping
-Disallow: /admin
-
+# Room, admin and service routes return an X-Robots-Tag noindex header.
 Sitemap: https://shareli.online/sitemap.xml

@@ -11,15 +11,12 @@
   <meta property="og:url" content="https://shareli.online/blog/shareli-features-guide.html" />
   <meta property="og:type" content="article" />
   <title>Shareli Features: Complete Guide to Private Text & File Sharing | Shareli</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=82" />
   <link rel="icon" href="/favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link rel="apple-touch-icon" sizes="192x192" href="/favicon-192.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     .page-wrap { max-width: 760px; margin: 0 auto; padding: 48px 24px 80px; }
     .page-nav a { color: var(--muted); text-decoration: none; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 8px; margin-bottom: 48px; }
@@ -53,7 +50,7 @@
     .page-footer a:hover { color: var(--ink); }
   </style>
   <meta property="og:image" content="https://shareli.online/logo.jpg" />
-  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="Shareli Features: Complete Guide to Private Text & File Sharing | Shareli" />
   <meta name="twitter:description" content="Explore every feature of Shareli: real-time live typing, zero-knowledge AES-256 encryption, encrypted voice notes, batch file transfer, and self-destruct timers." />
   <meta name="twitter:image" content="https://shareli.online/logo.jpg" />
@@ -84,7 +81,7 @@
       }
     },
     "datePublished": "2026-11-03",
-    "dateModified": "2026-11-03"
+    "dateModified": "2026-12-17"
   }
   </script>
 
@@ -168,7 +165,7 @@
       <div class="feature-card-item">
         <div class="icon">💬</div>
         <h4>2. Live Typing Previews</h4>
-        <p>Watch characters appear live as peers type via real-time WebSockets. Perfect for fast-paced collaboration, collaborative editing, or reviewing text transfers without manual page refreshes.</p>
+        <p>With live draft preview enabled, participants see a short excerpt as you type. It is off by default. Perfect for fast-paced collaboration, collaborative editing, or reviewing text transfers without manual page refreshes.</p>
       </div>
 
       <div class="feature-card-item">
@@ -186,24 +183,26 @@
       <div class="feature-card-item">
         <div class="icon">⏱️</div>
         <h4>5. Self-Destructing Message Timers</h4>
-        <p>Set message lifetimes for <strong>10 seconds, 30 seconds, 2 minutes, 10 minutes, or Keep (up to 6 hours)</strong>. When a timer expires, the payload is immediately purged from server memory.</p>
+        <p>Open <strong>Message lifetime</strong> and select <strong>Custom</strong>. For a 90-second transfer, enter 0 hours, 1 minute and 30 seconds, then choose Apply. You can choose 10 seconds to 6 hours. Check the setting before your next send because the browser remembers your choice.</p>
+        <p>On a phone, press Enter for another line and tap the arrow to send. On desktop, use Shift+Enter for a new line and Enter to send.</p>
+        <p>The clock starts on send. When a timer expires, the message leaves the room. Storage cleanup can take longer.</p>
       </div>
 
       <div class="feature-card-item">
         <div class="icon">📱</div>
         <h4>6. Instant QR Code Room Sync</h4>
-        <p>Pair your mobile phone with a desktop or tablet in under two seconds. Shareli generates an on-screen QR code and includes a built-in camera scanner for lightning-fast room joining.</p>
+        <p>Pair your mobile phone with a desktop or tablet using a QR code. Shareli generates an on-screen QR code and includes a built-in camera scanner for lightning-fast room joining.</p>
       </div>
 
       <div class="feature-card-item">
         <div class="icon">🔒</div>
         <h4>7. Password-Protected Rooms</h4>
-        <p>Add an optional passphrase to your private rooms. The encryption key is derived client-side using <strong>PBKDF2 with SHA-256 and 200,000 iterations</strong>, making brute-force cracking virtually impossible.</p>
+        <p>Add an optional passphrase to your private rooms. The encryption key is derived client-side using <strong>PBKDF2 with SHA-256 and 200,000 iterations</strong>, so choose a strong, unique passphrase.</p>
       </div>
 
       <div class="feature-card-item">
         <div class="icon">📋</div>
-        <h4>8. Markdown &amp; 190+ Language Syntax Highlighting</h4>
+        <h4>8. Markdown &amp; Syntax Highlighting</h4>
         <p>Format messages with Markdown headings, lists, quotes, and links. Paste code in JavaScript, Python, Dart, Rust, Go, SQL, HTML, or C++ with automatic syntax coloring and a one-click copy button.</p>
       </div>
 

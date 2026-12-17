@@ -11,15 +11,12 @@
   <meta property="og:url" content="https://shareli.online/blog/share-files-online-without-login.html" />
   <meta property="og:type" content="article" />
   <title>How to Share Files Online Without Sign-Up or Login (Fast & Free) | Shareli</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=82" />
   <link rel="icon" href="/favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link rel="apple-touch-icon" sizes="192x192" href="/favicon-192.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     .page-wrap { max-width: 720px; margin: 0 auto; padding: 48px 24px 80px; }
     .page-nav a { color: var(--muted); text-decoration: none; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 8px; margin-bottom: 48px; }
@@ -55,7 +52,7 @@
     .page-footer a:hover { color: var(--ink); }
   </style>
   <meta property="og:image" content="https://shareli.online/logo.jpg" />
-  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="How to Share Files Online Without Sign-Up or Login (Fast & Free) | Shareli" />
   <meta name="twitter:description" content="Transfer files, images, and documents between any device instantly. Zero registration, no cloud storage clutter, and full AES-GCM 256-bit encryption." />
   <meta name="twitter:image" content="https://shareli.online/logo.jpg" />
@@ -86,7 +83,7 @@
       }
     },
     "datePublished": "2026-11-03",
-    "dateModified": "2026-11-03"
+    "dateModified": "2026-12-17"
   }
   </script>
 
@@ -218,7 +215,7 @@
 
     <h3>2. Temporary Storage and Timed Access</h3>
     <p>
-      Active room history lives in server RAM. Deployments can use private R2 storage for encrypted file bodies, with asynchronous deletion and lifecycle cleanup.
+      Room history uses server memory or a shared cache. Deployments can use private R2 storage for encrypted file bodies, with asynchronous deletion and lifecycle cleanup.
     </p>
 
     <h3>3. Self-Destruct Timers</h3>
@@ -226,7 +223,8 @@
       You have complete control over how long your shared file stays accessible. You can set self-destruct timers for:
     </p>
     <ul>
-      <li><strong>10 seconds or 30 seconds:</strong> Disappears almost immediately after viewing.</li>
+      <li><strong>10 seconds or 30 seconds:</strong> Use only if the recipient is ready. The countdown begins on send, even if the download has yet to start.</li>
+      <li><strong>Custom</strong> lets you allow more time on slower connections, up to six hours.</li>
       <li><strong>2 minutes or 10 minutes:</strong> Perfect for single transfers and quick desk handoffs.</li>
       <li><strong>Keep (Up to 6 hours):</strong> Keeps files accessible for the duration of a meeting or working block.</li>
     </ul>
@@ -235,6 +233,7 @@
     </p>
 
     <h2>Feature Comparison: File Sharing Tools</h2>
+    <div class="table-scroll" role="region" tabindex="0" aria-label="Feature comparison">
     <table class="compare-table">
       <thead>
         <tr>
@@ -290,6 +289,7 @@
         </tr>
       </tbody>
     </table>
+    </div>
 
     <section class="faq-block">
       <h2>Frequently Asked Questions</h2>

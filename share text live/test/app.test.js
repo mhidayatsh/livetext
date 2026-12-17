@@ -262,7 +262,7 @@ test.before(async () => {
   serverProc = spawn(process.execPath, ['server.js'], {
     cwd: ROOT_DIR,
     env: {
-      ...process.env,
+      PATH: process.env.PATH,
       PORT: String(PORT),
       HOST: '127.0.0.1',
       NODE_ENV: 'test',
@@ -291,8 +291,8 @@ test('HTTP security headers, static routing, gzip, and traversal protection', as
   assert.equal(home.status, 200);
   assert.equal(home.headers['content-encoding'], 'gzip');
   const html = zlib.gunzipSync(home.body).toString('utf8');
-  assert.match(html, /\/app\.js\?v=81/);
-  assert.match(html, /\/styles\.css\?v=81/);
+  assert.match(html, /\/app\.js\?v=82/);
+  assert.match(html, /\/styles\.css\?v=82/);
   assert.doesNotMatch(html, /user-scalable=0/);
 
   const blog = await httpRequest({ path: '/blog' });
@@ -307,7 +307,7 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const status = await httpRequest({ path: '/api/status' });
   assert.equal(status.status, 200);
   assert.equal(status.headers['cache-control'], 'no-store');
-  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '81', protocol: 3, websocketPath: '/ws' });
+  assert.deepEqual(JSON.parse(status.body), { service: 'shareli', buildId: '82', protocol: 3, websocketPath: '/ws' });
   const normal = await httpRequest({ path: '/ws' });
   assert.equal(normal.status, 426);
   assert.equal(normal.headers['cache-control'], 'no-store');
@@ -317,7 +317,8 @@ test('Deployment status identifies backend and explicit WebSocket path cannot se
   const client = await connectWs('/ws?protocol=3&tabId=deployment-check', { Cookie });
   t.after(() => client.close());
   const hello = await client.waitForMessage(m => m.type === 'hello');
-  assert.equal(hello.buildId, '81');
+  assert.equal(hello.buildId, '82');
+  assert.equal(hello.customTimers, true);
   assert.match(hello.instanceId, /^[a-f0-9]{12}$/);
   const client2 = await connectWs('/ws?protocol=3&tabId=deployment-check-2', { Cookie });
   t.after(() => client2.close());
@@ -826,9 +827,9 @@ test('Small files (isFile:true, <50KB) follow 15-file limit with clientMsgId err
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('v75 cache validation and admin-only bandwidth metrics', async () => {
-  const asset = await httpRequest({ path: '/app.js?v=81' });
+  const asset = await httpRequest({ path: '/app.js?v=82' });
   assert.match(asset.headers['cache-control'], /immutable/);
-  const unchanged = await httpRequest({ path: '/app.js?v=81', headers: { 'If-None-Match': asset.headers.etag } });
+  const unchanged = await httpRequest({ path: '/app.js?v=82', headers: { 'If-None-Match': asset.headers.etag } });
   assert.equal(unchanged.status, 304);
   assert.equal(unchanged.body.length, 0);
   const unversioned = await httpRequest({ path: '/app.js' });
@@ -839,7 +840,7 @@ test('v75 cache validation and admin-only bandwidth metrics', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.headers['cache-control'], 'no-store');
   const data = JSON.parse(metrics.body);
-  assert.equal(data.buildId, '81');
+  assert.equal(data.buildId, '82');
   assert.ok(data.traffic.outboundBytes > 0);
   assert.ok(data.memory.rss > 0);
 });
@@ -948,6 +949,33 @@ test('Rapid page reloads defer history explicitly and restore retained messages 
   assert.deepEqual((await client.waitForMessage(m => m.type === 'syncComplete')).ids, [ack.message.id]);
 });
 
+test('Opt-in protocol 3 delivers history without a separate sync request', async t => {
+  const path = '/ws?protocol=3&bootstrap=1&room=startup-test';
+  const sender = await connectWs(path);
+  t.after(() => sender.close());
+  assert.equal((await sender.waitForMessage(m => m.type === 'hello')).initialSync, false);
+  sender.sendJson({ type: 'create', clientMsgId: 'auto', text: 'sample' });
+  const ack = await sender.waitForMessage(m => m.type === 'messageAck');
+  const reader = await connectWs(path + '&initialSync=1');
+  t.after(() => reader.close());
+  const hello = await reader.waitForMessage(m => m.type === 'hello');
+  assert.equal(hello.initialSync, true);
+  assert.ok(hello.serverJoinMs >= 0);
+  assert.equal((await reader.waitForMessage(m => m.type === 'history')).message.text, 'sample');
+  assert.deepEqual((await reader.waitForMessage(m => m.type === 'syncComplete')).ids, [ack.message.id]);
+});
+
+test('Custom lifetime accepts whole seconds within the existing limits', async t => {
+  const client = await connectWs('/?room=custom-lifetime');
+  t.after(() => client.close());
+  await client.waitForMessage(m => m.type === 'hello');
+  for (const [value, expected] of [[47000,47000],[9999,120000],[10500,120000],[21601000,120000],[21600000,21600000],[0,21600000]]) {
+    client.sendJson({ type: 'create', text: String(value), expiresInMs: value });
+    const { message } = await client.waitForMessage(m => m.type === 'newMessage' && m.message.text === String(value));
+    assert.equal(message.expiresAt - message.createdAt, expected);
+  }
+});
+
 test('Expiry emits a small deletion instead of resending retained files', async t => {
   const a = await connectWs('/?room=regression-expiry'); t.after(() => a.close());
   await a.waitForMessage(m => m.type === 'hello');
@@ -1021,6 +1049,16 @@ test('Metadata-only acknowledgement reconciles exactly once with local plaintext
   assert.equal(h.ctx.pendingMessages.size, 0);
   assert.equal(h.ctx.messages.length, 1);
   assert.equal(h.ctx.messages[0].text, 'local file body');
+});
+
+test('A new auto-received file leaves cache work to the bounded loader', async () => {
+  const h = clientEventHarness();
+  h.ctx.dataSaverEnabled = () => false;
+  let reads = 0;
+  h.ctx.window.ShareliAttachments.get = async () => { reads++; return null; };
+  await h.deliver({ type: 'newMessage', message: { id: 'file', authorId: 'peer', updatedAt: 2, isFile: true, deferred: true } });
+  assert.equal(reads, 0);
+  assert.equal(h.ctx.messages[0].deferred, true);
 });
 
 test('Encrypted attachment descriptions and cached bodies hydrate before history rendering', async () => {
@@ -1138,13 +1176,15 @@ test('Service worker bypasses privileged endpoints and reuses immutable app asse
   for (const path of ['/admin', '/admin/metrics', '/admin/login', '/health', '/ping', '/api/test']) {
     const e = event(path); handler(e); assert.equal(e.result, null, path + ' must bypass SW');
   }
-  const core = event('/app.js?v=81'); handler(core);
+  const core = event('/app.js?v=82'); handler(core);
   assert.equal(await (await core.result).text(), 'cached bundle');
   assert.equal(fetches, 0);
   const shell = event('/?room=private-room'); handler(shell); await shell.result; await Promise.all(shell.pending);
+  assert.deepEqual(writes, [], 'responses containing room URLs must never enter the shell cache');
+  const home = event('/'); handler(home); await home.result; await Promise.all(home.pending);
   assert.deepEqual(writes, ['/']);
   ctx.self.location.hostname = 'localhost';
-  const development = event('/app.js?v=81'); handler(development); await development.result;
+  const development = event('/app.js?v=82'); handler(development); await development.result;
   assert.equal(lastFetchOptions.cache, 'no-store');
 });
 
@@ -1364,7 +1404,7 @@ test('Binary encrypted attachments round-trip exactly and reduce base64 wire ove
 test('Named viewer cannot mutate via HTTP and moderator cannot obtain developer-mode cookie', async () => {
   const alternatePort = PORT + 2;
   const accounts = { owner: { secret: 'owner-integration-secret-123456', role: 'owner' }, viewer: { secret: 'viewer-integration-secret-123456', role: 'viewer' }, mod: { secret: 'moderator-integration-secret-123456', role: 'moderator' } };
-  const child = spawn(process.execPath, ['server.js'], { cwd: ROOT_DIR, env: { ...process.env, HOST: '127.0.0.1', PORT: String(alternatePort), ADMIN_SECRET, ADMIN_USERS: JSON.stringify(accounts), ADMIN_AUDIT_PATH: '', NODE_ENV: 'test' }, stdio: 'ignore' });
+  const child = spawn(process.execPath, ['server.js'], { cwd: ROOT_DIR, env: { PATH: process.env.PATH, HOST: '127.0.0.1', PORT: String(alternatePort), ADMIN_SECRET, ADMIN_USERS: JSON.stringify(accounts), ADMIN_AUDIT_PATH: '', NODE_ENV: 'test' }, stdio: 'ignore' });
   try {
     await waitForServerReady(alternatePort);
     for (const username of ['viewer', 'mod']) {
@@ -1553,7 +1593,7 @@ test('R2 direct uploads verify ownership and size; files stay automatic, room sc
   // Only this disposable child redirects its dummy R2 account to the local fixture.
   fs.writeFileSync(preload, `const real = global.fetch; global.fetch = (url, init) => { const u = new URL(url); if (u.hostname === '${'a'.repeat(32)}.r2.cloudflarestorage.com') url = '${endpoint}' + u.pathname + u.search; return real(url, init); };`);
   const port = 3467;
-  const child = spawn(process.execPath, ['--require', preload, 'server.js'], { cwd: ROOT_DIR, env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ATTACHMENT_STORAGE: 'r2', R2_ACCOUNT_ID: 'a'.repeat(32), R2_BUCKET: 'shareli-test', R2_ACCESS_KEY_ID: 'dummy', R2_SECRET_ACCESS_KEY: 'dummy-secret', ADMIN_SECRET: 'r2-test-admin' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--require', preload, 'server.js'], { cwd: ROOT_DIR, env: { PATH: process.env.PATH, PORT: String(port), HOST: '127.0.0.1', ATTACHMENT_STORAGE: 'r2', R2_ACCOUNT_ID: 'a'.repeat(32), R2_BUCKET: 'shareli-test', R2_ACCESS_KEY_ID: 'dummy', R2_SECRET_ACCESS_KEY: 'dummy-secret', ADMIN_SECRET: 'r2-test-admin' }, stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(() => child.kill('SIGTERM'));
   await waitForServerReady(port);
   const open = async (room, tab) => {
@@ -1647,6 +1687,8 @@ test('Browser R2 sending transfers ciphertext directly and never commits into a 
   const bytes = crypto.randomBytes(80);
   const payload = { type: 'create', text: `${bytes.subarray(0, 12).toString('base64')}:${bytes.subarray(12).toString('base64')}`, clientMsgId: 'temp-r2', isFile: true };
   const sendCreate = vm.runInContext('sendCreate', context);
+  await assert.rejects(sendCreate({ ...payload, expiresInMs: 13000 }, 'private-a'), /custom timers/);
+  assert.equal(sent.length, 0);
   assert.equal(await sendCreate(payload, 'private-a'), true);
   assert.deepEqual(Buffer.from(uploads[0]), bytes);
   assert.equal(sent[0].text, ''); assert.equal(sent[0].uploadToken, 'ticket');
@@ -1849,7 +1891,7 @@ test('Admin telemetry reports accurate heap cap, file counts, bytes, and clean r
   const metricsRes = await httpRequest({ path: '/admin/metrics', headers: { Cookie: cookie } });
   assert.equal(metricsRes.status, 200);
   const metrics = JSON.parse(metricsRes.body);
-  assert.equal(metrics.buildId, '81');
+  assert.equal(metrics.buildId, '82');
   assert.equal(metrics.memory.heapLimitMB, 450);
   assert.equal(metrics.memory.heapLimitBytes, 450 * 1024 * 1024);
   assert.ok(metrics.memory.heapLimitPercent < 50, `Expected realistic heap percent vs 450MB cap, got ${metrics.memory.heapLimitPercent}`);
@@ -1865,8 +1907,8 @@ test('Admin telemetry reports accurate heap cap, file counts, bytes, and clean r
   const dashRes = await httpRequest({ path: '/admin', headers: { Cookie: cookie } });
   assert.equal(dashRes.status, 200);
   const html = dashRes.body.toString('utf8');
-  assert.match(html, /\/admin\.css\?v=81/);
-  assert.match(html, /\/admin\.js\?v=81/);
+  assert.match(html, /\/admin\.css\?v=82/);
+  assert.match(html, /\/admin\.js\?v=82/);
   assert.match(html, /Heap .* \/ 450 MB cap/);
   assert.doesNotMatch(html.replace(/<noscript>[\s\S]*?<\/noscript>/g, ''), /<style>/);
 });
@@ -1946,4 +1988,102 @@ test('WebSocket heartbeat ping/pong keeps active sockets alive and evicts silent
   const m1 = JSON.parse((await nodeHttp(node.port, { path: '/admin/metrics', headers: { Cookie: cookie } })).body);
   assert.ok(m1.traffic.staleClients >= 1, `Expected staleClients >= 1, got ${m1.traffic.staleClients}`);
   assert.equal(m1.summary.totalUsers, 1, 'Expected only the pong-responding user to remain online');
+});
+
+test('Private browser joins keep credentials out of URLs and never reflect proof headers', async t => {
+  const path = '/ws?protocol=3&bootstrap=1&room=protected-browser-join';
+  const auth = crypto.randomBytes(32).toString('hex');
+  const token = crypto.randomUUID();
+  const join = async (proof, admin = '') => {
+    const c = await connectWs(path, { 'Sec-WebSocket-Protocol': `shareli.v3, join.${proof}.${admin}` });
+    t.after(() => c.close());
+    assert.match(c.upgradeHeaders, /Sec-WebSocket-Protocol: shareli\.v3\r?$/m);
+    assert.ok(!c.upgradeHeaders.includes(proof) && !c.upgradeHeaders.includes(token));
+    return c;
+  };
+  const owner = await join(auth, token);
+  assert.equal((await owner.waitForMessage(m => m.type === 'hello')).isAdmin, true);
+  const guest = await join(auth);
+  assert.equal((await guest.waitForMessage(m => m.type === 'hello')).isAdmin, false);
+  const denied = await join('a'.repeat(64), token);
+  await denied.waitForMessage(m => m.type === 'authRequired');
+  assert.ok(!denied.messages.some(m => m.type === 'hello'));
+  await assert.rejects(() => connectWs(path, { 'Sec-WebSocket-Protocol': 'shareli.v3, join.invalid' }), /400/);
+  assert.doesNotMatch(appSource, /queryParams\.set\(["'](?:auth|adminToken|sessionId|name)["']/);
+});
+
+test('Room links exclude imported shares and keep only the correct fragment', () => {
+  const source = appSource.slice(appSource.indexOf('function getRoomUrl('), appSource.indexOf('function updateRoomUi('));
+  const location = new URL('https://shareli.online/index.html?room=mine&text=private&title=secret&utm_source=test#key=a%2Bb&extra=private');
+  const getUrl = vm.runInNewContext('(' + source.trim() + ')', { URL, URLSearchParams, location, currentRoomId: 'mine' });
+  assert.equal(getUrl(), 'https://shareli.online/?room=mine#key=a%2Bb');
+  assert.equal(getUrl('other'), 'https://shareli.online/?room=other');
+  assert.equal(getUrl('public'), 'https://shareli.online/');
+});
+
+test('Debounced typing cannot follow the sender into a new room', async () => {
+  const source = appSource.slice(appSource.indexOf('async function sendTypingSoon('), appSource.indexOf('let lastRenderedPresenceKey'));
+  const sent = [];
+  const ctx = { socket: {}, currentRoomId: 'mine', messageInput: { value: 'draft' }, typingTimer: null,
+    clearTimeout() {}, setTimeout(fn) { ctx.fire = fn; }, typingPreviewEnabled: () => true,
+    lastTypingSentText: '', lastTypingSentTime: 0, encryptText: async value => value, send: value => sent.push(value) };
+  const preview = vm.runInNewContext('(' + source.trim() + ')', ctx);
+  await preview();
+  ctx.currentRoomId = 'public'; ctx.socket = {};
+  await ctx.fire();
+  assert.deepEqual(sent, []);
+  await preview(); await ctx.fire();
+  assert.equal(sent.length, 1);
+});
+
+test('Local browser bundles enforce same-origin scripts and versioned cache policy', async () => {
+  const page = await httpRequest({ path: '/' });
+  assert.match(page.headers['content-security-policy'], /script-src 'self';/);
+  const html = page.body.toString();
+  assert.doesNotMatch(html, /<script[^>]*src="https?:/);
+  for (const [, url] of html.matchAll(/(?:src|href)="(\/vendor\/[^"]+)"/g)) {
+    const asset = await httpRequest({ path: url, headers: { 'Accept-Encoding': 'gzip' } });
+    assert.equal(asset.status, 200, url);
+    assert.match(asset.headers['cache-control'], /immutable/);
+    if (url.includes('.woff2')) assert.equal(asset.headers['content-type'], 'font/woff2');
+    else assert.ok(zlib.gunzipSync(asset.body).length > 100);
+  }
+  assert.equal((await httpRequest({ path: '/vendor/package.json' })).status, 404);
+  assert.equal((await httpRequest({ path: '/app.js', headers: { 'Accept-Encoding': 'gzip;q=0' } })).headers['content-encoding'], undefined);
+});
+
+test('Private and operational URLs are excluded from indexing and offline storage', async () => {
+  for (const path of ['/?room=secret', '/index.html?text=private', '/?shared_target=1', '/api/status', '/admin', '/health', '/ws']) {
+    const response = await httpRequest({ path });
+    assert.match(response.headers['x-robots-tag'], /noindex/, path);
+    assert.match(response.headers['cache-control'], /no-store/, path);
+  }
+  assert.equal((await httpRequest({path: '/'})).headers['x-robots-tag'], undefined);
+});
+
+test('Every public page is in the sitemap with a matching canonical, unique title and valid structured data', async () => {
+  const root = path.join(ROOT_DIR, 'public');
+  const sitemap = fs.readFileSync(path.join(root, 'sitemap.xml'), 'utf8');
+  const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
+  const pages = fs.readdirSync(root, {recursive:true}).filter(file => file.endsWith('.html'));
+  assert.equal(urls.length, pages.length);
+  const titles = new Set();
+  for (const file of pages) {
+    const route = file === 'index.html' ? '/' : '/' + file;
+    const url = 'https://shareli.online' + route;
+    assert.ok(urls.includes(url), file);
+    const res = await httpRequest({path: route});
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['x-robots-tag'], undefined);
+    const html = res.body.toString();
+    assert.ok(html.includes('rel="canonical" href="' + url + '"'), file);
+    assert.ok(html.includes('property="og:url" content="' + url + '"'), file);
+    assert.match(html, /<meta name="description" content="[^"]+"/);
+    const title = html.match(/<title>([^<]+)<\/title>/)?.[1];
+    assert.ok(title && !titles.has(title), file);
+    titles.add(title);
+    for (const [,json] of html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)) {
+      assert.ok(JSON.parse(json)['@type'], file);
+    }
+  }
 });

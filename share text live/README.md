@@ -42,7 +42,7 @@ All encryption and decryption happens inside the user's browser using the native
 - **IV (Initialization Vector):** A fresh, cryptographically secure 12-byte random IV (`crypto.getRandomValues`) is generated for every single message, avoiding IV reuse. Create-request deduplication separately protects retry delivery; IV randomness alone does not prevent replay.
 
 ### 2. URL Hash Key Distribution (Zero-Knowledge)
-- In private rooms, the decryption key is embedded in the URL fragment: `https://shareli.online/#key=...`
+- In private rooms, the decryption key is embedded in the URL fragment: `https://shareli.online/?room=example#key=...`
 - Per **RFC 3986**, URL hash fragments are handled exclusively by the client browser and are **never sent to the server** in HTTP request lines, headers, or WebSocket handshakes.
 - The server does not receive private-room decryption keys. Public-room content is readable by anyone with the public key; room IDs, membership and other metadata are visible to the server.
 
@@ -80,7 +80,20 @@ You can inspect a private-room transfer yourself. This is a useful check, not a 
 
 ## 🛠️ Local Development & Setup
 
-Shareli uses native Node.js HTTP/WebSocket handling and the small `aws4fetch` dependency for optional R2 request signing.
+Shareli uses native Node.js HTTP and WebSockets, with `aws4fetch` for optional R2 signing. Node serves the exact browser distributions listed in `server.js` from the locked npm install. Deploy the lockfile and server together. Restart Node after updating public assets in production.
+
+### Build 82 verification
+
+Run `npm test` after `npm ci`. For repeatable browser checks use the following commands on a development machine.
+
+```sh
+npx playwright-core install chromium webkit firefox
+BROWSERS=chromium,webkit,firefox npm run test:browser
+```
+
+The browser suite uses isolated local test data. It covers encrypted rooms, text and file delivery, reloads, incorrect passwords, browser storage restrictions, offline startup, keyboard access, viewport sizes and public page links. Set `CHROME_BIN` to use a local Chrome executable. Browser automation and axe are development dependencies. Production uses `npm ci --omit=dev`.
+
+For staging instructions and environment separation, see [the deployment guide](deploy/README.md).
 
 ### Prerequisites
 - Use Node.js 22 or newer. Install reproducibly with `npm ci`.
@@ -91,6 +104,7 @@ Shareli uses native Node.js HTTP/WebSocket handling and the small `aws4fetch` de
 # Clone the repository
 git clone https://github.com/hidayashaikh86-tech/livetext.git
 cd livetext
+npm ci
 
 # Start the local server
 npm start
@@ -137,7 +151,7 @@ This project is open source and available under the [MIT License](LICENSE).
 
 See [release assessment and rollout plan](audits/shareli-v68-release.md) for verified results and remaining work.
 
-- New browsers negotiate WebSocket protocol 2: metadata-only create acknowledgements and reconnect sync by message ID/version. Legacy browser clients still receive the original event format.
+- Current browsers use protocol 3 and retain the protocol 2 features of metadata-only create acknowledgements and reconnect sync by message ID/version. Legacy browser clients still receive the original event format.
 - Message expiry sends deletion events, never a full room snapshot. Retry IDs are deduplicated per room/sender for up to six hours (bounded 5,000-entry room ledger).
 - Spam counters/mutes survive socket replacement for the same session. Raw ingress is budgeted per session, IP and room; edits and typing have limits; slow-client output queues are capped.
 - Versioned core assets use immutable caching; unversioned assets revalidate with ETags. Bump `BUILD_ID`, HTML asset versions and service-worker version together for each release.
